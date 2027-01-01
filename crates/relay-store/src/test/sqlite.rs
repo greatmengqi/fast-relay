@@ -6,7 +6,10 @@
     clippy::unreachable
 )]
 
+use std::sync::Arc;
+
 use super::*;
+use crate::WalCheckpointMode;
 use pretty_assertions::assert_eq;
 
 fn heartbeat(cell_id: &str, endpoints: &[&str], now_ms: u64) -> CellHeartbeat {
@@ -174,4 +177,152 @@ async fn leases_can_be_revoked_by_id_or_endpoint() {
             .is_none()
     );
     assert_eq!(store.count_revocations().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn embedded_migrations_are_versioned_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("migrations.sqlite");
+    let first = SqliteStore::open(&path).await.unwrap();
+    drop(first);
+    let reopened = SqliteStore::open(&path).await.unwrap();
+    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(applied, 1);
+    let version: i64 = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(version, 1);
+}
+
+#[tokio::test]
+async fn expired_leases_are_cleaned_up_with_retention() {
+    let store = SqliteStore::open_in_memory().await.unwrap();
+    let expired = LeaseGrant {
+        lease_id: "lease_expired".into(),
+        endpoint_id: "echo@dev".into(),
+        cell_id: "cell-1".into(),
+        subject: "client".into(),
+        epoch: 1,
+        issued_at_unix_ms: 1_000,
+        expires_at_unix_ms: 5_000,
+    };
+    let active = LeaseGrant {
+        lease_id: "lease_active".into(),
+        expires_at_unix_ms: 20_000,
+        ..expired.clone()
+    };
+    let revoked = LeaseGrant {
+        lease_id: "lease_revoked".into(),
+        expires_at_unix_ms: 20_000,
+        ..expired.clone()
+    };
+    store.insert_lease(&expired).await.unwrap();
+    store.insert_lease(&active).await.unwrap();
+    store.insert_lease(&revoked).await.unwrap();
+    assert!(
+        store
+            .revoke_lease("lease_revoked", "test", 6_000)
+            .await
+            .unwrap()
+    );
+
+    assert_eq!(
+        store.cleanup_expired_leases(6_000, 60_000).await.unwrap(),
+        1
+    );
+    assert!(store.get_lease("lease_expired").await.unwrap().is_none());
+    assert!(store.get_lease("lease_active").await.unwrap().is_some());
+    assert!(store.get_lease("lease_revoked").await.unwrap().is_some());
+
+    assert_eq!(
+        store.cleanup_expired_leases(70_000, 60_000).await.unwrap(),
+        2
+    );
+    assert!(store.get_lease("lease_active").await.unwrap().is_none());
+    assert!(store.get_lease("lease_revoked").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn wal_checkpoint_runs_in_passive_and_truncate_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checkpoint.sqlite");
+    let store = SqliteStore::open(&path).await.unwrap();
+    store
+        .upsert_cell_heartbeat(&heartbeat("cell-1", &["echo@dev"], 1_000))
+        .await
+        .unwrap();
+    store
+        .checkpoint_wal(WalCheckpointMode::Passive)
+        .await
+        .unwrap();
+    store
+        .checkpoint_wal(WalCheckpointMode::Truncate)
+        .await
+        .unwrap();
+    let cell = store.get_cell("cell-1").await.unwrap().unwrap();
+    assert!(cell.healthy);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_heartbeat_resolve_and_lease_writes_do_not_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stress.sqlite");
+    let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+    store
+        .upsert_cell_heartbeat(&heartbeat("cell-1", &["echo@dev", "echo2@dev"], 1_000))
+        .await
+        .unwrap();
+
+    let mut tasks = Vec::new();
+    for _ in 0..4_u32 {
+        let store = Arc::clone(&store);
+        tasks.push(tokio::spawn(async move {
+            for beat in 0..40_u64 {
+                store
+                    .upsert_cell_heartbeat(&heartbeat(
+                        "cell-1",
+                        &["echo@dev", "echo2@dev"],
+                        1_000 + beat,
+                    ))
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for worker in 0..16_u32 {
+        let store = Arc::clone(&store);
+        tasks.push(tokio::spawn(async move {
+            for index in 0..40_u64 {
+                let resolution = store.resolve_route("echo@dev", 2_000, 0).await.unwrap();
+                assert!(resolution.is_some());
+                let lease = LeaseGrant {
+                    lease_id: format!("lease-{worker}-{index}"),
+                    endpoint_id: "echo@dev".into(),
+                    cell_id: "cell-1".into(),
+                    subject: "stress".into(),
+                    epoch: 1,
+                    issued_at_unix_ms: 2_000,
+                    expires_at_unix_ms: 5_000,
+                };
+                store.insert_lease(&lease).await.unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(store.count_active_leases(3_000).await.unwrap(), 16_u64 * 40);
+    assert_eq!(
+        store.cleanup_expired_leases(6_000, 60_000).await.unwrap(),
+        640
+    );
+    assert_eq!(store.count_active_leases(3_000).await.unwrap(), 0);
+    store
+        .checkpoint_wal(WalCheckpointMode::Truncate)
+        .await
+        .unwrap();
 }

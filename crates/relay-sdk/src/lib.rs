@@ -5,8 +5,10 @@
 //!   `OpenSplice` leases to a local TCP target.
 //! * [`ClientDialer`] resolves an endpoint through the Director, connects to the
 //!   assigned Cell and returns a [`SecureStream`] carrying E2EE records.
-//! * The [`e2ee`] module holds the X25519 + HKDF-SHA256 + ChaCha20-Poly1305
-//!   record layer; the Cell never holds any of these keys.
+//! * The [`e2ee`] module implements the `Noise_XX_25519_ChaChaPoly_SHA256`
+//!   handshake and record layer (`snow`) with a persistent host static
+//!   [`HostIdentity`] and optional [`HostIdentityPin`] verification; the Cell
+//!   never holds any of these keys or plaintext.
 
 pub mod client;
 pub mod e2ee;
@@ -17,7 +19,7 @@ pub mod mux_tunnel;
 pub mod transport;
 
 pub use client::{ClientConfig, ClientDialer};
-pub use e2ee::{E2eeRole, E2eeSession, EphemeralKey};
+pub use e2ee::{E2eeRole, E2eeSession, HostIdentity, HostIdentityPin};
 pub use error::SdkError;
 pub use host::{HostAgent, HostConfig, HostHandle, HostRegistration};
 pub use mux::{

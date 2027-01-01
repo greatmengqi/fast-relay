@@ -6,6 +6,7 @@ pub mod config;
 pub mod director;
 pub mod error;
 pub mod metrics;
+mod rate_limit;
 pub mod server;
 pub mod tls;
 

@@ -1,5 +1,6 @@
 //! SQLite implementation of [`RelayStore`] built on `sqlx`.
 
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,9 +12,12 @@ use sqlx::sqlite::{
 };
 
 use crate::models::{CellHeartbeat, CellRecord, LeaseRecord, RouteRecord, RouteResolution};
-use crate::{RelayStore, StoreError, StoreFuture};
+use crate::{RelayStore, StoreError, StoreFuture, WalCheckpointMode};
 
-const MIGRATION_SQL: &str = include_str!("../migrations/0001_init.sql");
+const SQLITE_BUSY: i64 = 5;
+const BUSY_RETRY_MAX_ATTEMPTS: u32 = 6;
+const BUSY_RETRY_BASE_MS: u64 = 10;
+const BUSY_RETRY_MAX_MS: u64 = 200;
 
 /// SQLite-backed [`RelayStore`].
 #[derive(Debug, Clone)]
@@ -63,8 +67,8 @@ impl SqliteStore {
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(options)
             .await?;
-        sqlx::raw_sql(MIGRATION_SQL)
-            .execute(&pool)
+        sqlx::migrate!("./migrations")
+            .run(&pool)
             .await
             .map_err(|err| StoreError::Migration(err.to_string()))?;
         Ok(Self { pool })
@@ -74,6 +78,43 @@ impl SqliteStore {
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+}
+
+async fn with_busy_retry<T, F, Fut>(mut operation: F) -> Result<T, StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, StoreError>>,
+{
+    let mut retries = 0_u32;
+    loop {
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(err) if is_busy_error(&err) && retries < BUSY_RETRY_MAX_ATTEMPTS => {
+                let delay_ms = BUSY_RETRY_BASE_MS
+                    .saturating_mul(1_u64 << retries.min(5))
+                    .min(BUSY_RETRY_MAX_MS);
+                retries = retries.saturating_add(1);
+                tracing::debug!(attempt = retries, delay_ms, "sqlite write busy; retrying");
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn is_busy_error(err: &StoreError) -> bool {
+    match err {
+        StoreError::Database(database_error) => {
+            database_error.as_database_error().is_some_and(|error| {
+                let busy_code = error
+                    .code()
+                    .and_then(|code| code.parse::<i64>().ok())
+                    .is_some_and(|code| (code & 0xff) == SQLITE_BUSY);
+                busy_code || error.message().contains("database is locked")
+            })
+        }
+        StoreError::Migration(_) | StoreError::Io(_) | StoreError::Config(_) => false,
     }
 }
 
@@ -257,9 +298,9 @@ async fn sync_cell_routes_tx(
 
 impl RelayStore for SqliteStore {
     fn upsert_cell_heartbeat<'a>(&'a self, hb: &'a CellHeartbeat) -> StoreFuture<'a, CellRecord> {
-        Box::pin(async move {
+        Box::pin(with_busy_retry(move || async move {
             let now = to_i64(hb.now_unix_ms);
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
             let existing =
                 sqlx::query("SELECT epoch, healthy, draining FROM cells WHERE cell_id = ?")
@@ -318,7 +359,7 @@ impl RelayStore for SqliteStore {
                 .ok_or_else(|| StoreError::Config("cell disappeared during upsert".into()))?;
             tx.commit().await?;
             Ok(cell)
-        })
+        }))
     }
 
     fn reap_unhealthy_cells<'a>(
@@ -326,10 +367,10 @@ impl RelayStore for SqliteStore {
         cutoff_ms: u64,
         now_ms: u64,
     ) -> StoreFuture<'a, Vec<String>> {
-        Box::pin(async move {
+        Box::pin(with_busy_retry(move || async move {
             let cutoff = to_i64(cutoff_ms);
             let now = to_i64(now_ms);
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             let rows = sqlx::query(
                 "SELECT cell_id FROM cells WHERE healthy = 1 AND last_heartbeat_ms < ?",
             )
@@ -356,7 +397,7 @@ impl RelayStore for SqliteStore {
             }
             tx.commit().await?;
             Ok(removed)
-        })
+        }))
     }
 
     fn list_cells(&self) -> StoreFuture<'_, Vec<CellRecord>> {
@@ -388,21 +429,24 @@ impl RelayStore for SqliteStore {
         draining: bool,
         now_ms: u64,
     ) -> StoreFuture<'a, Option<CellRecord>> {
-        Box::pin(async move {
+        Box::pin(with_busy_retry(move || async move {
             let now = to_i64(now_ms);
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             let result =
                 sqlx::query("UPDATE cells SET draining = ?, updated_at_ms = ? WHERE cell_id = ?")
                     .bind(i64::from(draining))
                     .bind(now)
                     .bind(cell_id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await?;
             if result.rows_affected() == 0 {
+                tx.commit().await?;
                 return Ok(None);
             }
-            let mut conn = self.pool.acquire().await?;
-            fetch_cell(&mut conn, cell_id).await
-        })
+            let cell = fetch_cell(&mut tx, cell_id).await?;
+            tx.commit().await?;
+            Ok(cell)
+        }))
     }
 
     fn list_routes(&self) -> StoreFuture<'_, Vec<RouteRecord>> {
@@ -424,12 +468,12 @@ impl RelayStore for SqliteStore {
         endpoints: &'a [String],
         now_ms: u64,
     ) -> StoreFuture<'a, ()> {
-        Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
+        Box::pin(with_busy_retry(move || async move {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             sync_cell_routes_tx(&mut tx, cell_id, endpoints, to_i64(now_ms)).await?;
             tx.commit().await?;
             Ok(())
-        })
+        }))
     }
 
     fn resolve_route<'a>(
@@ -438,10 +482,10 @@ impl RelayStore for SqliteStore {
         now_ms: u64,
         healthy_after_ms: u64,
     ) -> StoreFuture<'a, Option<RouteResolution>> {
-        Box::pin(async move {
+        Box::pin(with_busy_retry(move || async move {
             let now = to_i64(now_ms);
             let healthy_after = to_i64(healthy_after_ms);
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
             let primary = sqlx::query(
                 "SELECT r.endpoint_id AS route_endpoint, r.cell_id AS route_cell, r.epoch AS route_epoch,
@@ -516,11 +560,12 @@ impl RelayStore for SqliteStore {
                 .ok_or_else(|| StoreError::Config("route points to unknown cell".into()))?;
             tx.commit().await?;
             Ok(Some(RouteResolution { route, cell }))
-        })
+        }))
     }
 
     fn insert_lease<'a>(&'a self, lease: &'a LeaseGrant) -> StoreFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(with_busy_retry(move || async move {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query(
                 "INSERT INTO leases (
                     lease_id, endpoint_id, cell_id, subject, epoch,
@@ -534,10 +579,11 @@ impl RelayStore for SqliteStore {
             .bind(to_i64(lease.epoch))
             .bind(to_i64(lease.issued_at_unix_ms))
             .bind(to_i64(lease.expires_at_unix_ms))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(())
-        })
+        }))
     }
 
     fn get_lease<'a>(&'a self, lease_id: &'a str) -> StoreFuture<'a, Option<LeaseRecord>> {
@@ -556,9 +602,9 @@ impl RelayStore for SqliteStore {
         reason: &'a str,
         now_ms: u64,
     ) -> StoreFuture<'a, bool> {
-        Box::pin(async move {
+        Box::pin(with_busy_retry(move || async move {
             let now = to_i64(now_ms);
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             let existing =
                 sqlx::query("SELECT endpoint_id, revoked_at_ms FROM leases WHERE lease_id = ?")
                     .bind(lease_id)
@@ -593,7 +639,7 @@ impl RelayStore for SqliteStore {
             .await?;
             tx.commit().await?;
             Ok(true)
-        })
+        }))
     }
 
     fn revoke_endpoint_leases<'a>(
@@ -602,9 +648,9 @@ impl RelayStore for SqliteStore {
         reason: &'a str,
         now_ms: u64,
     ) -> StoreFuture<'a, u64> {
-        Box::pin(async move {
+        Box::pin(with_busy_retry(move || async move {
             let now = to_i64(now_ms);
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             let result = sqlx::query(
                 "UPDATE leases SET revoked_at_ms = ?
                  WHERE endpoint_id = ? AND revoked_at_ms IS NULL",
@@ -625,7 +671,7 @@ impl RelayStore for SqliteStore {
             .await?;
             tx.commit().await?;
             Ok(revoked)
-        })
+        }))
     }
 
     fn count_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, u64> {
@@ -640,6 +686,42 @@ impl RelayStore for SqliteStore {
             let count: i64 = row.try_get("count")?;
             Ok(to_u64(count))
         })
+    }
+
+    fn cleanup_expired_leases<'a>(
+        &'a self,
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> StoreFuture<'a, u64> {
+        Box::pin(with_busy_retry(move || async move {
+            let now = to_i64(now_ms);
+            let revoked_cutoff = to_i64(now_ms.saturating_sub(retention_ms));
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let result = sqlx::query(
+                "DELETE FROM leases
+                 WHERE (revoked_at_ms IS NULL AND expires_at_ms <= ?)
+                    OR (revoked_at_ms IS NOT NULL AND revoked_at_ms <= ?)",
+            )
+            .bind(now)
+            .bind(revoked_cutoff)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(result.rows_affected())
+        }))
+    }
+
+    fn checkpoint_wal(&self, mode: WalCheckpointMode) -> StoreFuture<'_, ()> {
+        Box::pin(with_busy_retry(move || async move {
+            let row = sqlx::query(mode.sql()).fetch_optional(&self.pool).await?;
+            if let Some(row) = row {
+                let busy: i64 = row.try_get("busy")?;
+                if busy != 0 {
+                    tracing::debug!(mode = ?mode, busy, "sqlite wal checkpoint busy");
+                }
+            }
+            Ok(())
+        }))
     }
 
     fn count_revocations(&self) -> StoreFuture<'_, u64> {

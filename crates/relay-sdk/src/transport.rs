@@ -1,20 +1,28 @@
 //! WebSocket transport, E2EE handshake glue and secure stream halves.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use relay_proto::protocol::MAX_PLAINTEXT_CHUNK_BYTES;
 use relay_proto::{HandshakeFrame, HandshakeMode};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 
-use crate::e2ee::{E2eeSession, EphemeralKey, RecordReceiver, RecordSender};
+use crate::e2ee::{
+    DialerHandshake, E2eeSession, HostHandshake, HostIdentity, HostIdentityPin, RecordReceiver,
+    RecordSender,
+};
 use crate::error::SdkError;
 
 /// Concrete WebSocket stream type used by the SDK.
@@ -65,14 +73,47 @@ fn header_value(value: &str) -> Result<HeaderValue, SdkError> {
         .map_err(|err| SdkError::Handshake(format!("invalid header value: {err}")))
 }
 
+fn tls_connector(ca_cert_pem: Option<&[u8]>) -> Result<Option<Connector>, SdkError> {
+    let Some(pem) = ca_cert_pem else {
+        return Ok(None);
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        let cert =
+            cert.map_err(|err| SdkError::Crypto(format!("invalid CA certificate: {err}")))?;
+        roots
+            .add(cert)
+            .map_err(|err| SdkError::Crypto(format!("invalid CA certificate: {err}")))?;
+    }
+    if roots.is_empty() {
+        return Err(SdkError::Handshake(
+            "custom CA PEM contains no certificates".to_owned(),
+        ));
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| SdkError::Crypto(format!("invalid TLS protocol versions: {err}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Some(Connector::Rustls(Arc::new(config))))
+}
+
 /// Opens a WebSocket connection with an `Authorization: Bearer` header.
-pub(crate) async fn connect_ws(url: &str, token: &str) -> Result<WsStream, SdkError> {
+pub(crate) async fn connect_ws(
+    url: &str,
+    token: &str,
+    ca_cert_pem: Option<&[u8]>,
+) -> Result<WsStream, SdkError> {
     init_crypto_provider();
     let mut request = url.into_client_request().map_err(map_ws_error)?;
     request
         .headers_mut()
         .insert("authorization", header_value(&format!("Bearer {token}"))?);
-    let (stream, _response) = connect_async(request).await.map_err(map_ws_error)?;
+    let connector = tls_connector(ca_cert_pem)?;
+    let (stream, _response) = connect_async_tls_with_config(request, None, false, connector)
+        .await
+        .map_err(map_ws_error)?;
     Ok(stream)
 }
 
@@ -262,59 +303,48 @@ impl SecureReceiver {
     }
 }
 
-/// Performs the dialer side of the E2EE handshake over a fresh splice socket.
+/// Performs the dialer side of the Noise XX handshake over a fresh splice socket.
 pub(crate) async fn client_handshake(
     mut ws: WsStream,
     splice_id: &str,
     timeout: Duration,
     mode: HandshakeMode,
+    pin: &HostIdentityPin,
 ) -> Result<SecureStream, SdkError> {
-    let key = EphemeralKey::generate();
-    let hello = key.client_hello_with_mode(splice_id, mode);
+    let (handshake, hello) = DialerHandshake::start(splice_id, mode)?;
     ws.send(Message::binary(hello.encode()?))
         .await
         .map_err(map_ws_error)?;
     let bytes = recv_binary_frame(&mut ws, timeout, "server_hello").await?;
     let frame = HandshakeFrame::decode(&bytes)?;
-    let selected = frame.mode();
-    if selected != mode {
-        return Err(SdkError::Handshake(format!(
-            "host selected framing mode {selected:?}, but dialer requested {mode:?}"
-        )));
-    }
-    let session = key.derive_dialer(&frame, splice_id)?;
+    let (handshake, finish) = handshake.handle_server_hello(&frame, pin)?;
+    ws.send(Message::binary(finish.encode()?))
+        .await
+        .map_err(map_ws_error)?;
+    let session = handshake.into_session()?;
     Ok(SecureStream::new(ws, session))
 }
 
-/// Performs the host side of the E2EE handshake over a fresh splice socket.
+/// Performs the host side of the Noise XX handshake over a fresh splice socket.
 ///
-/// The host supports both `raw` and `mux_v1`; the selected mode echoes the
-/// dialer's `ClientHello` mode so it is bound into the transcript salt.
+/// The host supports both `raw` and `mux_v1`; the selected mode is echoed from
+/// the dialer's `ClientHello` and bound into the Noise prologue/payload.
 pub(crate) async fn host_handshake(
     mut ws: WsStream,
     splice_id: &str,
     timeout: Duration,
+    identity: &HostIdentity,
 ) -> Result<SecureStream, SdkError> {
     let bytes = recv_binary_frame(&mut ws, timeout, "client_hello").await?;
     let frame = HandshakeFrame::decode(&bytes)?;
-    let selected = frame.mode();
-    let key = EphemeralKey::generate();
-    let public_key = key.public_hex();
-    let session = key.derive_host(&frame, splice_id)?;
-    let reply = HandshakeFrame::ServerHello {
-        version: relay_proto::E2EE_VERSION,
-        splice_id: splice_id.to_owned(),
-        public_key,
-        mode: selected,
-    };
+    let (handshake, reply) = HostHandshake::start(identity, &frame, splice_id)?;
     ws.send(Message::binary(reply.encode()?))
         .await
         .map_err(map_ws_error)?;
+    let bytes = recv_binary_frame(&mut ws, timeout, "client_finish").await?;
+    let finish = HandshakeFrame::decode(&bytes)?;
+    let session = handshake.handle_client_finish(&finish)?;
     Ok(SecureStream::new(ws, session))
-}
-
-fn join_error(err: tokio::task::JoinError) -> SdkError {
-    SdkError::Join(err.to_string())
 }
 
 async fn pump_tcp_to_secure(
@@ -361,23 +391,12 @@ async fn pump_secure_to_tcp(
 pub async fn bridge_secure_tcp(stream: SecureStream, tcp: TcpStream) -> Result<(), SdkError> {
     let (sender, receiver) = stream.split();
     let (reader, writer) = tcp.into_split();
-    let mut to_remote = tokio::spawn(pump_tcp_to_secure(reader, sender));
-    let mut to_local = tokio::spawn(pump_secure_to_tcp(receiver, writer));
+    let to_remote = pump_tcp_to_secure(reader, sender);
+    let to_local = pump_secure_to_tcp(receiver, writer);
+    tokio::pin!(to_remote);
+    tokio::pin!(to_local);
     tokio::select! {
-        result = &mut to_remote => {
-            to_local.abort();
-            if let Err(err) = to_local.await {
-                tracing::debug!(error = %err, "failed to join aborted tcp writer task");
-            }
-            result.map_err(join_error)??;
-        }
-        result = &mut to_local => {
-            to_remote.abort();
-            if let Err(err) = to_remote.await {
-                tracing::debug!(error = %err, "failed to join aborted tcp reader task");
-            }
-            result.map_err(join_error)??;
-        }
+        result = &mut to_remote => result,
+        result = &mut to_local => result,
     }
-    Ok(())
 }

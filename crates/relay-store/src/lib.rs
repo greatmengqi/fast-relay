@@ -17,6 +17,24 @@ use relay_proto::LeaseGrant;
 pub use models::{CellHeartbeat, CellRecord, LeaseRecord, RouteRecord, RouteResolution};
 pub use sqlite::SqliteStore;
 
+/// SQLite WAL checkpoint mode requested by store maintenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCheckpointMode {
+    /// Copies eligible WAL frames without blocking active readers or writers.
+    Passive,
+    /// Copies all WAL frames and truncates the WAL file once readers allow it.
+    Truncate,
+}
+
+impl WalCheckpointMode {
+    pub(crate) const fn sql(self) -> &'static str {
+        match self {
+            Self::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+            Self::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+        }
+    }
+}
+
 /// Boxed future returned by [`RelayStore`] methods.
 pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
 
@@ -108,6 +126,13 @@ pub trait RelayStore: Send + Sync + 'static {
 
     /// Counts leases that are neither revoked nor expired.
     fn count_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, u64>;
+
+    /// Deletes expired unrevoked leases and revoked leases older than `retention_ms`.
+    fn cleanup_expired_leases<'a>(&'a self, now_ms: u64, retention_ms: u64)
+    -> StoreFuture<'a, u64>;
+
+    /// Runs a WAL checkpoint in the requested mode.
+    fn checkpoint_wal(&self, mode: WalCheckpointMode) -> StoreFuture<'_, ()>;
 
     /// Counts revocation log entries.
     fn count_revocations(&self) -> StoreFuture<'_, u64>;

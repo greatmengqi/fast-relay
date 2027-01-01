@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use relay_proto::protocol::{MAX_CONTROL_FRAME_BYTES, MAX_SPLICE_FRAME_BYTES};
 use relay_proto::{
     CellDrainRequest, CellDrainResponse, CellRevokeRequest, CellRevokeResponse, ControlMessage,
     HealthResponse, HeartbeatRequest, HeartbeatResponse, LeaseVerifyRequest, LeaseVerifyResponse,
@@ -24,7 +25,9 @@ use relay_proto::{
 };
 use relay_store::{CellHeartbeat, RelayStore};
 use serde::Deserialize;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::auth::{
     AuthError, INTERNAL_SECRET_HEADER, TokenVerifier, constant_time_eq, require_cell,
@@ -57,6 +60,8 @@ pub struct CellConfig {
     pub heartbeat_interval_ms: u64,
     /// Director base HTTP URL.
     pub director_url: String,
+    /// Idle timeout for host Control WebSocket sessions in milliseconds.
+    pub control_idle_timeout_ms: u64,
 }
 
 /// Reason a splice task is being torn down.
@@ -70,7 +75,20 @@ enum SpliceCancel {
     Drained,
     /// Host Control connection disappeared.
     HostGone,
+    /// The server is shutting down.
+    Shutdown,
 }
+
+impl SpliceCancel {
+    const fn drains_after_close(self) -> bool {
+        match self {
+            Self::Revoked | Self::Drained | Self::HostGone => true,
+            Self::Active | Self::Shutdown => false,
+        }
+    }
+}
+
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn close_info(signal: SpliceCancel) -> (u16, &'static str) {
     match signal {
@@ -78,6 +96,7 @@ fn close_info(signal: SpliceCancel) -> (u16, &'static str) {
         SpliceCancel::Revoked => (close_codes::REVOKED, "revoked"),
         SpliceCancel::Drained => (close_codes::DRAINING, "draining"),
         SpliceCancel::HostGone => (close_codes::ENDPOINT_OFFLINE, "host_disconnected"),
+        SpliceCancel::Shutdown => (1001, "server_shutdown"),
     }
 }
 
@@ -86,10 +105,38 @@ struct EndpointControl {
     tx: mpsc::Sender<ControlMessage>,
 }
 
+struct SpliceSignal {
+    token: CancellationToken,
+    reason: Mutex<SpliceCancel>,
+}
+
+impl SpliceSignal {
+    fn new() -> Self {
+        Self {
+            token: CancellationToken::new(),
+            reason: Mutex::new(SpliceCancel::Active),
+        }
+    }
+
+    fn cancel(&self, reason: SpliceCancel) {
+        {
+            let mut guard = lock(&self.reason);
+            if *guard == SpliceCancel::Active {
+                *guard = reason;
+            }
+        }
+        self.token.cancel();
+    }
+
+    fn reason(&self) -> SpliceCancel {
+        *lock(&self.reason)
+    }
+}
+
 struct ActiveSplice {
     endpoint_id: String,
     lease_id: String,
-    cancel_tx: watch::Sender<SpliceCancel>,
+    signal: Arc<SpliceSignal>,
 }
 
 struct PendingSplice {
@@ -151,6 +198,8 @@ pub struct CellState {
     /// Serializes endpoint snapshots with route syncs so a stale heartbeat can
     /// never remove a route that was just registered.
     route_sync: AsyncMutex<()>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) tracker: TaskTracker,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -230,8 +279,7 @@ impl CellState {
         {
             tracing::debug!(error = ?err, "superseded control connection could not be notified");
         }
-        Metrics::inc(&self.metrics.controls);
-        Metrics::inc(&self.metrics.controls_total);
+        self.metrics.record_control_opened(&self.config.role_label);
         conn_id
     }
 
@@ -249,7 +297,7 @@ impl CellState {
             }
         };
         if removed {
-            Metrics::dec(&self.metrics.controls);
+            self.metrics.record_control_closed();
             self.sync_routes_if_shared().await;
             let (kicked, _) = self.cancel_matching(Some(endpoint_id), None, SpliceCancel::HostGone);
             if kicked > 0 {
@@ -291,7 +339,7 @@ impl CellState {
                 || endpoint_id.is_some_and(|target| target == entry.endpoint_id)
                 || lease_id.is_some_and(|target| target == entry.lease_id);
             if matches {
-                entry.cancel_tx.send_replace(reason);
+                entry.signal.cancel(reason);
                 kicked = kicked.saturating_add(1);
                 affected.insert(entry.endpoint_id.clone());
             }
@@ -365,7 +413,18 @@ async fn control_ws(
     }
     let state_for_task = state.clone();
     let endpoint_id = query.endpoint;
-    Ok(ws.on_upgrade(move |socket| control_session(state_for_task, socket, endpoint_id)))
+    Ok(ws
+        .max_message_size(MAX_CONTROL_FRAME_BYTES)
+        .max_frame_size(MAX_CONTROL_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            if state_for_task.cancel.is_cancelled() {
+                return;
+            }
+            let task_state = state_for_task.clone();
+            state_for_task
+                .tracker
+                .spawn(control_session(task_state, socket, endpoint_id));
+        }))
 }
 
 async fn send_control_message(socket: &mut WebSocket, message: &ControlMessage) -> Result<(), ()> {
@@ -457,8 +516,17 @@ async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_
         return;
     }
 
+    let idle_timeout = Duration::from_millis(state.config.control_idle_timeout_ms.max(1));
+    let ping_interval = (idle_timeout / 2).max(Duration::from_millis(1));
+    let mut last_seen = tokio::time::Instant::now();
+    let mut next_ping = last_seen + ping_interval;
     loop {
+        let idle_deadline = last_seen + idle_timeout;
         tokio::select! {
+            () = state.cancel.cancelled() => {
+                close_socket(&mut socket, 1001, "server_shutdown").await;
+                break;
+            }
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(message) => {
@@ -473,6 +541,7 @@ async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_
                 }
             }
             incoming = socket.recv() => {
+                last_seen = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
@@ -488,6 +557,16 @@ async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_
                     }
                     Some(Err(_)) => break,
                 }
+            }
+            () = tokio::time::sleep_until(next_ping) => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+                next_ping = tokio::time::Instant::now() + ping_interval;
+            }
+            () = tokio::time::sleep_until(idle_deadline) => {
+                close_socket(&mut socket, 1000, "control_idle_timeout").await;
+                break;
             }
         }
     }
@@ -553,7 +632,7 @@ async fn splice_dialer(
         }
         None => random_id("splice"),
     };
-    let (cancel_tx, cancel_rx) = watch::channel(SpliceCancel::Active);
+    let signal = Arc::new(SpliceSignal::new());
     let (host_tx, host_rx) = oneshot::channel::<HostJoin>();
 
     {
@@ -593,7 +672,7 @@ async fn splice_dialer(
             ActiveSplice {
                 endpoint_id: endpoint_id.clone(),
                 lease_id: claims.jti.clone(),
-                cancel_tx,
+                signal: Arc::clone(&signal),
             },
         );
     }
@@ -625,37 +704,30 @@ async fn splice_dialer(
 
     let lease_id = claims.jti.clone();
     let state_for_task = state.clone();
-    Ok(ws.on_upgrade(move |socket| async move {
-        run_dialer_splice(
-            state_for_task,
-            socket,
-            splice_id,
-            endpoint_id,
-            lease_id,
-            host_rx,
-            cancel_rx,
-        )
-        .await;
-    }))
+    Ok(ws
+        .max_message_size(MAX_SPLICE_FRAME_BYTES)
+        .max_frame_size(MAX_SPLICE_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            if state_for_task.cancel.is_cancelled() {
+                return;
+            }
+            let task_state = state_for_task.clone();
+            state_for_task.tracker.spawn(run_dialer_splice(
+                task_state,
+                socket,
+                splice_id,
+                endpoint_id,
+                lease_id,
+                host_rx,
+                signal,
+            ));
+        }))
 }
 
 enum WaitOutcome {
     Joined(Box<HostJoin>),
     TimedOut,
     Cancelled(SpliceCancel),
-}
-
-async fn wait_for_cancel(rx: &mut watch::Receiver<SpliceCancel>) -> SpliceCancel {
-    match rx.wait_for(|value| *value != SpliceCancel::Active).await {
-        Ok(value) => *value,
-        Err(_) => SpliceCancel::HostGone,
-    }
-}
-
-async fn wait_for_stop(rx: &mut watch::Receiver<bool>) {
-    if let Err(err) = rx.wait_for(|value| *value).await {
-        tracing::debug!(error = %err, "stop signal channel closed");
-    }
 }
 
 async fn run_dialer_splice(
@@ -665,7 +737,7 @@ async fn run_dialer_splice(
     endpoint_id: String,
     lease_id: String,
     host_rx: oneshot::Receiver<HostJoin>,
-    mut cancel_rx: watch::Receiver<SpliceCancel>,
+    signal: Arc<SpliceSignal>,
 ) {
     let timeout = Duration::from_millis(state.config.host_timeout_ms);
     let outcome = tokio::select! {
@@ -674,35 +746,26 @@ async fn run_dialer_splice(
             Err(_) => WaitOutcome::Cancelled(SpliceCancel::HostGone),
         },
         () = tokio::time::sleep(timeout) => WaitOutcome::TimedOut,
-        signal = wait_for_cancel(&mut cancel_rx) => WaitOutcome::Cancelled(signal),
+        () = signal.token.cancelled() => WaitOutcome::Cancelled(signal.reason()),
+        () = state.cancel.cancelled() => WaitOutcome::Cancelled(SpliceCancel::Shutdown),
     };
     drop(lock(&state.pending).remove(&splice_id));
 
     match outcome {
         WaitOutcome::Joined(join) => {
             let mut host = join.ws;
-            let current = *cancel_rx.borrow();
+            let current = signal.reason();
             if current != SpliceCancel::Active {
                 let (code, reason) = close_info(current);
                 close_socket(&mut dialer, code, reason).await;
                 close_socket(&mut host, code, reason).await;
             } else {
-                Metrics::inc(&state.metrics.splices_total);
-                Metrics::inc(&state.metrics.splices);
-                proxy_splice(
-                    state.clone(),
-                    dialer,
-                    host,
-                    &endpoint_id,
-                    &lease_id,
-                    cancel_rx,
-                )
-                .await;
-                Metrics::dec(&state.metrics.splices);
+                state.metrics.record_splice_opened(&state.config.role_label);
+                proxy_splice(state.clone(), dialer, host, &endpoint_id, &lease_id, signal).await;
             }
         }
         WaitOutcome::TimedOut => {
-            Metrics::inc(&state.metrics.host_timeouts_total);
+            state.metrics.record_host_timeout(&state.config.role_label);
             close_socket(&mut dialer, close_codes::HOST_TIMEOUT, "host_timeout").await;
         }
         WaitOutcome::Cancelled(signal) => {
@@ -720,69 +783,82 @@ async fn proxy_splice(
     host: WebSocket,
     endpoint_id: &str,
     lease_id: &str,
-    cancel_rx: watch::Receiver<SpliceCancel>,
+    signal: Arc<SpliceSignal>,
 ) {
     let (dialer_tx, dialer_rx) = dialer.split();
     let (host_tx, host_rx) = host.split();
-    let cancel_a = cancel_rx.clone();
-    let cancel_b = cancel_rx;
-    let (stop_tx, stop_rx) = watch::channel(false);
-
+    let stop = CancellationToken::new();
     let forward_dialer_to_host = run_half(
         dialer_rx,
         host_tx,
-        cancel_a,
-        stop_rx.clone(),
-        stop_tx.clone(),
+        Arc::clone(&signal),
+        stop.clone(),
         state.clone(),
     );
-    let forward_host_to_dialer = run_half(host_rx, dialer_tx, cancel_b, stop_rx, stop_tx, state);
-    tokio::join!(forward_dialer_to_host, forward_host_to_dialer);
+    let forward_host_to_dialer = run_half(host_rx, dialer_tx, signal, stop, state.clone());
+    let (dialer_half, host_half) = tokio::join!(forward_dialer_to_host, forward_host_to_dialer);
+    state.metrics.record_splice_closed();
+    tokio::join!(close_half(dialer_half), close_half(host_half));
     tracing::debug!(endpoint_id = %endpoint_id, lease_id = %lease_id, "splice closed");
+}
+
+struct HalfExit {
+    rx: SplitStream<WebSocket>,
+    tx: SplitSink<WebSocket, Message>,
+    drain_after_close: bool,
 }
 
 async fn run_half(
     mut rx: SplitStream<WebSocket>,
     mut tx: SplitSink<WebSocket, Message>,
-    mut cancel_rx: watch::Receiver<SpliceCancel>,
-    mut stop_rx: watch::Receiver<bool>,
-    stop_tx: watch::Sender<bool>,
+    cancel: Arc<SpliceSignal>,
+    stop: CancellationToken,
     state: Arc<CellState>,
-) {
+) -> HalfExit {
     let mut code: u16 = 1000;
     let mut reason: &'static str = "normal";
+    let mut drain_after_close = false;
     loop {
-        let current = *cancel_rx.borrow();
-        if current != SpliceCancel::Active {
-            let (cancel_code, cancel_reason) = close_info(current);
+        if cancel.token.is_cancelled() {
+            let signal = cancel.reason();
+            let (cancel_code, cancel_reason) = close_info(signal);
             code = cancel_code;
             reason = cancel_reason;
+            drain_after_close = signal.drains_after_close();
             break;
         }
         tokio::select! {
-            signal = wait_for_cancel(&mut cancel_rx) => {
+            biased;
+            () = cancel.token.cancelled() => {
+                let signal = cancel.reason();
                 let (cancel_code, cancel_reason) = close_info(signal);
                 code = cancel_code;
                 reason = cancel_reason;
+                drain_after_close = signal.drains_after_close();
                 break;
             }
-            () = wait_for_stop(&mut stop_rx) => {
-                let current = *cancel_rx.borrow();
-                if current != SpliceCancel::Active {
-                    let (cancel_code, cancel_reason) = close_info(current);
+            () = stop.cancelled() => {
+                if cancel.token.is_cancelled() {
+                    let signal = cancel.reason();
+                    let (cancel_code, cancel_reason) = close_info(signal);
                     code = cancel_code;
                     reason = cancel_reason;
+                    drain_after_close = signal.drains_after_close();
                 }
+                break;
+            }
+            () = state.cancel.cancelled() => {
+                code = 1001;
+                reason = "server_shutdown";
                 break;
             }
             incoming = rx.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(data))) => {
                         state.observer.record(&data);
-                        Metrics::add(
-                            &state.metrics.splice_bytes_relayed_total,
-                            u64::try_from(data.len()).unwrap_or(u64::MAX),
-                        );
+                        state
+                            .metrics
+                            .add_splice_bytes(u64::try_from(data.len()).unwrap_or(u64::MAX));
                         if tx.send(Message::Binary(data)).await.is_err() {
                             break;
                         }
@@ -808,10 +884,42 @@ async fn run_half(
     {
         tracing::debug!(error = ?err, code, "failed to send splice close frame");
     }
-    if let Err(err) = tx.close().await {
+    if let Err(err) = tx.flush().await {
+        tracing::debug!(error = ?err, code, "failed to flush splice close frame");
+    }
+    stop.cancel();
+    HalfExit {
+        rx,
+        tx,
+        drain_after_close,
+    }
+}
+
+async fn close_half(mut half: HalfExit) {
+    if half.drain_after_close {
+        drain_inbound_after_close(&mut half.rx).await;
+    }
+    if let Err(err) = half.tx.close().await {
         tracing::debug!(error = ?err, "failed to close splice sink");
     }
-    stop_tx.send_replace(true);
+}
+
+async fn drain_inbound_after_close(rx: &mut SplitStream<WebSocket>) {
+    let drain = async {
+        while let Some(incoming) = rx.next().await {
+            match incoming {
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Binary(_) | Message::Text(_) | Message::Ping(_) | Message::Pong(_)) => {
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, drain)
+        .await
+        .is_err()
+    {
+        tracing::debug!("timed out draining peer frames after splice close");
+    }
 }
 
 async fn splice_host(
@@ -846,11 +954,14 @@ async fn splice_host(
         ));
     }
     let host_tx = pending.host_tx;
-    Ok(ws.on_upgrade(move |socket| async move {
-        if host_tx.send(HostJoin { ws: socket }).is_err() {
-            tracing::debug!("dialer splice task ended before host connected");
-        }
-    }))
+    Ok(ws
+        .max_message_size(MAX_SPLICE_FRAME_BYTES)
+        .max_frame_size(MAX_SPLICE_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            if host_tx.send(HostJoin { ws: socket }).is_err() {
+                tracing::debug!("dialer splice task ended before host connected");
+            }
+        }))
 }
 
 async fn internal_revoke(
@@ -865,8 +976,12 @@ async fn internal_revoke(
         request.lease_id.as_deref(),
         SpliceCancel::Revoked,
     );
-    Metrics::inc(&state.metrics.revocations_total);
-    Metrics::add(&state.metrics.kicked_splices_total, kicked);
+    if state.config.role_label != crate::config::Role::Combined.as_str() {
+        state.metrics.record_revocation(&state.config.role_label);
+        state
+            .metrics
+            .add_kicked_splices(&state.config.role_label, kicked);
+    }
 
     let notification = ControlMessage::Revoke {
         endpoint_id: request.endpoint_id.clone(),
@@ -906,13 +1021,23 @@ async fn internal_drain(
     state.require_internal(&headers)?;
     let request: CellDrainRequest = parse_optional_json(&body)?;
     state.draining.store(true, Ordering::Relaxed);
-    Metrics::inc(&state.metrics.drains_total);
+    if state.config.role_label != crate::config::Role::Combined.as_str() {
+        state.metrics.record_drain(&state.config.role_label);
+    }
     if let Some(deadline_ms) = request.deadline_ms {
         let state_for_deadline = state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(deadline_ms)).await;
-            let (kicked, _) = state_for_deadline.cancel_matching(None, None, SpliceCancel::Drained);
-            tracing::info!(kicked_splices = kicked, "drain deadline elapsed");
+        state.tracker.spawn(async move {
+            tokio::select! {
+                () = state_for_deadline.cancel.cancelled() => {}
+                () = tokio::time::sleep(Duration::from_millis(deadline_ms)) => {
+                    let (kicked, _) = state_for_deadline.cancel_matching(
+                        None,
+                        None,
+                        SpliceCancel::Drained,
+                    );
+                    tracing::info!(kicked_splices = kicked, "drain deadline elapsed");
+                }
+            }
         });
     }
     tracing::info!(cell_id = %state.config.cell_id, "cell entered draining state");
@@ -920,13 +1045,10 @@ async fn internal_drain(
 }
 
 /// Periodic HTTP heartbeat loop used by standalone Cells.
-pub(crate) async fn cell_http_heartbeat_loop(
-    state: Arc<CellState>,
-    mut shutdown: watch::Receiver<bool>,
-) {
+pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: CancellationToken) {
     let interval = Duration::from_millis(state.config.heartbeat_interval_ms.max(50));
     loop {
-        if *shutdown.borrow() {
+        if shutdown.is_cancelled() {
             break;
         }
         let heartbeat = HeartbeatRequest {
@@ -943,14 +1065,16 @@ pub(crate) async fn cell_http_heartbeat_loop(
             "{}/v1/cells/heartbeat",
             state.config.director_url.trim_end_matches('/')
         );
-        match state
-            .http
-            .post(url)
-            .header(INTERNAL_SECRET_HEADER, &state.config.internal_secret)
-            .json(&heartbeat)
-            .send()
-            .await
-        {
+        let response = tokio::select! {
+            () = shutdown.cancelled() => break,
+            response = state
+                .http
+                .post(url)
+                .header(INTERNAL_SECRET_HEADER, &state.config.internal_secret)
+                .json(&heartbeat)
+                .send() => response,
+        };
+        match response {
             Ok(response) if response.status().is_success() => {
                 match response.json::<HeartbeatResponse>().await {
                     Ok(ack) if ack.draining => {
@@ -967,11 +1091,7 @@ pub(crate) async fn cell_http_heartbeat_loop(
         }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
+            () = shutdown.cancelled() => break,
         }
     }
 }
@@ -980,11 +1100,11 @@ pub(crate) async fn cell_http_heartbeat_loop(
 pub(crate) async fn combined_heartbeat_loop(
     state: Arc<CellState>,
     store: Arc<dyn RelayStore>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) {
     let interval = Duration::from_millis(state.config.heartbeat_interval_ms.max(50));
     loop {
-        if *shutdown.borrow() {
+        if shutdown.is_cancelled() {
             break;
         }
         let guard = state.route_sync.lock().await;
@@ -1004,11 +1124,7 @@ pub(crate) async fn combined_heartbeat_loop(
         drop(guard);
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
+            () = shutdown.cancelled() => break,
         }
     }
 }
@@ -1022,6 +1138,8 @@ pub(crate) fn build_cell_state(
     metrics: Arc<Metrics>,
     observer: Arc<TrafficObserver>,
     http: reqwest::Client,
+    cancel: CancellationToken,
+    tracker: TaskTracker,
 ) -> Arc<CellState> {
     let director = DirectorClient {
         base_url: config.director_url.clone(),
@@ -1041,5 +1159,7 @@ pub(crate) fn build_cell_state(
         active: Mutex::new(HashMap::new()),
         draining: AtomicBool::new(false),
         route_sync: AsyncMutex::new(()),
+        cancel,
+        tracker,
     })
 }

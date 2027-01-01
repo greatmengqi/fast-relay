@@ -25,17 +25,15 @@ fn test_inner(
     max: usize,
 ) -> (Arc<SessionInner>, mpsc::UnboundedReceiver<WriterMsg>) {
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
-    let (closed_tx, _closed_rx) = watch::channel(false);
-    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let inner = Arc::new(SessionInner {
         role,
         config: MuxConfig::default().with_max_concurrent_streams(max),
         outbound_tx,
         registry: Mutex::new(Registry::new()),
         end_state: Mutex::new(None),
-        closed_tx,
-        shutdown_tx,
-        tasks: Mutex::new(Vec::new()),
+        closed: CancellationToken::new(),
+        shutdown: CancellationToken::new(),
+        tracker: TaskTracker::new(),
         accept_tx: None,
     });
     (inner, outbound_rx)

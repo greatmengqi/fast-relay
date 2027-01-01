@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -17,7 +17,7 @@ use relay_proto::{
     RevokeRequest, RevokeResponse, RouteView, TOKEN_ISSUER, TokenScope, ids::random_id,
     now_unix_ms, validate_cell_id,
 };
-use relay_store::{CellHeartbeat, CellRecord, RelayStore};
+use relay_store::{CellHeartbeat, CellRecord, RelayStore, WalCheckpointMode};
 
 use crate::auth::{
     ADMIN_SECRET_HEADER, INTERNAL_SECRET_HEADER, TokenAuthority, constant_time_eq,
@@ -222,7 +222,7 @@ async fn cell_heartbeat(
             now_unix_ms: now,
         })
         .await?;
-    Metrics::inc(&state.metrics.heartbeats_total);
+    state.metrics.record_heartbeat(&state.config.role_label);
     Ok(Json(HeartbeatResponse {
         ok: true,
         draining: record.draining,
@@ -235,6 +235,7 @@ async fn resolve(
     headers: HeaderMap,
     Json(request): Json<ResolveRequest>,
 ) -> Result<Json<ResolveResponse>, ApiError> {
+    let started = Instant::now();
     let token = bearer_token(&headers)?;
     let claims = state.authority.verify(token)?;
     require_scope(&claims, TokenScope::ClientConnect)?;
@@ -286,7 +287,9 @@ async fn resolve(
         .authority
         .sign_claims(&lease_claims)
         .map_err(ApiError::from)?;
-    Metrics::inc(&state.metrics.resolve_total);
+    state
+        .metrics
+        .record_resolve(&state.config.role_label, started.elapsed());
 
     Ok(Json(ResolveResponse {
         endpoint_id: request.endpoint_id,
@@ -413,8 +416,10 @@ async fn admin_revoke(
             }
         }
     }
-    Metrics::inc(&state.metrics.revocations_total);
-    Metrics::add(&state.metrics.kicked_splices_total, kicked_splices);
+    state.metrics.record_revocation(&state.config.role_label);
+    state
+        .metrics
+        .add_kicked_splices(&state.config.role_label, kicked_splices);
 
     Ok(Json(RevokeResponse {
         revoked: revoked_leases > 0 || kicked_splices > 0,
@@ -456,7 +461,7 @@ async fn admin_drain(
             false
         }
     };
-    Metrics::inc(&state.metrics.drains_total);
+    state.metrics.record_drain(&state.config.role_label);
     Ok(Json(DrainResponse {
         cell_id,
         draining: true,
@@ -491,14 +496,18 @@ async fn internal_verify_lease(
     Ok(Json(LeaseVerifyResponse { valid, reason }))
 }
 
-/// Background reaper that removes Cells whose heartbeat timed out.
+const REVOKED_LEASE_RETENTION_MS: u64 = 60_000;
+const WAL_TRUNCATE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Background reaper that removes stale Cells and prunes expired lease and WAL state.
 pub async fn director_reaper_loop(
     state: Arc<DirectorState>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     let interval = Duration::from_millis((state.config.cell_timeout_ms / 3).max(50));
+    let mut last_wal_truncate = Instant::now();
     loop {
-        if *shutdown.borrow() {
+        if shutdown.is_cancelled() {
             break;
         }
         let now = now_unix_ms();
@@ -510,13 +519,29 @@ pub async fn director_reaper_loop(
             Ok(_) => {}
             Err(err) => tracing::error!(error = %err, "cell reaper failed"),
         }
+        match state
+            .store
+            .cleanup_expired_leases(now, REVOKED_LEASE_RETENTION_MS)
+            .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                tracing::debug!(deleted, "pruned expired leases");
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "lease cleanup failed"),
+        }
+        let checkpoint_mode = if last_wal_truncate.elapsed() >= WAL_TRUNCATE_INTERVAL {
+            last_wal_truncate = Instant::now();
+            WalCheckpointMode::Truncate
+        } else {
+            WalCheckpointMode::Passive
+        };
+        if let Err(err) = state.store.checkpoint_wal(checkpoint_mode).await {
+            tracing::warn!(error = %err, mode = ?checkpoint_mode, "wal checkpoint failed");
+        }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
+            () = shutdown.cancelled() => break,
         }
     }
 }

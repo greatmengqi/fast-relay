@@ -11,12 +11,14 @@ use relay_proto::{
     validate_cell_id, validate_endpoint_id, validate_resource_id,
 };
 use relay_sdk::{
-    ClientConfig, ClientDialer, HostAgent, HostConfig, MuxConfig, MuxTunnel, bridge_mux_stream_tcp,
-    bridge_secure_tcp, init_crypto_provider,
+    ClientConfig, ClientDialer, HostAgent, HostConfig, HostIdentity, HostIdentityPin, MuxConfig,
+    MuxTunnel, bridge_mux_stream_tcp, bridge_secure_tcp, init_crypto_provider,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_DATA_DIR: &str = ".fast-relay";
@@ -51,6 +53,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Run a combined, director or cell server.
     Serve(ServeArgs),
@@ -118,6 +121,30 @@ struct ServeArgs {
     /// Advertised Cell splice capacity.
     #[arg(long)]
     cell_capacity: Option<u32>,
+    /// PEM certificate chain path enabling HTTPS and WSS.
+    #[arg(long, env = "FAST_RELAY_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key path enabling HTTPS and WSS.
+    #[arg(long, env = "FAST_RELAY_TLS_KEY")]
+    tls_key: Option<PathBuf>,
+    /// Control WebSocket idle timeout in milliseconds.
+    #[arg(long)]
+    control_idle_timeout_ms: Option<u64>,
+    /// Maximum HTTP request body size in bytes.
+    #[arg(long)]
+    max_request_body_bytes: Option<usize>,
+    /// Global requests per second limit.
+    #[arg(long)]
+    rate_limit_global_per_second: Option<u32>,
+    /// Global burst limit.
+    #[arg(long)]
+    rate_limit_global_burst: Option<u32>,
+    /// Per-IP requests per second limit.
+    #[arg(long)]
+    rate_limit_per_ip_per_second: Option<u32>,
+    /// Per-IP burst limit.
+    #[arg(long)]
+    rate_limit_per_ip_burst: Option<u32>,
     /// Optional TOML config file (CLI flags override file values).
     #[arg(long)]
     config: Option<PathBuf>,
@@ -141,6 +168,18 @@ struct FileConfig {
     max_splices_per_endpoint: Option<usize>,
     host_timeout_ms: Option<u64>,
     cell_capacity: Option<u32>,
+    #[serde(alias = "tls_cert")]
+    tls_cert_path: Option<PathBuf>,
+    #[serde(alias = "tls_key")]
+    tls_key_path: Option<PathBuf>,
+    rate_limit_enabled: Option<bool>,
+    rate_limit_global_per_second: Option<u32>,
+    rate_limit_global_burst: Option<u32>,
+    rate_limit_per_ip_per_second: Option<u32>,
+    rate_limit_per_ip_burst: Option<u32>,
+    max_request_body_bytes: Option<usize>,
+    request_timeout_ms: Option<u64>,
+    control_idle_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -236,6 +275,12 @@ struct ExposeArgs {
     /// Maximum concurrent logical streams accepted per mux splice.
     #[arg(long, default_value_t = 128)]
     max_streams: usize,
+    /// Optional path storing the persistent host Noise static identity.
+    #[arg(long, env = "FAST_RELAY_IDENTITY_KEY")]
+    identity_key: Option<PathBuf>,
+    /// Optional custom trust root CA (PEM) for WSS connections.
+    #[arg(long, env = "FAST_RELAY_CA_CERT")]
+    ca_cert: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -263,6 +308,12 @@ struct DialArgs {
     /// Maximum concurrent logical streams per mux splice.
     #[arg(long, default_value_t = 128)]
     max_streams: usize,
+    /// Pin the expected host Noise public key as 64 hex characters.
+    #[arg(long, env = "FAST_RELAY_HOST_PUBKEY")]
+    host_pubkey: Option<String>,
+    /// Optional custom trust root CA (PEM) for HTTPS and WSS.
+    #[arg(long, env = "FAST_RELAY_CA_CERT")]
+    ca_cert: Option<PathBuf>,
 }
 
 fn parse_role(value: &str) -> Result<Role, String> {
@@ -276,22 +327,28 @@ fn parse_addr(value: &str) -> Result<SocketAddr> {
 }
 
 fn init_tracing(format: &str) -> Result<()> {
-    let filter = match EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(err) => {
-            eprintln!("warning: invalid RUST_LOG filter ({err}); defaulting to info");
-            EnvFilter::new("info")
+    let filter = if std::env::var_os("RUST_LOG").is_none() {
+        EnvFilter::new("info")
+    } else {
+        match EnvFilter::try_from_default_env() {
+            Ok(filter) => filter,
+            Err(err) => {
+                eprintln!("warning: invalid RUST_LOG filter ({err}); defaulting to info");
+                EnvFilter::new("info")
+            }
         }
     };
     if format.eq_ignore_ascii_case("json") {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
+            .with_writer(std::io::stderr)
             .json()
             .try_init()
             .map_err(|err| anyhow!("failed to initialize tracing: {err}"))?;
     } else {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
+            .with_writer(std::io::stderr)
             .try_init()
             .map_err(|err| anyhow!("failed to initialize tracing: {err}"))?;
     }
@@ -370,6 +427,30 @@ fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Res
     if let Some(cell_capacity) = args.cell_capacity {
         config.cell_capacity = cell_capacity;
     }
+    if let Some(tls_cert) = args.tls_cert {
+        config.tls_cert_path = Some(tls_cert);
+    }
+    if let Some(tls_key) = args.tls_key {
+        config.tls_key_path = Some(tls_key);
+    }
+    if let Some(control_idle_timeout_ms) = args.control_idle_timeout_ms {
+        config.control_idle_timeout_ms = control_idle_timeout_ms;
+    }
+    if let Some(max_request_body_bytes) = args.max_request_body_bytes {
+        config.max_request_body_bytes = max_request_body_bytes;
+    }
+    if let Some(value) = args.rate_limit_global_per_second {
+        config.rate_limit_global_per_second = value;
+    }
+    if let Some(value) = args.rate_limit_global_burst {
+        config.rate_limit_global_burst = value;
+    }
+    if let Some(value) = args.rate_limit_per_ip_per_second {
+        config.rate_limit_per_ip_per_second = value;
+    }
+    if let Some(value) = args.rate_limit_per_ip_burst {
+        config.rate_limit_per_ip_burst = value;
+    }
     Ok(config)
 }
 
@@ -418,6 +499,36 @@ fn apply_file_config(config: &mut ServerConfig, file: FileConfig) -> Result<()> 
     }
     if let Some(cell_capacity) = file.cell_capacity {
         config.cell_capacity = cell_capacity;
+    }
+    if let Some(tls_cert_path) = file.tls_cert_path {
+        config.tls_cert_path = Some(tls_cert_path);
+    }
+    if let Some(tls_key_path) = file.tls_key_path {
+        config.tls_key_path = Some(tls_key_path);
+    }
+    if let Some(rate_limit_enabled) = file.rate_limit_enabled {
+        config.rate_limit_enabled = rate_limit_enabled;
+    }
+    if let Some(value) = file.rate_limit_global_per_second {
+        config.rate_limit_global_per_second = value;
+    }
+    if let Some(value) = file.rate_limit_global_burst {
+        config.rate_limit_global_burst = value;
+    }
+    if let Some(value) = file.rate_limit_per_ip_per_second {
+        config.rate_limit_per_ip_per_second = value;
+    }
+    if let Some(value) = file.rate_limit_per_ip_burst {
+        config.rate_limit_per_ip_burst = value;
+    }
+    if let Some(max_request_body_bytes) = file.max_request_body_bytes {
+        config.max_request_body_bytes = max_request_body_bytes;
+    }
+    if let Some(request_timeout_ms) = file.request_timeout_ms {
+        config.request_timeout_ms = request_timeout_ms;
+    }
+    if let Some(control_idle_timeout_ms) = file.control_idle_timeout_ms {
+        config.control_idle_timeout_ms = control_idle_timeout_ms;
     }
     Ok(())
 }
@@ -558,14 +669,40 @@ fn run_token_issue(data_dir: &Path, args: TokenIssueArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_expose(args: ExposeArgs) -> Result<()> {
+fn read_ca_cert(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let pem =
+        std::fs::read(path).with_context(|| format!("read CA certificate {}", path.display()))?;
+    Ok(Some(pem))
+}
+
+async fn run_expose(args: ExposeArgs, data_dir: PathBuf) -> Result<()> {
     validate_endpoint_id(&args.endpoint).context("invalid --endpoint")?;
     if args.max_streams == 0 {
         bail!("--max-streams must be greater than zero");
     }
-    let config = HostConfig::new(args.cell, args.token, args.endpoint, args.target)
-        .with_max_concurrent_streams(args.max_streams);
+    let identity_path = args
+        .identity_key
+        .unwrap_or_else(|| data_dir.join("host-identity.key"));
+    if let Some(parent) = identity_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create identity directory {}", parent.display()))?;
+    }
+    let identity = HostIdentity::load_or_create(&identity_path)?;
+    let mut config = HostConfig::new(args.cell, args.token, args.endpoint, args.target)
+        .with_max_concurrent_streams(args.max_streams)
+        .with_identity(identity);
+    if let Some(pem) = read_ca_cert(args.ca_cert.as_deref())? {
+        config = config.with_ca_cert_pem(pem);
+    }
     let handle = HostAgent::start(config).await?;
+    println!("{}", handle.public_key_hex());
+    {
+        use std::io::Write as _;
+        std::io::stdout().flush().context("flush host public key")?;
+    }
     tracing::info!(
         cell_id = %handle.cell_id(),
         endpoint = %handle.endpoint_id(),
@@ -584,11 +721,15 @@ async fn run_dial(director: String, args: DialArgs) -> Result<()> {
         bail!("--max-streams must be greater than zero");
     }
     let listen = parse_addr(&args.listen)?;
-    let client = ClientDialer::new(ClientConfig::new(
-        director,
-        args.token,
-        args.endpoint.clone(),
-    ))?;
+    let mut client_config = ClientConfig::new(director, args.token, args.endpoint.clone());
+    if let Some(hex) = args.host_pubkey {
+        let pin = HostIdentityPin::from_hex(&hex).context("invalid --host-pubkey")?;
+        client_config = client_config.with_host_identity_pin(pin);
+    }
+    if let Some(pem) = read_ca_cert(args.ca_cert.as_deref())? {
+        client_config = client_config.with_ca_cert_pem(pem);
+    }
+    let client = ClientDialer::new(client_config)?;
     let tunnel = match args.mode {
         DialMode::Mux => Some(std::sync::Arc::new(MuxTunnel::new(
             client.clone(),
@@ -607,6 +748,8 @@ async fn run_dial(director: String, args: DialArgs) -> Result<()> {
         max_streams = args.max_streams,
         "dialer listening; press Ctrl-C to stop"
     );
+    let cancel = CancellationToken::new();
+    let tracker = TaskTracker::new();
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     loop {
@@ -616,54 +759,76 @@ async fn run_dial(director: String, args: DialArgs) -> Result<()> {
                 tracing::info!("shutdown signal received");
                 break;
             }
+            () = cancel.cancelled() => break,
             accepted = listener.accept() => {
                 let (tcp, peer) = accepted.context("accept local TCP connection")?;
+                let task_cancel = cancel.clone();
                 match &tunnel {
                     Some(tunnel) => {
                         let tunnel = std::sync::Arc::clone(tunnel);
-                        tokio::spawn(async move {
-                            let stream = match tunnel.open_stream().await {
-                                Ok(stream) => stream,
-                                Err(err) => {
-                                    tracing::warn!(peer = %peer, error = %err, "mux open stream failed");
-                                    return;
+                        tracker.spawn(async move {
+                            let work = async move {
+                                let stream = match tunnel.open_stream().await {
+                                    Ok(stream) => stream,
+                                    Err(err) => {
+                                        tracing::warn!(peer = %peer, error = %err, "mux open stream failed");
+                                        return;
+                                    }
+                                };
+                                if let Err(err) = bridge_mux_stream_tcp(stream, tcp).await {
+                                    tracing::debug!(peer = %peer, error = %err, "mux dial bridge ended");
                                 }
                             };
-                            if let Err(err) = bridge_mux_stream_tcp(stream, tcp).await {
-                                tracing::debug!(peer = %peer, error = %err, "mux dial bridge ended");
+                            tokio::select! {
+                                () = task_cancel.cancelled() => {}
+                                () = work => {}
                             }
                         });
                     }
                     None => {
                         let client = client.clone();
-                        tokio::spawn(async move {
-                            let resolved = match client.resolve().await {
-                                Ok(resolved) => resolved,
-                                Err(err) => {
-                                    tracing::warn!(peer = %peer, error = %err, "resolve failed");
-                                    return;
+                        tracker.spawn(async move {
+                            let work = async move {
+                                let resolved = match client.resolve().await {
+                                    Ok(resolved) => resolved,
+                                    Err(err) => {
+                                        tracing::warn!(peer = %peer, error = %err, "resolve failed");
+                                        return;
+                                    }
+                                };
+                                let stream = match client.connect_resolved(&resolved).await {
+                                    Ok(stream) => stream,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            peer = %peer,
+                                            cell_id = %resolved.cell_id,
+                                            error = %err,
+                                            "splice connect failed"
+                                        );
+                                        return;
+                                    }
+                                };
+                                if let Err(err) = bridge_secure_tcp(stream, tcp).await {
+                                    tracing::debug!(peer = %peer, error = %err, "dial bridge ended");
                                 }
                             };
-                            let stream = match client.connect_resolved(&resolved).await {
-                                Ok(stream) => stream,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        peer = %peer,
-                                        cell_id = %resolved.cell_id,
-                                        error = %err,
-                                        "splice connect failed"
-                                    );
-                                    return;
-                                }
-                            };
-                            if let Err(err) = bridge_secure_tcp(stream, tcp).await {
-                                tracing::debug!(peer = %peer, error = %err, "dial bridge ended");
+                            tokio::select! {
+                                () = task_cancel.cancelled() => {}
+                                () = work => {}
                             }
                         });
                     }
                 }
             }
         }
+    }
+    cancel.cancel();
+    tracker.close();
+    if tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("dialer shutdown timed out waiting for connection tasks");
     }
     if let Some(tunnel) = tunnel {
         tunnel.close().await;
@@ -715,7 +880,10 @@ async fn main() -> Result<()> {
                 run_token_issue(&data_dir, args)
             }
         },
-        Command::Expose(args) => run_expose(args).await,
+        Command::Expose(args) => {
+            let data_dir = resolve_data_dir(global_data_dir);
+            run_expose(args, data_dir).await
+        }
         Command::Dial(args) => run_dial(require_director(director)?, args).await,
     }
 }

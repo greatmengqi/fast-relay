@@ -26,6 +26,14 @@ pub enum SdkError {
     /// E2EE handshake validation failure.
     #[error("handshake failed: {0}")]
     Handshake(String),
+    /// The host static identity key did not match the dialer's pin.
+    #[error("host identity mismatch: expected {expected}, got {actual}")]
+    HostKeyMismatch {
+        /// Expected lowercase hex public key.
+        expected: String,
+        /// Observed lowercase hex public key.
+        actual: String,
+    },
     /// Non-2xx HTTP response from the Director or Cell.
     #[error("http status {status}: {body}")]
     HttpStatus {
@@ -83,6 +91,7 @@ impl SdkError {
             | Self::Io(_)
             | Self::Crypto(_)
             | Self::Handshake(_)
+            | Self::HostKeyMismatch { .. }
             | Self::Closed { .. }
             | Self::Timeout(_)
             | Self::UnexpectedFrame(_)

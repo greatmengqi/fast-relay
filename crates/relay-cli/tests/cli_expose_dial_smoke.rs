@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_expose_and_dial_roundtrip() {
     let dir: TempDir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().to_string_lossy().into_owned();
     let server = start_combined(
         ServerConfig::default()
             .with_listen_addr("127.0.0.1:0".parse().expect("addr"))
@@ -47,6 +48,8 @@ async fn cli_expose_and_dial_roundtrip() {
 
     let echo_addr = start_echo_server().await;
     let _expose = ChildGuard::new(spawn_cli(&[
+        "--data-dir",
+        &data_dir,
         "expose",
         "--endpoint",
         "echo@cli",

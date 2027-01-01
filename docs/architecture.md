@@ -66,9 +66,9 @@ flowchart LR
 | Crate | Key modules | Notes |
 | --- | --- | --- |
 | `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `mux.rs`, `ids.rs`, `hex.rs` | Pure data types, validation, constants, handshake mode and binary mux frame codec; no async runtime or storage. |
-| `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `models.rs`, `migrations/0001_init.sql` | Object-safe async trait using boxed futures; SQLite via `sqlx`. |
-| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `tls.rs`, `error.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful shutdown. |
-| `relay-sdk` | `e2ee.rs`, `transport.rs`, `mux.rs`, `mux_tunnel.rs`, `host.rs`, `client.rs` | Host agent, client dialer, mux session/streams/tunnel, E2EE session/record layer, WebSocket TLS setup. Does not depend on `relay-core`. |
+| `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `models.rs`, `migrations/0001_init.sql` | Object-safe async trait using boxed futures; SQLite via `sqlx`, with embedded versioned migrations (`sqlx::migrate!`). |
+| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `rate_limit.rs`, `tls.rs`, `error.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful cancellation/task-tracked shutdown; rate limit, HTTP limits, metrics and native TLS live here. |
+| `relay-sdk` | `e2ee.rs`, `transport.rs`, `mux.rs`, `mux_tunnel.rs`, `host.rs`, `client.rs` | Host agent, client dialer, mux session/streams/tunnel, Noise XX (`snow`) E2EE session/record layer with persistent host identity/pinning, `backon` reconnect/retry, WebSocket TLS/custom-CA setup. Does not depend on `relay-core`. |
 | `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, `expose`/`dial` processes. |
 
 Dependency direction: `relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`;
@@ -114,11 +114,23 @@ sequenceDiagram
     C->>C: register endpoint (new connection supersedes old one)
     C-->>H: Text JSON ControlMessage::HelloAck{cell_id, endpoint_id, heartbeat_interval_ms}
     loop keepalive
-        H->>C: WebSocket Ping
+        H->>C: WebSocket Ping / Pong
+        C->>C: idle timeout closes silent Control session (1000 control_idle_timeout)
     end
     C-->>H: Text JSON ControlMessage::OpenSplice{splice_id, endpoint_id, lease_id, expires_at_unix_ms}
     C-->>H: Text JSON ControlMessage::Revoke{...} (on admin revoke)
 ```
+
+The Cell enforces `control_idle_timeout_ms` (default 75 s): it pings every half
+interval and closes a silent Control WebSocket with code `1000` and reason
+`control_idle_timeout`. Closing unregisters the endpoint, syncs routes, and
+cancels matching active splices with `HostGone` (`4404`). Control frames use
+`MAX_CONTROL_FRAME_BYTES` (64 KiB) as the WebSocket message/frame limit.
+`HostAgent` sends keepalive pings and, on an unexpected disconnect, reconnects
+with `backon` exponential backoff and jitter (default 100 ms to 2 s), then
+repeats `Hello`/`HelloAck` so the endpoint is registered again before serving
+new splices. Cancellation and permanent authentication failures (HTTP `401`/
+`403`, close `4401`/`4403`) stop reconnecting.
 
 In combined mode endpoint registration synchronizes routes immediately through
 `sync_routes_if_shared`; a `tokio::sync::Mutex` (`CellState::route_sync`)
@@ -190,7 +202,9 @@ States on a Cell:
    timeout expires (`4408 host_timeout`), the host never joins/endpoint goes
    offline (`4404`), or a cancellation is applied.
 
-Cancellation signals use a `watch::channel<SpliceCancel>` per splice:
+Cancellation signals use a per-splice `Arc<SpliceSignal>` (wrapping a
+`CancellationToken` from `tokio-util` and the chosen `SpliceCancel` reason);
+active proxy tasks are registered in a `TaskTracker`:
 
 | Cancellation | Trigger | Close code sent to both peers |
 | --- | --- | --- |
@@ -198,9 +212,9 @@ Cancellation signals use a `watch::channel<SpliceCancel>` per splice:
 | `Drained` | Drain deadline elapsed on Cell, or heartbeat-ack draining cancels on demand | `4002` |
 | `HostGone` | Host Control connection unregisters endpoint | `4404` |
 
-Forwarding halves select on the cancellation watch, the peer stop signal and
+Forwarding halves select on the cancellation token, the peer stop token and
 incoming frames. On exit each half sends a WebSocket Close frame with the chosen
-code and closes its sink; the other half is signalled via `stop_tx` so both
+code and closes its sink; the other half is signalled via `stop.cancel()` so both
 directions terminate promptly. Cleanup removes the splice from `active` and
 `pending`, releasing quota.
 
@@ -209,65 +223,82 @@ error (`4400`). The Cell never parses or decrypts binary splice frames.
 
 ### 5.2 E2EE handshake and record layer
 
-Implemented in `crates/relay-sdk/src/e2ee.rs` and `transport.rs`.
+Implemented in `crates/relay-proto/src/e2ee.rs`,
+`crates/relay-sdk/src/e2ee.rs` and `transport.rs` using `snow` Noise XX
+(`Noise_XX_25519_ChaChaPoly_SHA256`).
 
-1. Client generates an ephemeral X25519 key pair and sends a binary frame
-   containing JSON `HandshakeFrame::ClientHello{version: 1, splice_id, public_key, mode}`
-   (hex-encoded 32-byte public key; `mode` is `raw` or `mux_v1` and a missing
-   field defaults to `raw` for legacy clients).
-2. Host receives it, validates version and `splice_id` match the `OpenSplice`,
-   generates its own ephemeral X25519 key pair, derives the session, and replies
-   with `HandshakeFrame::ServerHello` echoing the selected `mode`. The dialer
-   rejects a `ServerHello` whose mode differs from the requested mode, so a
-   silent downgrade fails the handshake instead of falling back to `raw`.
-3. Both sides compute:
-   - `shared = X25519(ephemeral_secret, peer_public)`; reject non-contributory
-     (low-order) shared secrets.
-   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id || mode_tag)`
-     where `mode_tag` is `0x00` for `raw` and `0x01` for `mux_v1`, binding the
-     negotiated framing mode into the key transcript.
-   - `prk = HMAC-SHA256(salt, shared)`
-   - `c2h_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 client-to-host key")`
-   - `h2c_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 host-to-client key")`
-4. Each direction uses ChaCha20-Poly1305 with a 12-byte nonce
-   (`4 zero bytes || 8-byte little-endian counter`, starting at 0) and AAD
-   `"fast-relay-v1 c2h " || splice_id` (or `h2c`). Each WebSocket binary frame
-   after the handshake is exactly one ciphertext record (plaintext + 16-byte
-   tag). Record counters are directional and must not repeat or reorder;
-   authentication failures do not advance the receive counter.
-5. `SecureStream::send` splits plaintext into chunks of at most
-   `MAX_PLAINTEXT_CHUNK_BYTES` (32 KiB) and sends one record per chunk; `recv`
-   returns decrypted chunks until a clean close (`Ok(None)`) or an abnormal close
-   (`Err(Closed{code, reason})`). `SecureStream::mode()` exposes the negotiated
-   framing mode to the SDK.
-
-Keys are zeroized on drop (`zeroize`). `EphemeralKey`, `RecordSender`,
-`RecordReceiver`  do not implement `Clone`; the session splits into independent
-send/receive halves so host bridging and CLI dial bridging can run two tasks.
+1. Both sides construct the same Noise prologue from the splice metadata:
+   `handshake_prologue(splice_id, mode)` is
+   `"fast-relay-noise-xx-v" || version(1 byte) || mode_tag(1 byte) ||
+   u16_be(len(splice_id)) || splice_id`, where `mode_tag` is `0x00` for `raw`
+   and `0x01` for `mux_v1`. Every handshake message authenticates an identical
+   metadata payload (`"fast-relay-handshake-v" || version || mode_tag ||
+   len+splice_id`).
+2. The dialer starts a Noise XX initiator with an ephemeral X25519 key pair and
+   sends message 1 in binary WS frame `HandshakeFrame::ClientHello{version: 1,
+   splice_id, public_key: hex(noise_msg1), mode}`. The host validates the frame
+   version, `splice_id`, and `mode`, runs Noise XX responder with its static
+   host identity (`HostIdentity`, a persistent X25519 key pair; CLI default
+   `<data_dir>/host-identity.key`, owner-only Unix permissions, overridable via
+   `--identity-key`), and replies with `HandshakeFrame::ServerHello` carrying
+   message 2. The dialer validates `ServerHello`, extracts the host static key
+   learned by Noise XX, checks `HostIdentityPin` (`Pinned([u8; 32])` or
+   `Unpinned`; `Pinned` mismatch returns `SdkError::HostKeyMismatch`), then sends
+   message 3 in `HandshakeFrame::ClientFinish`. The host validates `ClientFinish`
+   and both sides enter `snow::TransportState`.
+3. `HandshakeFrame` JSON is carried in binary WebSocket frames before transport
+   records begin. A missing `mode` field decodes as legacy `raw`; a mode or
+   `splice_id` mismatch fails the handshake rather than silently downgrading.
+   Because version, mode, and splice id are in both the prologue and the
+   authenticated Noise payload, they cannot be swapped by a relay Cell.
+4. `RecordSender::seal` / `RecordReceiver::open` wrap the shared
+   `snow::TransportState` (protected by a mutex) and enforce one Noise message
+   per splice binary frame. `SecureStream::send` splits plaintext into chunks of
+   at most `MAX_PLAINTEXT_CHUNK_BYTES` (32 KiB), sealing one record per chunk;
+   `recv` returns decrypted chunks until a clean close (`Ok(None)`) or an
+   abnormal close (`Err(Closed{code, reason})`). Splice frames are capped at
+   `MAX_SPLICE_FRAME_BYTES` (32768 + 16 bytes). `SecureStream::mode()` exposes
+   the negotiated framing mode to the SDK.
+5. `HostIdentity` zeroizes its static secret on drop (`zeroize`);
+   `RecordSender`, `RecordReceiver`, and `E2eeSession` do not implement `Clone`.
+   The session splits into independent send/receive halves so host bridging and
+   CLI dial bridging can run two tasks. The Cell only sees opaque handshake
+   metadata and ciphertext records; it never holds Noise keys or plaintext.
 
 ### 5.3 Host and dialer bridging
 
 - `HostAgent::start` connects `/v1/control`, sends `Hello`, waits for
-  `HelloAck` (so callers know the endpoint is registered), then spawns a loop
-  that pings the Control socket and handles `OpenSplice` messages. For each
-  `OpenSplice` it spawns a task: connect `/v1/splice/host`, perform server-side
-  E2EE handshake, then dispatch on the negotiated mode:
+  `HelloAck` (so callers know the endpoint is registered), then spawns a
+  task-tracked Control lifecycle that pings the Control socket and handles
+  `OpenSplice` messages. If the Control connection drops unexpectedly, the
+  lifecycle retries `Hello`/`HelloAck` re-registration with `backon`
+  `ExponentialBuilder` backoff and jitter (`HostConfig` reconnect delays,
+  default 100 ms to 2 s), unless the agent is shutting down or authentication
+  failed permanently (HTTP 401/403, close 4401/4403). For each `OpenSplice` it
+  spawns a tracked task: connect `/v1/splice/host`, perform server-side Noise XX
+  handshake with the host identity, then dispatch on the negotiated mode:
   - `raw`: connect the local TCP target and run `bridge_secure_tcp`.
   - `mux_v1`: build a host `MuxSession` with `max_concurrent_streams` (default
     128), accept each client-opened logical stream, connect an independent local
     TCP target connection per stream, and run `bridge_mux_stream_tcp`. One
     physical Cell splice serves all logical streams.
+- `HostHandle::shutdown` cancels the Control lifecycle first and bounds the wait
+  for the Control socket close so the Cell can unregister the endpoint and
+  cancel active splices with `4404`; it then cancels splice tasks, closes the
+  `TaskTracker`, and waits up to 5 s for teardown.
 - `ClientDialer` posts `/v1/resolve`, then connects `/v1/splice?splice_id=...`
-  with the lease token, performs the client-side handshake, and returns a
-  `SecureStream`. `ClientDialer::connect`/`connect_resolved` keep the legacy
-  `raw` behavior; `connect_mux`, `connect_mux_with_config`, and
-  `connect_mux_resolved` negotiate `mux_v1` and return a `MuxSession`.
+  with the lease token, performs the client-side Noise XX handshake (validating
+  the host pin if configured), and returns a `SecureStream`.
+  `ClientDialer::connect`/`connect_resolved` keep the legacy `raw` behavior;
+  `connect_mux`, `connect_mux_with_config`, and `connect_mux_resolved` negotiate
+  `mux_v1` and return a `MuxSession`. Both HTTPS resolve and WSS splices use an
+  optional custom root CA (`ca_cert_pem` / CLI `--ca-cert`) via rustls.
 - `bridge_secure_tcp` splits both the stream and TCP socket into owned halves
   and runs two pumps concurrently (`tcp -> encrypt -> WS`, `WS -> decrypt -> tcp`);
-  when either direction finishes, the other task is aborted and the TCP write
-  half is shut down. `bridge_mux_stream_tcp` does the same for one `MuxStream`
-  but preserves half-close: a clean EOF on one direction sends `Fin` and lets
-  the opposite direction drain until its own EOF.
+  when either direction finishes, the other direction future is dropped
+  (cancelled) and the TCP write half is shut down. `bridge_mux_stream_tcp` does
+  the same for one `MuxStream` but preserves half-close: a clean EOF on one
+  direction sends `Fin` and lets the opposite direction drain until its own EOF.
 
 ### 5.4 Single-splice multiplexing (`mux_v1`)
 
@@ -315,8 +346,10 @@ records and never sees stream counts, stream ids, control frames or plaintext.
   AsyncWrite`, supports `shutdown()` -> `Fin`, `reset(ResetCode)`, and
   `into_split()` (`MuxStreamReader`/`MuxStreamWriter`); `MuxTunnel` lazily
   resolves and shares one mux splice across local TCP connections, rebuilds on
-  the next `open_stream` if the cached session died, and returns auth failures
-  normally.
+  the next `open_stream` if the cached session died using `backon` bounded
+  retries (2 attempts, 25-200 ms backoff with jitter), and fast-fails revoked,
+  unauthorized/forbidden, host-pin-mismatch, and stream-limit errors without
+  retrying.
 - **CLI and quotas**: `fast-relay expose` serves both `raw` and `mux_v1` clients
   and accepts `--max-streams`; `fast-relay dial` defaults to `--mode mux`
   (shared lazy splice, `--max-streams`) and still supports `--mode raw`. With a
@@ -364,14 +397,26 @@ fires.
 
 ### 6.3 Observability
 
-`GET /healthz` returns `{status, role, version}`; `GET /metrics` renders
-Prometheus text counters:
+`GET /healthz` returns `{status, role, version}`; `GET /metrics` renders text
+exposition from an official `prometheus-client` `Registry`:
 
-`fast_relay_controls`, `fast_relay_controls_total`, `fast_relay_splices`,
-`fast_relay_splices_total`, `fast_relay_splice_bytes_relayed_total`,
-`fast_relay_revocations_total`, `fast_relay_kicked_splices_total`,
-`fast_relay_resolve_total`, `fast_relay_heartbeats_total`,
-`fast_relay_drains_total`, `fast_relay_host_timeouts_total`.
+- Gauges: `fast_relay_controls`, `fast_relay_splices`.
+- Counters (stored in `Family` values and rendered with `_total` and a `role`
+  label such as `role="combined"`, `role="director"`, or `role="cell"`):
+  `fast_relay_control_registrations_total`,
+  `fast_relay_splices_created_total`, `fast_relay_revocations_total`,
+  `fast_relay_kicked_splices_total`, `fast_relay_resolve_total`,
+  `fast_relay_heartbeats_total`, `fast_relay_drains_total`,
+  `fast_relay_host_timeouts_total`. `fast_relay_splice_bytes_relayed_total` is
+  an unlabelled counter.
+- Histogram: `fast_relay_resolve_duration_seconds` with exponential buckets,
+  `_sum`, and `_count`, observed on every successful resolve.
+- Rate-limit counter: `fast_relay_rate_limited_total{scope="ip"|"global"}`.
+
+In combined mode the shared Director/Cell `Metrics` instance avoids double
+counting shared operations: the Director records revocations/kicked splices and
+drains under `role="combined"`, while the Cell skips duplicate increments for
+that role; standalone roles record their own labelled metrics.
 
 `fast_relay_splices` counts physical WebSocket splices, not logical mux streams,
 so one mux splice serving many streams still reports `1`.
@@ -394,8 +439,9 @@ Migration `crates/relay-store/migrations/0001_init.sql`:
 
 `RelayStore` is an object-safe trait (`Box<dyn Future + Send>`) so it can be
 wrapped in `Arc<dyn RelayStore>`; the SQLite implementation uses
-`SqliteStore::open(path)` with migrations embedded via `include_str!` and
-`sqlx::raw_sql`, and enforces foreign keys/WAL where applicable. A PostgreSQL
+`SqliteStore::open(path)` and runs `sqlx::migrate!("./migrations").run(&pool)`
+so migrations are embedded, checksum-tracked in `_sqlx_migrations`, and applied
+exactly once; it enforces foreign keys/WAL where applicable. A PostgreSQL
 implementation can satisfy the same trait without changing `relay-core`.
 
 ## 8. Configuration and operation notes
@@ -409,12 +455,46 @@ implementation can satisfy the same trait without changing `relay-core`.
   PEM, owner-only Unix permissions) and derives `kid = fr-<sha256(pubkey)[..8]>`.
   The private key never leaves the Director/combined process except through
   operator tooling (`token issue` reads the same file).
-- `tls::init_crypto_provider` (and the SDK equivalent) install `aws_lc_rs` as
-  the rustls provider once before creating HTTPS/WSS clients; both `ws://` and
-  `wss://` (webpki roots) are supported by the SDK.
-- Graceful shutdown (`RunningServer::shutdown`) signals background loops via a
-  watch channel and waits up to 2 seconds for serve/reaper/heartbeat tasks
-  before aborting.
+- **Native TLS (rustls + tokio-rustls, no `axum-server`)**: setting both
+  `--tls-cert <pem>` (certificate chain) and `--tls-key <pem>` (private key), or
+  `tls_cert_path`/`tls_key_path` in TOML, or `FAST_RELAY_TLS_CERT`/
+  `FAST_RELAY_TLS_KEY`, makes `RelayListener` perform a `tokio_rustls::
+  TlsAcceptor` handshake per accepted stream and switches advertised URLs to
+  `https://` and `wss://`. Both flags must be set together; when unset the
+  server stays plaintext. `tls::init_crypto_provider` (and the SDK equivalent)
+  install `aws_lc_rs` as the rustls provider once before creating TLS
+  listeners/clients. SDK/CLI clients support webpki roots plus a custom root CA
+  PEM (`ca_cert_pem` / `--ca-cert`) for private-CA HTTPS resolves and WSS
+  splices; the combined internal HTTP client also trusts the configured cert
+  chain.
+- **Pre-auth HTTP hardening**: `governor` middleware runs before authentication
+  and body parsing with global and per-IP token buckets (defaults 10,000/s
+  burst 20,000 and 500/s burst 1,000; configurable in TOML/CLI) and returns
+  HTTP `429` JSON `{"error":"rate_limited","message":...}` while incrementing
+  `fast_relay_rate_limited_total{scope=...}`. `tower-http` layers add
+  `RequestBodyLimitLayer` (default 1 MiB, overflow `413`), `TimeoutLayer`
+  (default 30 s, `408`), and `TraceLayer` for request tracing.
+- **WebSocket limits and Control idle timeout**: Control WebSockets enforce
+  `MAX_CONTROL_FRAME_BYTES` (64 KiB); splice WebSockets enforce
+  `MAX_SPLICE_FRAME_BYTES` (32768 + 16 = 32784 bytes). Host Control sessions
+  time out after `control_idle_timeout_ms` (default 75 s) with Ping every half
+  interval, close code `1000 control_idle_timeout`, endpoint unregistration, and
+  `HostGone` cancellation of active splices; a lost host is therefore cleaned
+  up automatically.
+- **Host identity and reconnect**: `fast-relay expose` persists the host Noise
+  static identity at `<data_dir>/host-identity.key` by default (override
+  `--identity-key` / `FAST_RELAY_IDENTITY_KEY`, Unix mode 0600), prints the
+  64-character hex public key on stdout once registered, and `dial` can pin it
+  with `--host-pubkey` / `FAST_RELAY_HOST_PUBKEY`. `HostAgent` reconnects Control
+  with `backon` exponential backoff/jitter (default 100 ms to 2 s) and
+  re-registers; `MuxTunnel` uses bounded backoff retries when rebuilding a dead
+  mux splice and fast-fails permanent auth/revocation/pin errors.
+- **Graceful shutdown**: `RunningServer::shutdown` cancels its
+  `CancellationToken`, closes its `TaskTracker`, and waits up to 5 seconds for
+  the axum serve loop, Director reaper, Cell heartbeat, drain deadline timer,
+  active splice proxy tasks, and other background tasks; `HostAgent`, Mux
+  sessions/tunnels, and the CLI dial listener/per-connection tasks use the same
+  cancellation + task tracking pattern so shutdown does not leak tasks or hang.
 - Mux stream limits default to 128 (`MuxConfig::max_concurrent_streams`,
   `HostConfig::max_concurrent_streams`; CLI `--max-streams` on both `expose`
   and `dial`). `max_splices_per_endpoint` still limits physical splices per
@@ -425,7 +505,7 @@ implementation can satisfy the same trait without changing `relay-core`.
 | Test (file) | Path exercised | Key assertions |
 | --- | --- | --- |
 | `combined_e2ee_blind_relay` (`crates/relay-core/tests/combined_blind_relay.rs`) | Combined server, real TCP echo target, HostAgent, ClientDialer resolve/splice, chunking, traffic observer | E2EE round-trip, 100 KB payload reassembly, relayed frames contain no plaintext marker, total relayed bytes > marker size. |
-| `in_flight_revoke_kicks_splice_and_rejects_old_lease` (`crates/relay-core/tests/revoke_in_flight.rs`) | Admin revoke HTTP, cell cancellation watch, close code, lease verification | Revoke response has `revoked_leases >= 1`, `notified_cells >= 1`, `kicked_splices >= 1`; dialer receives close `4001` within 2 s; old lease reconnect gets HTTP `401`; fresh lease still works. |
+| `in_flight_revoke_kicks_splice_and_rejects_old_lease` (`crates/relay-core/tests/revoke_in_flight.rs`) | Admin revoke HTTP, cell cancellation signal, close code, lease verification | Revoke response has `revoked_leases >= 1`, `notified_cells >= 1`, `kicked_splices >= 1`; dialer receives close `4001` within 2 s; old lease reconnect gets HTTP `401`; fresh lease still works. |
 | `separated_director_cells_drain_reroute` (`crates/relay-core/tests/separated_drain_reroute.rs`) | Director + 2 Cells, HTTP heartbeats, JWKS verification, sticky routes, drain deadline, re-route | Both cells healthy in status, route initially cell-1, drain cell-1 kicks splice `4002`, next resolve returns cell-2 and round-trips, draining cell rejects old lease with `503`, status reports draining. |
 | `unidirectional_permissions_and_quota` (`crates/relay-core/tests/permissions_and_quota.rs`) | Token scope/endpoint/expiry, expired lease token, per-endpoint quota | Host token resolve `403`, client token host registration `403`, wrong endpoint token `403`, expired client `401`, expired lease `401`, second concurrent splice `429 quota_exceeded`, first splice unaffected, slot released after close. |
 | `mux_quota_blind_relay` (`crates/relay-core/tests/mux_quota_blind_relay.rs`) | `max_splices_per_endpoint = 1`, 20 concurrent mux streams, Cell metrics, traffic observer | All streams echo distinct payloads; `fast_relay_splices == 1`; no plaintext marker and no decodable `MuxFrame` observed by the Cell. |
@@ -434,8 +514,14 @@ implementation can satisfy the same trait without changing `relay-core`.
 | `mux_revoke_cascade` (`mux_revoke_cascade.rs`) | In-flight revoke over mux, session cascade, lease rejection | Session closes with `4001`; all active streams read/write errors contain `code=4001` and `reason=revoked` within 2 s; old lease gets HTTP `401`; fresh mux lease works. |
 | `mux_stream_limit` (`mux_stream_limit.rs`) | Host and client `max_concurrent_streams`, excess rejection, slot reuse | Host rejects fourth stream with `Reset(StreamLimitExceeded)` while session and three streams survive; client returns `SdkError::StreamLimitExceeded`; dropped stream frees slot. |
 | `mux_tunnel_and_raw_compat` (`mux_tunnel_and_raw_compat.rs`) | Raw `ClientDialer::connect`, mux coexistence, `MuxTunnel` reuse and rebuild, host-gone cascade | Raw and mux splices work concurrently; tunnel lazily opens and shares one splice across streams; host shutdown yields `4404` stream errors; next `open_stream` rebuilds; invalid token returns auth error. |
+| `noise_anti_mitm` (`noise_anti_mitm.rs`) | Noise XX host identity/pinning, wrong-pin rejection, traffic observer, persisted identity reload | Pinned public key completes handshake and round-trip; wrong pin returns `SdkError::HostKeyMismatch`; Cell `TrafficObserver` sees zero plaintext; reloading the identity file yields the same public key. |
+| `http_limits` (`http_limits.rs`) | Pre-auth per-IP and global `governor` limiters, 429 JSON, rate-limit metric, body limit | Low thresholds return `429` `rate_limited` with `fast_relay_rate_limited_total{scope="ip"}`/`{scope="global"}`; oversized request body returns `413`; small body still succeeds. |
+| `host_reconnect` (`host_reconnect.rs`) | `HostAgent` Control reconnect with `backon`, server restart same address/data dir | Unexpected Control disconnect triggers automatic backoff reconnect and re-registration; a new dial after restart succeeds. |
+| `control_idle_timeout` (`control_idle_timeout.rs`) | Silent Control WS with short `control_idle_timeout_ms`, endpoint cleanup, metrics | Idle Control connection is closed, endpoint/routes removed, matching active splices cancelled, controls gauge returns to 0, registration metric labelled `role="combined"`. |
+| `tls_https_wss` (`tls_https_wss.rs`) | Native tokio-rustls HTTPS/WSS with ephemeral rcgen CA/leaf chain, custom CA client, combined internal TLS | HTTPS health check succeeds with custom CA; ClientDialer does `https://` resolve + `wss://` mux round-trip; admin HTTPS revoke works through the combined internal client. |
+| `metrics_shutdown` (`metrics_shutdown.rs`) | Combined metrics double-count regression, Prometheus text validity, histogram/labels, `RunningServer::shutdown` | Revoke/kicked/drain counted once under `role="combined"`; `/metrics` has valid `# TYPE`/histogram bucket/sum/count and labels; shutdown cancels active host/splice tasks within grace period without hanging. |
 | `cli_serve_token_status_revoke_drain` (`crates/relay-cli/tests/cli_admin_smoke.rs`), `cli_expose_and_dial_roundtrip` (`crates/relay-cli/tests/cli_expose_dial_smoke.rs`), `cli_expose_dial_mux_carries_many_connections_over_one_splice` (`crates/relay-cli/tests/cli_expose_dial_mux.rs`) | Compiled `fast-relay` binary | Token issuance, `serve` health, `status`, `revoke`, `cell drain`, `expose`, `dial` real TCP echo round-trip; under quota 1, 16 concurrent ~50 KiB local TCP connections succeed over one default-mux splice (`fast_relay_splices 1`). |
-| Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite migrations/sticky routes/reaper/revocation, auth/JWKS cache, metrics rendering, E2EE round-trip/tamper/replay/low-order/mismatch/oversize, mux frame boundaries/malformed rejection, window flow control, half-close, reset/session errors, stream limits, mode transcript binding. |
+| Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite versioned migrations/sticky routes/reaper/revocation, auth/JWKS cache, Prometheus metrics rendering, Noise XX round-trip/tamper/replay/pin-mismatch/oversize and handshake metadata binding, mux frame boundaries/malformed rejection, window flow control, half-close, reset/session errors, stream limits. |
 
 CI runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
@@ -444,16 +530,19 @@ CI runs `cargo fmt --all -- --check`,
 
 ## 10. Known limitations and roadmap
 
-- **Endpoint authentication**: add a host long-term Ed25519/ECDSA identity key or
-  pairing code and bind it into the E2EE handshake (transcript signature) so a
-  compromised Cell cannot MITM; current V1 E2EE is unauthenticated.
+- **Client identity and key distribution**: Noise XX authenticates the host's
+  persistent X25519 static key, and dialers can pin it with `--host-pubkey`
+  (unpinned dialers use trust-on-first-use). There is no client static identity
+  or host-side client pinning, and host public keys must be distributed/pinned
+  out of band; key rotation and PKI integration are future work.
 - **PostgreSQL store**: implement `RelayStore` on PostgreSQL for multi-region
   Director HA; SQLite is single-node.
 - **Token issuance API**: operator tokens are minted offline from the signing
   key (`token issue`); an online OIDC/team-backed issuance service is out of
   scope for the MVP.
-- **Advanced routing**: health is heartbeat-timeout based; active probes,
-  weighted/region routing, and per-token rate limits are future work.
+- **Advanced routing and limits**: health is heartbeat-timeout based; active
+  probes, weighted/region routing, per-token limits, and distributed rate
+  limiting are future work (pre-auth IP/global `governor` limits exist).
 - **Payload framing**: `mux_v1` provides multiplexed byte streams with 32 KiB
   frame slicing and per-stream flow control, but stream reads remain byte
   streams; applications that require exact message boundaries must encode their
