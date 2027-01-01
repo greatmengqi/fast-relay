@@ -1,0 +1,373 @@
+# fast-relay architecture
+
+This document describes the V1 MVP design: components, wire flows, data model,
+state machines, and the security boundary. Code is the source of truth; file
+references point at the implementation.
+
+## 1. Roles and topology
+
+`fast-relay` has two logical roles:
+
+- **Director** (control plane): owns the ES256 signing key, issues short-lived
+  lease tokens, tracks Cells via heartbeats, computes sticky endpoint -> Cell
+  routes, exposes admin APIs (`status`, `revoke`, `drain`) and JWKS, and pushes
+  revoke/drain notifications to Cells.
+- **Cell** (data plane): terminates host Control WebSockets, receives dialer
+  WebSocket splices, asks the Director to verify leases, enforces quotas, and
+  blindly forwards encrypted frames between dialer and host. It also applies
+  revoke/drain cancellations in real time.
+
+A single process can run both roles (`--role combined`), or they can be deployed
+separately (`--role director`, `--role cell`). In separated mode Cells
+authenticate to the Director with a shared `internal_secret` and verify capability
+tokens using the Director's JWKS.
+
+### Combined mode
+
+```mermaid
+flowchart LR
+    subgraph Host network (zero inbound)
+        Host[HostAgent] -->|outbound TCP target| Target[(Local TCP service)]
+    end
+    Client[Clients / ClientDialer] -->|HTTP resolve| Director
+    Client -->|WS splice + E2EE records| Cell
+    Host -->|outbound WS Control| Cell
+    subgraph fast-relay combined process
+        Director[Director API<br/>jwks, resolve, admin]
+        Cell[Cell<br/>control, splice relay, quota]
+        Store[(SQLite<br/>cells, routes, leases, revocations)]
+        Director <--> Store
+        Director -->|internal HTTP push<br/>revoke / drain| Cell
+        Cell -->|internal lease verify| Director
+    end
+```
+
+### Separated mode
+
+```mermaid
+flowchart LR
+    Host[HostAgent] -->|WS Control + host splice| C1[Cell 1]
+    Host -.->|also registered on| C2[Cell 2]
+    Client[ClientDialer] -->|POST /v1/resolve| D[Director]
+    Client -->|WS splice| C2
+    D -->|internal HTTP revoke/drain| C1
+    D -->|internal HTTP revoke/drain| C2
+    C1 -->|HTTP heartbeat| D
+    C2 -->|HTTP heartbeat| D
+    C1 -->|POST /v1/internal/leases/verify| D
+    C2 -->|POST /v1/internal/leases/verify| D
+    D --- Store[(SQLite)]
+```
+
+## 2. Crate map
+
+| Crate | Key modules | Notes |
+| --- | --- | --- |
+| `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `ids.rs`, `hex.rs` | Pure data types, validation, constants; no async runtime or storage. |
+| `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `models.rs`, `migrations/0001_init.sql` | Object-safe async trait using boxed futures; SQLite via `sqlx`. |
+| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `tls.rs`, `error.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful shutdown. |
+| `relay-sdk` | `e2ee.rs`, `transport.rs`, `host.rs`, `client.rs` | Host agent, client dialer, E2EE session/record layer, WebSocket TLS setup. Does not depend on `relay-core`. |
+| `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, `expose`/`dial` processes. |
+
+Dependency direction: `relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`;
+`relay-sdk` depends on `relay-proto` only, and `relay-core` uses `relay-sdk` in
+tests (dev-dependency), keeping the core server independent from SDK clients.
+
+## 3. Capability and permission model
+
+Tokens are ES256 JWTs (`iss = "fast-relay"`) signed by the Director authority.
+Claims include `sub`, `iat`, `exp` (seconds), `jti`, `scope`, optional `endpoint`,
+optional `cell_id`.
+
+| Scope | Issued to | Accepted by | Constraints |
+| --- | --- | --- | --- |
+| `client_connect` | Client / dialer | `POST /v1/resolve` | Must be bound to the requested endpoint. |
+| `host_control` | Host agent | Control WS, `/v1/splice/host` | Must be bound to the Control/splice endpoint. |
+| `lease_splice` | Director `/v1/resolve` only | Cell `/v1/splice` | Short TTL (default 30 s), `jti = lease_id`, endpoint-bound, cell-bound. Not accepted by resolve/control/admin. |
+| `admin` | Operator | `/v1/admin/status`, `/v1/admin/revoke`, `/v1/admin/cells/{id}/drain` | Or `x-fast-relay-admin-secret` header when configured. |
+
+Every token is checked for algorithm (ES256), issuer, expiry and signature. Cells
+in combined mode verify locally with the in-process authority; standalone Cells
+fetch and cache `/v1/jwks.json` from the Director (`JwksVerifier`). Wrong scope
+returns `403`, expired/invalid signatures `401`, endpoint/cell mismatch `403`.
+
+Leases are persisted in the `leases` table (`lease_id`, endpoint, cell, subject,
+routing epoch, issue/expiry timestamps, optional revocation timestamp). Before
+creating a splice the Cell calls `POST /v1/internal/leases/verify` on the
+Director, which rejects revoked, expired, endpoint-mismatched or
+cell-mismatched leases. This makes revocation durable even after a Cell restart,
+while the synchronous push handles real-time kicking of in-flight splices.
+
+## 4. Control plane flows
+
+### 4.1 Host registration (Control WebSocket)
+
+```mermaid
+sequenceDiagram
+    participant H as HostAgent
+    participant C as Cell
+    H->>C: GET /v1/control?endpoint=echo@dev (Bearer host_control token)
+    C->>C: verify token, scope, endpoint; reject if draining
+    H->>C: Text JSON ControlMessage::Hello{protocol_version, endpoint_id}
+    C->>C: register endpoint (new connection supersedes old one)
+    C-->>H: Text JSON ControlMessage::HelloAck{cell_id, endpoint_id, heartbeat_interval_ms}
+    loop keepalive
+        H->>C: WebSocket Ping
+    end
+    C-->>H: Text JSON ControlMessage::OpenSplice{splice_id, endpoint_id, lease_id, expires_at_unix_ms}
+    C-->>H: Text JSON ControlMessage::Revoke{...} (on admin revoke)
+```
+
+In combined mode endpoint registration synchronizes routes immediately through
+`sync_routes_if_shared`; a `tokio::sync::Mutex` (`CellState::route_sync`)
+serializes endpoint snapshots with route syncs so a stale heartbeat can never
+remove a freshly registered route. In separated mode the Cell reports its
+current endpoint list in periodic HTTP heartbeats, and the Director's
+`upsert_cell_heartbeat` updates `cell_endpoints` and routes transactionally.
+
+### 4.2 Heartbeats and unhealthy Cells
+
+- Combined mode: an in-process loop calls `store.upsert_cell_heartbeat` with the
+  local Cell's endpoints, active splice count and draining flag.
+- Separated mode: each Cell `POST /v1/cells/heartbeat` with the internal secret;
+  the Director stores the heartbeat and returns `HeartbeatResponse{draining}` so
+  a drain requested in the store is honored by the Cell loop.
+- A Director reaper loop calls `reap_unhealthy_cells` on an interval; Cells with
+  `last_heartbeat_ms < now - cell_timeout_ms` are marked unhealthy and their
+  routes are removed. `resolve` also checks `last_heartbeat_ms >= now - timeout`.
+- Routing is sticky: `sync_cell_routes` keeps the existing primary while it is
+  healthy and not draining, and switches (incrementing route `epoch`) when the
+  primary is ineligible. `resolve_route` falls back to the healthy, non-draining
+  Cell advertising the endpoint with the fewest active splices (ties by cell id).
+
+### 4.3 Resolve and lease issuance
+
+```mermaid
+sequenceDiagram
+    participant D as ClientDialer
+    participant Dir as Director
+    participant C as Cell
+    participant H as HostAgent
+    D->>Dir: POST /v1/resolve {endpoint_id} (Bearer client_connect)
+    Dir->>Dir: verify token/scope/endpoint; choose route/cell; insert lease
+    Dir-->>D: ResolveResponse{cell_id, cell_url, lease_id, lease_token, expires_at, epoch}
+    D->>C: WS /v1/splice?splice_id=<client-chosen> (Bearer lease_token)
+    C->>Dir: POST /v1/internal/leases/verify {lease_id, endpoint_id, cell_id}
+    Dir-->>C: {valid: true}
+    C->>C: check draining, endpoint online, quota & capacity; create pending splice
+    C-->>H: Control OpenSplice{splice_id, endpoint_id, lease_id, expires_at}
+    H->>C: WS /v1/splice/host?splice_id=...&endpoint=... (Bearer host_control)
+    C->>C: join pending splice -> active; proxy frames
+```
+
+The dialer chooses the `splice_id` (`splice_<random>`) and passes it as a query
+parameter so both sides can bind the E2EE handshake to the same splice without
+the Cell needing to inject anything into the encrypted stream. If a custom
+client omits `splice_id`, the Cell generates one; the SDK always supplies it.
+Duplicate active splice ids are rejected with `409 splice_exists`.
+
+`/v1/resolve` returns `404 endpoint_offline` when no healthy, non-draining Cell
+currently advertises the endpoint. Quota/capacity is enforced at splice creation
+on the Cell: per-endpoint `max_splices_per_endpoint` and Cell-wide `capacity`
+both return `429` (`quota_exceeded` / `capacity_exceeded`) before any host
+`OpenSplice` is emitted. Pending splices count toward both.
+
+## 5. Data plane and E2EE
+
+### 5.1 Splice lifecycle
+
+States on a Cell:
+
+1. **Pending**: inserted into `pending` and `active` maps after lease
+   verification, quota check and `OpenSplice` dispatch to the host Control
+   channel.
+2. **Active**: host joins `/v1/splice/host`; the Cell pairs the two WebSockets
+   and starts two forwarding halves. The Cell records every forwarded binary
+   frame in `TrafficObserver` and increments byte/splice metrics.
+3. **Closed**: either side closes, a forwarding error occurs, the host join
+   timeout expires (`4408 host_timeout`), the host never joins/endpoint goes
+   offline (`4404`), or a cancellation is applied.
+
+Cancellation signals use a `watch::channel<SpliceCancel>` per splice:
+
+| Cancellation | Trigger | Close code sent to both peers |
+| --- | --- | --- |
+| `Revoked` | Admin revoke pushed to Cell via `/v1/internal/revoke` or matched in `cancel_matching` | `4001` |
+| `Drained` | Drain deadline elapsed on Cell, or heartbeat-ack draining cancels on demand | `4002` |
+| `HostGone` | Host Control connection unregisters endpoint | `4404` |
+
+Forwarding halves select on the cancellation watch, the peer stop signal and
+incoming frames. On exit each half sends a WebSocket Close frame with the chosen
+code and closes its sink; the other half is signalled via `stop_tx` so both
+directions terminate promptly. Cleanup removes the splice from `active` and
+`pending`, releasing quota.
+
+Only binary frames are relayed. Text frames on a splice WebSocket are a protocol
+error (`4400`). The Cell never parses or decrypts binary splice frames.
+
+### 5.2 E2EE handshake and record layer
+
+Implemented in `crates/relay-sdk/src/e2ee.rs` and `transport.rs`.
+
+1. Client generates an ephemeral X25519 key pair and sends a binary frame
+   containing JSON `HandshakeFrame::ClientHello{version: 1, splice_id, public_key}`
+   (hex-encoded 32-byte public key).
+2. Host receives it, validates version and `splice_id` match the `OpenSplice`,
+   generates its own ephemeral X25519 key pair, derives the session, and replies
+   with `HandshakeFrame::ServerHello`.
+3. Both sides compute:
+   - `shared = X25519(ephemeral_secret, peer_public)`; reject non-contributory
+     (low-order) shared secrets.
+   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id)`
+   - `prk = HMAC-SHA256(salt, shared)`
+   - `c2h_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 client-to-host key")`
+   - `h2c_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 host-to-client key")`
+4. Each direction uses ChaCha20-Poly1305 with a 12-byte nonce
+   (`4 zero bytes || 8-byte little-endian counter`, starting at 0) and AAD
+   `"fast-relay-v1 c2h " || splice_id` (or `h2c`). Each WebSocket binary frame
+   after the handshake is exactly one ciphertext record (plaintext + 16-byte
+   tag). Record counters are directional and must not repeat or reorder;
+   authentication failures do not advance the receive counter.
+5. `SecureStream::send` splits plaintext into chunks of at most
+   `MAX_PLAINTEXT_CHUNK_BYTES` (32 KiB) and sends one record per chunk; `recv`
+   returns decrypted chunks until a clean close (`Ok(None)`) or an abnormal close
+   (`Err(Closed{code, reason})`).
+
+Keys are zeroized on drop (`zeroize`). `EphemeralKey`, `RecordSender`,
+`RecordReceiver`  do not implement `Clone`; the session splits into independent
+send/receive halves so host bridging and CLI dial bridging can run two tasks.
+
+### 5.3 Host and dialer bridging
+
+- `HostAgent::start` connects `/v1/control`, sends `Hello`, waits for
+  `HelloAck` (so callers know the endpoint is registered), then spawns a loop
+  that pings the Control socket and handles `OpenSplice` messages. For each
+  `OpenSplice` it spawns a task: connect `/v1/splice/host`, perform server-side
+  E2EE handshake, connect the local TCP target, then `bridge_secure_tcp`.
+- `ClientDialer` posts `/v1/resolve`, then connects `/v1/splice?splice_id=...`
+  with the lease token, performs the client-side handshake, and returns a
+  `SecureStream`. `ClientDialer::connect` combines both steps.
+- `bridge_secure_tcp` splits both the stream and TCP socket into owned halves
+  and runs two pumps concurrently (`tcp -> encrypt -> WS`, `WS -> decrypt -> tcp`);
+  when either direction finishes, the other task is aborted and the TCP write
+  half is shut down.
+
+## 6. Revocation, drain, and admin APIs
+
+### 6.1 Revoke
+
+`POST /v1/admin/revoke` accepts `{endpoint_id?, lease_id?, reason}` (at least one
+of endpoint/lease required; admin JWT or admin secret). The Director:
+
+1. Marks matching non-revoked leases as revoked in the store
+   (`revoke_lease` or `revoke_endpoint_leases`) and records a revocation entry
+   with reason.
+2. Selects target Cells: for a lease-specific revoke, the lease's Cell (or all
+   known Cells if the lease is unknown); for an endpoint revoke, every known
+   Cell.
+3. Synchronously pushes `CellRevokeRequest` to each target Cell's
+   `/v1/internal/revoke` with the internal secret. Each Cell cancels matching
+   active splices (`4001`), sends `ControlMessage::Revoke` to affected endpoint
+   Control connections, increments revocation/kick metrics, and returns
+   `kicked_splices`.
+4. Aggregates `RevokeResponse{revoked, revoked_leases, notified_cells,
+   kicked_splices}`. Push failures are logged and reflected in `notified_cells`;
+   durable lease revocation still rejects future splices via lease verification.
+
+### 6.2 Drain
+
+`POST /v1/admin/cells/{cell_id}/drain` with optional `{deadline_ms}`:
+
+1. Marks the Cell draining in the store (`set_cell_draining`), so route
+   resolution excludes it and the next heartbeat ack/report propagates draining.
+2. Pushes `CellDrainRequest` to the Cell `/v1/internal/drain`. The Cell sets its
+   in-memory `draining` flag (rejecting new Control registrations and new
+   splices with `503 cell_draining`) and, if `deadline_ms` is present, sleeps
+   that long and cancels all still-active splices with `Drained` (`4002`).
+3. Returns `DrainResponse{cell_id, draining, notified_cell}`.
+
+New resolves route to another healthy, non-draining Cell advertising the
+endpoint; existing splices keep running until their side closes or the deadline
+fires.
+
+### 6.3 Observability
+
+`GET /healthz` returns `{status, role, version}`; `GET /metrics` renders
+Prometheus text counters:
+
+`fast_relay_controls`, `fast_relay_controls_total`, `fast_relay_splices`,
+`fast_relay_splices_total`, `fast_relay_splice_bytes_relayed_total`,
+`fast_relay_revocations_total`, `fast_relay_kicked_splices_total`,
+`fast_relay_resolve_total`, `fast_relay_heartbeats_total`,
+`fast_relay_drains_total`, `fast_relay_host_timeouts_total`.
+
+`TrafficObserver` keeps the last 64 relayed ciphertext frames plus a total byte
+counter, exposed to tests through `RunningServer::traffic_snapshot()` and used to
+prove the blind-relay property. It does not expose plaintext or keys.
+
+## 7. Storage schema (SQLite)
+
+Migration `crates/relay-store/migrations/0001_init.sql`:
+
+| Table | Purpose |
+| --- | --- |
+| `cells` | Cell id, advertise URL, internal URL, capacity, active splices, epoch, draining/healthy flags, last heartbeat, timestamps. |
+| `cell_endpoints` | Which Cell currently advertises which endpoint (reported by heartbeats/registration). |
+| `routes` | Sticky primary endpoint -> Cell mapping with routing `epoch` and update time. |
+| `leases` | Lease id (pk), endpoint, cell, subject, epoch, issued/expires/revoked timestamps. |
+| `revocations` | Append-only revocation log: endpoint, lease, reason, timestamp. |
+
+`RelayStore` is an object-safe trait (`Box<dyn Future + Send>`) so it can be
+wrapped in `Arc<dyn RelayStore>`; the SQLite implementation uses
+`SqliteStore::open(path)` with migrations embedded via `include_str!` and
+`sqlx::raw_sql`, and enforces foreign keys/WAL where applicable. A PostgreSQL
+implementation can satisfy the same trait without changing `relay-core`.
+
+## 8. Configuration and operation notes
+
+- `Role` and `ServerConfig` live in `relay-core::config`; builder methods exist
+  for tests, and the CLI maps TOML file values then explicit flags (flags win).
+- Combined mode generates a random `internal_secret` and `cell_id = cell-local`
+  when unset; separated Director and Cell roles **require** a non-empty
+  `internal_secret` and Cell role requires `director_url` and `cell_id`.
+- `TokenAuthority::load_or_generate` creates `<data_dir>/signing-key.pem` (PKCS#8
+  PEM, owner-only Unix permissions) and derives `kid = fr-<sha256(pubkey)[..8]>`.
+  The private key never leaves the Director/combined process except through
+  operator tooling (`token issue` reads the same file).
+- `tls::init_crypto_provider` (and the SDK equivalent) install `aws_lc_rs` as
+  the rustls provider once before creating HTTPS/WSS clients; both `ws://` and
+  `wss://` (webpki roots) are supported by the SDK.
+- Graceful shutdown (`RunningServer::shutdown`) signals background loops via a
+  watch channel and waits up to 2 seconds for serve/reaper/heartbeat tasks
+  before aborting.
+
+## 9. Test matrix
+
+| Test (file) | Path exercised | Key assertions |
+| --- | --- | --- |
+| `combined_e2ee_blind_relay` (`crates/relay-core/tests/mvp.rs`) | Combined server, real TCP echo target, HostAgent, ClientDialer resolve/splice, chunking, traffic observer | E2EE round-trip, 100 KB payload reassembly, relayed frames contain no plaintext marker, total relayed bytes > marker size. |
+| `in_flight_revoke_kicks_splice_and_rejects_old_lease` (`mvp.rs`) | Admin revoke HTTP, cell cancellation watch, close code, lease verification | Revoke response has `revoked_leases >= 1`, `notified_cells >= 1`, `kicked_splices >= 1`; dialer receives close `4001` within 2 s; old lease reconnect gets HTTP `401`; fresh lease still works. |
+| `separated_director_cells_drain_reroute` (`mvp.rs`) | Director + 2 Cells, HTTP heartbeats, JWKS verification, sticky routes, drain deadline, re-route | Both cells healthy in status, route initially cell-1, drain cell-1 kicks splice `4002`, next resolve returns cell-2 and round-trips, draining cell rejects old lease with `503`, status reports draining. |
+| `unidirectional_permissions_and_quota` (`mvp.rs`) | Token scope/endpoint/expiry, expired lease token, per-endpoint quota | Host token resolve `403`, client token host registration `403`, wrong endpoint token `403`, expired client `401`, expired lease `401`, second concurrent splice `429 quota_exceeded`, first splice unaffected, slot released after close. |
+| `cli_serve_token_status_revoke_drain`, `cli_expose_and_dial_roundtrip` (`crates/relay-cli/tests/cli_smoke.rs`) | Compiled `fast-relay` binary | Token issuance, `serve` health, `status`, `revoke`, `cell drain`, `expose`, `dial` real TCP echo round-trip. |
+| Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite migrations/sticky routes/reaper/revocation, auth/JWKS cache, metrics rendering, E2EE round-trip/tamper/replay/low-order/mismatch/oversize. |
+
+CI runs `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and
+`cargo test --workspace`.
+
+## 10. Known limitations and roadmap
+
+- **Endpoint authentication**: add a host long-term Ed25519/ECDSA identity key or
+  pairing code and bind it into the E2EE handshake (transcript signature) so a
+  compromised Cell cannot MITM; current V1 E2EE is unauthenticated.
+- **PostgreSQL store**: implement `RelayStore` on PostgreSQL for multi-region
+  Director HA; SQLite is single-node.
+- **Token issuance API**: operator tokens are minted offline from the signing
+  key (`token issue`); an online OIDC/team-backed issuance service is out of
+  scope for the MVP.
+- **Advanced routing**: health is heartbeat-timeout based; active probes,
+  weighted/region routing, and per-token rate limits are future work.
+- **Payload framing**: record layer currently exposes chunk boundaries of at
+  most 32 KiB; adding an inner stream framing protocol would be needed for
+  protocols that require exact message boundaries independent of TCP chunking.
