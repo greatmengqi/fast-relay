@@ -1,3 +1,5 @@
+English | [简体中文](./README.zh-CN.md)
+
 # fast-relay
 
 Zero-inbound, end-to-end encrypted blind relay control & data plane in Rust.

@@ -1,3 +1,5 @@
+English | [简体中文](./AGENTS.zh-CN.md)
+
 # AGENTS.md
 
 Guidelines for contributors and automated agents working on fast-relay.

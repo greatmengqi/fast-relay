@@ -1,3 +1,5 @@
+English | [简体中文](./architecture.zh-CN.md)
+
 # fast-relay architecture
 
 This document describes the V1 MVP design: components, wire flows, data model,
@@ -353,8 +355,9 @@ implementation can satisfy the same trait without changing `relay-core`.
 | Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite migrations/sticky routes/reaper/revocation, auth/JWKS cache, metrics rendering, E2EE round-trip/tamper/replay/low-order/mismatch/oversize. |
 
 CI runs `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, and
-`cargo test --workspace`.
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace`, and
+`cargo deny check advisories bans licenses sources`.
 
 ## 10. Known limitations and roadmap
 
