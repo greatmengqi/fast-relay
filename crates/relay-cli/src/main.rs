@@ -37,7 +37,7 @@ struct Cli {
     /// Admin capability token for `status`, `revoke` and `cell drain`.
     #[arg(long, global = true, env = "FAST_RELAY_ADMIN_TOKEN")]
     admin_token: Option<String>,
-    /// Directory holding the SQLite database and signing key.
+    /// Directory holding the local database, signing key and host identity.
     #[arg(long, global = true, env = "FAST_RELAY_DATA_DIR")]
     data_dir: Option<PathBuf>,
     /// Log format for serving/SDK commands.
@@ -100,6 +100,30 @@ struct ServeArgs {
     /// Director base HTTP URL (required for the cell role).
     #[arg(long)]
     director_url: Option<String>,
+    /// Database URL (`postgres://...` or `sqlite://...`).
+    #[arg(long, env = "FAST_RELAY_DATABASE_URL")]
+    database_url: Option<String>,
+    /// PEM file containing the shared ES256 signing key.
+    #[arg(long, env = "FAST_RELAY_SIGNING_KEY_PATH")]
+    signing_key_path: Option<PathBuf>,
+    /// Inline PEM ES256 signing key (prefer the environment variable in production).
+    #[arg(long, env = "FAST_RELAY_SIGNING_KEY_PEM", hide_env_values = true)]
+    signing_key_pem: Option<String>,
+    /// Additional historical verification key PEM files for smooth rotation.
+    #[arg(long = "verify-key-path")]
+    verify_key_path: Vec<PathBuf>,
+    /// Inline PEM blocks of additional verification keys.
+    #[arg(long, env = "FAST_RELAY_VERIFY_KEYS_PEM", hide_env_values = true)]
+    verify_keys_pem: Option<String>,
+    /// Maximum stale-if-error window for cached remote JWKS (milliseconds).
+    #[arg(long)]
+    jwks_max_stale_ms: Option<u64>,
+    /// Cooldown between failed remote JWKS refreshes (milliseconds).
+    #[arg(long)]
+    jwks_fetch_retry_after_ms: Option<u64>,
+    /// Periodic remote JWKS refresh interval (milliseconds).
+    #[arg(long)]
+    jwks_refresh_interval_ms: Option<u64>,
     /// Dialer-facing Cell WebSocket base URL override.
     #[arg(long)]
     advertise_url: Option<String>,
@@ -167,6 +191,15 @@ struct FileConfig {
     data_dir: Option<PathBuf>,
     cell_id: Option<String>,
     director_url: Option<String>,
+    database_url: Option<String>,
+    signing_key_path: Option<PathBuf>,
+    signing_key_pem: Option<String>,
+    #[serde(default, alias = "verify_key_paths")]
+    verify_key_path: Vec<PathBuf>,
+    verify_keys_pem: Option<String>,
+    jwks_max_stale_ms: Option<u64>,
+    jwks_fetch_retry_after_ms: Option<u64>,
+    jwks_refresh_interval_ms: Option<u64>,
     advertise_url: Option<String>,
     internal_url: Option<String>,
     internal_secret: Option<String>,
@@ -208,6 +241,14 @@ struct RevokeArgs {
 enum CellCommand {
     /// Mark a Cell draining and optionally kick in-flight splices after a deadline.
     Drain(CellDrainArgs),
+    /// Return a draining Cell to service.
+    Undrain(CellUndrainArgs),
+}
+
+#[derive(Debug, Args)]
+struct CellUndrainArgs {
+    /// Cell identifier to return to service.
+    cell_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -256,6 +297,12 @@ struct TokenIssueArgs {
     /// Token TTL in seconds.
     #[arg(long, default_value_t = 3600)]
     ttl: u64,
+    /// PEM file containing the signing key (defaults to <data-dir>/signing-key.pem).
+    #[arg(long, env = "FAST_RELAY_SIGNING_KEY_PATH")]
+    signing_key_path: Option<PathBuf>,
+    /// Additional historical verification key PEM files to publish.
+    #[arg(long = "verify-key-path")]
+    verify_key_path: Vec<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -275,9 +322,12 @@ struct ExposeArgs {
     /// Local TCP target, e.g. 127.0.0.1:8080.
     #[arg(long)]
     target: String,
-    /// Cell WebSocket base URL, e.g. ws://127.0.0.1:9000.
+    /// Cell WebSocket base URL (direct compatibility mode), e.g. ws://127.0.0.1:9000.
     #[arg(long)]
-    cell: String,
+    cell: Option<String>,
+    /// Director/LB base HTTP URL for automatic Cell assignment (HA mode).
+    #[arg(long)]
+    director_url: Option<String>,
     /// Host capability token (host_control scope bound to --endpoint).
     #[arg(long, env = "FAST_RELAY_HOST_TOKEN")]
     token: String,
@@ -406,6 +456,30 @@ fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Res
     if let Some(director_url) = args.director_url {
         config.director_url = Some(director_url);
     }
+    if let Some(database_url) = args.database_url {
+        config.database_url = Some(database_url);
+    }
+    if let Some(signing_key_path) = args.signing_key_path {
+        config.signing_key_path = Some(signing_key_path);
+    }
+    if let Some(signing_key_pem) = args.signing_key_pem {
+        config.signing_key_pem = Some(signing_key_pem);
+    }
+    if !args.verify_key_path.is_empty() {
+        config.verify_key_paths = args.verify_key_path;
+    }
+    if let Some(verify_keys_pem) = args.verify_keys_pem {
+        config.verify_keys_pem = Some(verify_keys_pem);
+    }
+    if let Some(value) = args.jwks_max_stale_ms {
+        config.jwks_max_stale_ms = value;
+    }
+    if let Some(value) = args.jwks_fetch_retry_after_ms {
+        config.jwks_fetch_retry_after_ms = value;
+    }
+    if let Some(value) = args.jwks_refresh_interval_ms {
+        config.jwks_refresh_interval_ms = value;
+    }
     if let Some(advertise_url) = args.advertise_url {
         config.advertise_url = Some(advertise_url);
     }
@@ -478,6 +552,30 @@ fn apply_file_config(config: &mut ServerConfig, file: FileConfig) -> Result<()> 
     }
     if let Some(director_url) = file.director_url {
         config.director_url = Some(director_url);
+    }
+    if let Some(database_url) = file.database_url {
+        config.database_url = Some(database_url);
+    }
+    if let Some(signing_key_path) = file.signing_key_path {
+        config.signing_key_path = Some(signing_key_path);
+    }
+    if let Some(signing_key_pem) = file.signing_key_pem {
+        config.signing_key_pem = Some(signing_key_pem);
+    }
+    if !file.verify_key_path.is_empty() {
+        config.verify_key_paths = file.verify_key_path;
+    }
+    if let Some(verify_keys_pem) = file.verify_keys_pem {
+        config.verify_keys_pem = Some(verify_keys_pem);
+    }
+    if let Some(value) = file.jwks_max_stale_ms {
+        config.jwks_max_stale_ms = value;
+    }
+    if let Some(value) = file.jwks_fetch_retry_after_ms {
+        config.jwks_fetch_retry_after_ms = value;
+    }
+    if let Some(value) = file.jwks_refresh_interval_ms {
+        config.jwks_refresh_interval_ms = value;
     }
     if let Some(advertise_url) = file.advertise_url {
         config.advertise_url = Some(advertise_url);
@@ -645,6 +743,19 @@ async fn run_cell_drain(director: String, admin_token: String, args: CellDrainAr
     Ok(())
 }
 
+async fn run_cell_undrain(
+    director: String,
+    admin_token: String,
+    args: CellUndrainArgs,
+) -> Result<()> {
+    validate_cell_id(&args.cell_id).context("invalid cell id")?;
+    let path = format!("/v1/admin/cells/{}/undrain", args.cell_id);
+    let response: DrainResponse =
+        admin_post(&director, &admin_token, &path, &serde_json::json!({})).await?;
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
+
 fn run_token_issue(data_dir: &Path, args: TokenIssueArgs) -> Result<()> {
     let scope = args.scope.as_token_scope();
     let endpoint = match scope {
@@ -664,7 +775,15 @@ fn run_token_issue(data_dir: &Path, args: TokenIssueArgs) -> Result<()> {
         TokenScope::LeaseSplice => bail!("lease tokens are issued by the Director's /v1/resolve"),
     };
     validate_resource_id("subject", &args.subject).context("invalid --subject")?;
-    let authority = TokenAuthority::load_or_generate(data_dir)?;
+    let env_signing = std::env::var("FAST_RELAY_SIGNING_KEY_PEM").ok();
+    let env_verify = std::env::var("FAST_RELAY_VERIFY_KEYS_PEM").ok();
+    let authority = TokenAuthority::load_configured(
+        data_dir,
+        args.signing_key_path.as_deref(),
+        env_signing.as_deref(),
+        &args.verify_key_path,
+        env_verify.as_deref(),
+    )?;
     let (token, claims) =
         authority.issue_token(scope, &args.subject, endpoint.as_deref(), args.ttl)?;
     let issued = IssuedToken {
@@ -687,7 +806,7 @@ fn read_ca_cert(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
     Ok(Some(pem))
 }
 
-async fn run_expose(args: ExposeArgs, data_dir: PathBuf) -> Result<()> {
+async fn run_expose(args: ExposeArgs, director: Option<String>, data_dir: PathBuf) -> Result<()> {
     validate_endpoint_id(&args.endpoint).context("invalid --endpoint")?;
     if args.max_streams == 0 {
         bail!("--max-streams must be greater than zero");
@@ -700,9 +819,20 @@ async fn run_expose(args: ExposeArgs, data_dir: PathBuf) -> Result<()> {
             .with_context(|| format!("create identity directory {}", parent.display()))?;
     }
     let identity = HostIdentity::load_or_create(&identity_path)?;
-    let mut config = HostConfig::new(args.cell, args.token, args.endpoint, args.target)
-        .with_max_concurrent_streams(args.max_streams)
-        .with_identity(identity);
+    let director_url = args
+        .director_url
+        .or(director.filter(|value| !value.trim().is_empty()));
+    let mut config = match (director_url, args.cell) {
+        (Some(director_url), _) => {
+            HostConfig::new_ha(director_url, args.token, args.endpoint, args.target)
+        }
+        (None, Some(cell_ws_url)) => {
+            HostConfig::new(cell_ws_url, args.token, args.endpoint, args.target)
+        }
+        (None, None) => bail!("--cell or --director/FAST_RELAY_DIRECTOR is required"),
+    }
+    .with_max_concurrent_streams(args.max_streams)
+    .with_identity(identity);
     if let Some(pem) = read_ca_cert(args.ca_cert.as_deref())? {
         config = config.with_ca_cert_pem(pem);
     }
@@ -882,6 +1012,14 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
+            CellCommand::Undrain(args) => {
+                run_cell_undrain(
+                    require_director(director)?,
+                    require_admin_token(admin_token)?,
+                    args,
+                )
+                .await
+            }
         },
         Command::Token { command } => match command {
             TokenCommand::Issue(args) => {
@@ -891,7 +1029,7 @@ async fn main() -> Result<()> {
         },
         Command::Expose(args) => {
             let data_dir = resolve_data_dir(global_data_dir);
-            run_expose(args, data_dir).await
+            run_expose(args, director, data_dir).await
         }
         Command::Dial(args) => run_dial(require_director(director)?, args).await,
         Command::GenerateTs(args) => {

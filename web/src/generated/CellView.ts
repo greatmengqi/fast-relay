@@ -43,4 +43,12 @@ last_heartbeat_unix_ms: number,
 /**
  * Endpoints registered on this Cell.
  */
-endpoints: Array<string>, };
+endpoints: Array<string>, 
+/**
+ * Latest Cell incarnation reported via heartbeat.
+ */
+cell_incarnation: string, 
+/**
+ * Latest readiness reported via heartbeat.
+ */
+ready: boolean, };

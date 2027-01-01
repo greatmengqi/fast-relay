@@ -47,6 +47,8 @@ fn heartbeat_roundtrip_and_validation() {
         active_splices: 2,
         endpoints: vec!["echo@dev".into()],
         draining: false,
+        cell_incarnation: "inc-1".into(),
+        ready: true,
     };
     let encoded = serde_json::to_vec(&heartbeat).unwrap();
     let decoded: HeartbeatRequest = serde_json::from_slice(&encoded).unwrap();
@@ -152,6 +154,7 @@ fn lease_verify_and_status_roundtrip() {
         lease_id: "lease_1".into(),
         endpoint_id: "echo@dev".into(),
         cell_id: "cell-1".into(),
+        route_epoch: Some(1),
     };
     let decoded: LeaseVerifyRequest =
         serde_json::from_str(&serde_json::to_string(&verify).unwrap()).unwrap();
@@ -172,6 +175,8 @@ fn lease_verify_and_status_roundtrip() {
             healthy: true,
             last_heartbeat_unix_ms: 1,
             endpoints: vec!["echo@dev".into()],
+            cell_incarnation: "inc-1".into(),
+            ready: true,
         }],
         routes: vec![RouteView {
             endpoint_id: "echo@dev".into(),

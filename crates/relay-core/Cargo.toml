@@ -34,6 +34,7 @@ zeroize.workspace = true
 pretty_assertions.workspace = true
 rcgen.workspace = true
 relay-sdk.workspace = true
+sqlx.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

@@ -6,18 +6,21 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use relay_proto::{
-    AdminStatusResponse, CapabilityClaims, CellDrainRequest, CellRevokeRequest, CellRevokeResponse,
-    CellView, DrainRequest, DrainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse,
-    JwksView, LeaseGrant, LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, ResolveRequest,
-    ResolveResponse, RevokeRequest, RevokeResponse, RouteView, TOKEN_ISSUER, TokenScope,
-    ids::random_id, now_unix_ms, validate_cell_id,
+    AdminStatusResponse, AssignRequest, AssignResponse, CapabilityClaims, CellDrainRequest,
+    CellDrainResponse, CellRevokeRequest, CellRevokeResponse, CellView, DrainRequest,
+    DrainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, JwksView, LeaseGrant,
+    LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, ResolveRequest, ResolveResponse,
+    RevokeRequest, RevokeResponse, RouteView, TOKEN_ISSUER, TokenScope, ids::random_id,
+    now_unix_ms, validate_cell_id,
 };
 use relay_store::{CellHeartbeat, CellRecord, RelayStore, WalCheckpointMode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::auth::{
     ADMIN_SECRET_HEADER, INTERNAL_SECRET_HEADER, TokenAuthority, constant_time_eq,
@@ -102,30 +105,63 @@ impl DirectorState {
         Ok(())
     }
 
+    async fn push_cell_json<B, R>(
+        &self,
+        cell: &CellRecord,
+        path: &str,
+        request: &B,
+        action: &str,
+    ) -> Result<R, String>
+    where
+        B: Serialize + Sync,
+        R: DeserializeOwned,
+    {
+        let url = format!("{}{}", cell.internal_url.trim_end_matches('/'), path);
+        let attempts = 3_u32;
+        let mut last_error = String::from("no push attempt made");
+        for attempt in 1..=attempts {
+            let result = async {
+                let response = self
+                    .http
+                    .post(&url)
+                    .header(INTERNAL_SECRET_HEADER, &self.config.internal_secret)
+                    .json(request)
+                    .send()
+                    .await
+                    .map_err(|err| err.to_string())?;
+                if !response.status().is_success() {
+                    return Err(format!("cell returned HTTP {}", response.status()));
+                }
+                response.json::<R>().await.map_err(|err| err.to_string())
+            }
+            .await;
+            match result {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    last_error = err;
+                    tracing::warn!(
+                        cell_id = %cell.cell_id,
+                        action,
+                        attempt,
+                        error = %last_error,
+                        "cell push failed"
+                    );
+                    if attempt < attempts {
+                        tokio::time::sleep(Duration::from_millis(u64::from(attempt) * 50)).await;
+                    }
+                }
+            }
+        }
+        Err(last_error)
+    }
+
     async fn push_cell_revoke(
         &self,
         cell: &CellRecord,
         request: &CellRevokeRequest,
     ) -> Result<CellRevokeResponse, String> {
-        let url = format!(
-            "{}/v1/internal/revoke",
-            cell.internal_url.trim_end_matches('/')
-        );
-        let response = self
-            .http
-            .post(url)
-            .header(INTERNAL_SECRET_HEADER, &self.config.internal_secret)
-            .json(request)
-            .send()
+        self.push_cell_json(cell, "/v1/internal/revoke", request, "revoke")
             .await
-            .map_err(|err| err.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("cell returned HTTP {}", response.status()));
-        }
-        response
-            .json::<CellRevokeResponse>()
-            .await
-            .map_err(|err| err.to_string())
     }
 
     async fn push_cell_drain(
@@ -133,22 +169,30 @@ impl DirectorState {
         cell: &CellRecord,
         request: &CellDrainRequest,
     ) -> Result<(), String> {
-        let url = format!(
-            "{}/v1/internal/drain",
-            cell.internal_url.trim_end_matches('/')
-        );
-        let response = self
-            .http
-            .post(url)
-            .header(INTERNAL_SECRET_HEADER, &self.config.internal_secret)
-            .json(request)
-            .send()
-            .await
-            .map_err(|err| err.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("cell returned HTTP {}", response.status()));
+        let response: CellDrainResponse = self
+            .push_cell_json(cell, "/v1/internal/drain", request, "drain")
+            .await?;
+        if response.draining {
+            Ok(())
+        } else {
+            Err("cell rejected drain state".to_owned())
         }
-        Ok(())
+    }
+
+    async fn push_cell_undrain(&self, cell: &CellRecord) -> Result<(), String> {
+        let response: CellDrainResponse = self
+            .push_cell_json(
+                cell,
+                "/v1/internal/undrain",
+                &CellDrainRequest::default(),
+                "undrain",
+            )
+            .await?;
+        if response.draining {
+            Err("cell rejected undrain state".to_owned())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -158,9 +202,11 @@ pub fn director_api_routes() -> Router<Arc<DirectorState>> {
         .route("/v1/jwks.json", get(jwks))
         .route("/v1/cells/heartbeat", post(cell_heartbeat))
         .route("/v1/resolve", post(resolve))
+        .route("/v1/assign", post(assign))
         .route("/v1/admin/status", get(admin_status))
         .route("/v1/admin/revoke", post(admin_revoke))
         .route("/v1/admin/cells/{cell_id}/drain", post(admin_drain))
+        .route("/v1/admin/cells/{cell_id}/undrain", post(admin_undrain))
         .route("/v1/admin/cells/{cell_id}/metrics", get(admin_cell_metrics))
         .route("/v1/internal/leases/verify", post(internal_verify_lease))
 }
@@ -185,6 +231,23 @@ pub async fn director_health(State(state): State<Arc<DirectorState>>) -> Json<He
         role: state.config.role_label.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
     })
+}
+
+/// `GET /readyz` for Director/Combined roles: requires the shared store to answer.
+pub async fn director_ready(State(state): State<Arc<DirectorState>>) -> Response {
+    match state.store.ping().await {
+        Ok(()) => Json(HealthResponse {
+            status: "ready".to_owned(),
+            role: state.config.role_label.clone(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        })
+        .into_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "readiness probe failed");
+            ApiError::service_unavailable("dependency_unavailable", "state store is unavailable")
+                .into_response()
+        }
+    }
 }
 
 /// `GET /metrics` for the Director role.
@@ -220,6 +283,8 @@ async fn cell_heartbeat(
             active_splices: heartbeat.active_splices,
             endpoints: heartbeat.endpoints,
             draining: heartbeat.draining,
+            cell_incarnation: heartbeat.cell_incarnation,
+            ready: heartbeat.ready,
             now_unix_ms: now,
         })
         .await?;
@@ -283,6 +348,7 @@ async fn resolve(
         scope: TokenScope::LeaseSplice,
         endpoint: Some(request.endpoint_id.clone()),
         cell_id: Some(resolution.cell.cell_id.clone()),
+        route_epoch: Some(resolution.route.epoch),
     };
     let lease_token = state
         .authority
@@ -304,6 +370,81 @@ async fn resolve(
         lease_token,
         expires_at_unix_ms,
         epoch: resolution.route.epoch,
+    }))
+}
+
+const HOST_ASSIGN_TOKEN_TTL_SECS: u64 = 3_600;
+
+async fn assign(
+    State(state): State<Arc<DirectorState>>,
+    headers: HeaderMap,
+    Json(request): Json<AssignRequest>,
+) -> Result<Json<AssignResponse>, ApiError> {
+    let started = Instant::now();
+    let token = bearer_token(&headers)?;
+    let claims = state.authority.verify(token)?;
+    require_scope(&claims, TokenScope::HostControl)?;
+    request.validate().map_err(ApiError::from)?;
+    require_endpoint(&claims, &request.endpoint_id)?;
+
+    let now = now_unix_ms();
+    let healthy_after = state.healthy_after(now);
+    let Some(resolution) = state
+        .store
+        .assign_route(&request.endpoint_id, now, healthy_after)
+        .await?
+    else {
+        return Err(ApiError::service_unavailable(
+            "no_available_cell",
+            format!(
+                "no healthy, non-draining cell has capacity for endpoint {}",
+                request.endpoint_id
+            ),
+        ));
+    };
+    let lease_id = random_id("lease");
+    let now_secs = now / 1000;
+    let exp_secs = now_secs.saturating_add(HOST_ASSIGN_TOKEN_TTL_SECS);
+    let expires_at_unix_ms = exp_secs.saturating_mul(1000);
+    let lease = LeaseGrant {
+        lease_id: lease_id.clone(),
+        endpoint_id: request.endpoint_id.clone(),
+        cell_id: resolution.cell.cell_id.clone(),
+        subject: claims.sub.clone(),
+        epoch: resolution.route.epoch,
+        issued_at_unix_ms: now,
+        expires_at_unix_ms,
+    };
+    state.store.insert_lease(&lease).await?;
+    let host_claims = CapabilityClaims {
+        iss: TOKEN_ISSUER.to_owned(),
+        sub: claims.sub,
+        iat: now_secs,
+        exp: exp_secs,
+        jti: lease_id,
+        scope: TokenScope::HostControl,
+        endpoint: Some(request.endpoint_id.clone()),
+        cell_id: Some(resolution.cell.cell_id.clone()),
+        route_epoch: Some(resolution.route.epoch),
+    };
+    let assigned_token = state
+        .authority
+        .sign_claims(&host_claims)
+        .map_err(ApiError::from)?;
+    state
+        .metrics
+        .record_resolve(&state.config.role_label, started.elapsed());
+    Ok(Json(AssignResponse {
+        endpoint_id: request.endpoint_id,
+        cell_id: resolution.cell.cell_id,
+        cell_ws_url: resolution
+            .cell
+            .advertise_url
+            .trim_end_matches('/')
+            .to_owned(),
+        route_epoch: resolution.route.epoch,
+        expires_at_unix_ms,
+        token: assigned_token,
     }))
 }
 
@@ -347,6 +488,8 @@ async fn admin_status(
             draining: cell.draining,
             last_heartbeat_unix_ms: cell.last_heartbeat_unix_ms,
             endpoints: cell.endpoints,
+            cell_incarnation: cell.cell_incarnation,
+            ready: cell.ready,
         })
         .collect();
     let route_views = routes
@@ -528,6 +671,40 @@ async fn admin_drain(
     }))
 }
 
+async fn admin_undrain(
+    State(state): State<Arc<DirectorState>>,
+    Path(cell_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<DrainResponse>, ApiError> {
+    state.require_admin(&headers).await?;
+    validate_cell_id(&cell_id).map_err(ApiError::from)?;
+    let now = now_unix_ms();
+    if state.store.get_cell(&cell_id).await?.is_none() {
+        return Err(ApiError::not_found(
+            "cell_not_found",
+            format!("cell {cell_id} is unknown"),
+        ));
+    }
+    let Some(cell) = state.store.set_cell_draining(&cell_id, false, now).await? else {
+        return Err(ApiError::not_found(
+            "cell_not_found",
+            format!("cell {cell_id} is unknown"),
+        ));
+    };
+    let notified_cell = match state.push_cell_undrain(&cell).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(cell_id = %cell.cell_id, error = %err, "failed to push undrain to cell");
+            false
+        }
+    };
+    Ok(Json(DrainResponse {
+        cell_id,
+        draining: false,
+        notified_cell,
+    }))
+}
+
 async fn internal_verify_lease(
     State(state): State<Arc<DirectorState>>,
     headers: HeaderMap,
@@ -552,6 +729,30 @@ async fn internal_verify_lease(
     } else {
         (true, None)
     };
+    if !valid {
+        return Ok(Json(LeaseVerifyResponse { valid, reason }));
+    }
+    let current_epoch = state
+        .store
+        .get_route(&request.endpoint_id)
+        .await?
+        .map(|route| route.epoch);
+    let epoch_matches = matches!(current_epoch, Some(epoch) if Some(epoch) == request.route_epoch)
+        && request.route_epoch == Some(lease.epoch);
+    if !epoch_matches {
+        state
+            .metrics
+            .record_epoch_fencing_rejection(&state.config.role_label);
+        let current = current_epoch.map_or_else(|| "none".to_owned(), |epoch| epoch.to_string());
+        let presented = request
+            .route_epoch
+            .map_or_else(|| "none".to_owned(), |epoch| epoch.to_string());
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "epoch_stale",
+            format!("lease epoch {presented} does not match current route epoch {current}"),
+        ));
+    }
     Ok(Json(LeaseVerifyResponse { valid, reason }))
 }
 

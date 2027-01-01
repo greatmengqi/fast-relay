@@ -9,8 +9,8 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -100,9 +100,14 @@ fn close_info(signal: SpliceCancel) -> (u16, &'static str) {
     }
 }
 
+enum ControlCommand {
+    Message(ControlMessage),
+    Close { code: u16, reason: &'static str },
+}
+
 struct EndpointControl {
     conn_id: String,
-    tx: mpsc::Sender<ControlMessage>,
+    tx: mpsc::Sender<ControlCommand>,
 }
 
 struct SpliceSignal {
@@ -155,11 +160,17 @@ pub(crate) struct DirectorClient {
     http: reqwest::Client,
 }
 
+#[derive(Debug)]
+pub(crate) enum VerifyError {
+    EpochStale(String),
+    Unavailable(String),
+}
+
 impl DirectorClient {
     async fn verify_lease(
         &self,
         request: &LeaseVerifyRequest,
-    ) -> Result<LeaseVerifyResponse, String> {
+    ) -> Result<LeaseVerifyResponse, VerifyError> {
         let url = format!(
             "{}/v1/internal/leases/verify",
             self.base_url.trim_end_matches('/')
@@ -171,14 +182,24 @@ impl DirectorClient {
             .json(request)
             .send()
             .await
-            .map_err(|err| err.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("director returned HTTP {}", response.status()));
+            .map_err(|err| VerifyError::Unavailable(err.to_string()))?;
+        let status = response.status();
+        if status == StatusCode::CONFLICT {
+            let message = response
+                .text()
+                .await
+                .unwrap_or_else(|err| format!("epoch stale: {err}"));
+            return Err(VerifyError::EpochStale(message));
+        }
+        if !status.is_success() {
+            return Err(VerifyError::Unavailable(format!(
+                "director returned HTTP {status}"
+            )));
         }
         response
             .json::<LeaseVerifyResponse>()
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| VerifyError::Unavailable(err.to_string()))
     }
 }
 
@@ -195,6 +216,7 @@ pub struct CellState {
     pending: Mutex<HashMap<String, PendingSplice>>,
     active: Mutex<HashMap<String, ActiveSplice>>,
     draining: AtomicBool,
+    pub(crate) cell_incarnation: String,
     /// Serializes endpoint snapshots with route syncs so a stale heartbeat can
     /// never remove a route that was just registered.
     route_sync: AsyncMutex<()>,
@@ -214,6 +236,31 @@ impl CellState {
     #[must_use]
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Relaxed)
+    }
+
+    fn begin_drain(&self) {
+        let was_draining = self.draining.swap(true, Ordering::Relaxed);
+        if was_draining {
+            return;
+        }
+        if self.config.role_label != crate::config::Role::Combined.as_str() {
+            self.metrics.record_drain(&self.config.role_label);
+        }
+        let endpoints = lock(&self.endpoints);
+        for control in endpoints.values() {
+            if let Err(err) = control.tx.try_send(ControlCommand::Close {
+                code: close_codes::DRAINING,
+                reason: "cell_draining",
+            }) {
+                tracing::debug!(error = ?err, "could not notify control connection of drain");
+            }
+        }
+    }
+
+    fn end_drain(&self) {
+        if self.draining.swap(false, Ordering::Relaxed) {
+            tracing::info!(cell_id = %self.config.cell_id, "cell left draining state");
+        }
     }
 
     /// Current active (including pending) splice count.
@@ -259,7 +306,7 @@ impl CellState {
         }
     }
 
-    fn register_endpoint(&self, endpoint_id: String, tx: mpsc::Sender<ControlMessage>) -> String {
+    fn register_endpoint(&self, endpoint_id: String, tx: mpsc::Sender<ControlCommand>) -> String {
         let conn_id = random_id("ctrl");
         let previous = {
             let mut endpoints = lock(&self.endpoints);
@@ -272,10 +319,12 @@ impl CellState {
             )
         };
         if let Some(old) = previous
-            && let Err(err) = old.tx.try_send(ControlMessage::Error {
-                code: "superseded".to_owned(),
-                message: "a new Control connection replaced this one".to_owned(),
-            })
+            && let Err(err) = old
+                .tx
+                .try_send(ControlCommand::Message(ControlMessage::Error {
+                    code: "superseded".to_owned(),
+                    message: "a new Control connection replaced this one".to_owned(),
+                }))
         {
             tracing::debug!(error = ?err, "superseded control connection could not be notified");
         }
@@ -299,13 +348,16 @@ impl CellState {
         if removed {
             self.metrics.record_control_closed();
             self.sync_routes_if_shared().await;
-            let (kicked, _) = self.cancel_matching(Some(endpoint_id), None, SpliceCancel::HostGone);
-            if kicked > 0 {
-                tracing::debug!(
-                    endpoint_id = %endpoint_id,
-                    kicked_splices = kicked,
-                    "cancelled splices after host control disconnected"
-                );
+            if !self.is_draining() {
+                let (kicked, _) =
+                    self.cancel_matching(Some(endpoint_id), None, SpliceCancel::HostGone);
+                if kicked > 0 {
+                    tracing::debug!(
+                        endpoint_id = %endpoint_id,
+                        kicked_splices = kicked,
+                        "cancelled splices after host control disconnected"
+                    );
+                }
             }
         }
         removed
@@ -361,6 +413,7 @@ pub fn cell_api_routes() -> Router<Arc<CellState>> {
         .route("/v1/splice/host", get(splice_host))
         .route("/v1/internal/revoke", post(internal_revoke))
         .route("/v1/internal/drain", post(internal_drain))
+        .route("/v1/internal/undrain", post(internal_undrain))
 }
 
 /// `GET /healthz` for the Cell role.
@@ -370,6 +423,30 @@ pub async fn cell_health(State(state): State<Arc<CellState>>) -> Json<HealthResp
         role: state.config.role_label.clone(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
     })
+}
+
+/// `GET /readyz` for the Cell role: fails while draining or before JWKS is ready.
+pub async fn cell_ready(State(state): State<Arc<CellState>>) -> Response {
+    if state.is_draining() {
+        return ApiError::service_unavailable(
+            "cell_draining",
+            "cell is draining and not ready for traffic",
+        )
+        .into_response();
+    }
+    if !state.verifier.is_ready().await {
+        return ApiError::service_unavailable(
+            "jwks_unavailable",
+            "cell has not cached public keys from the director",
+        )
+        .into_response();
+    }
+    Json(HealthResponse {
+        status: "ready".to_owned(),
+        role: state.config.role_label.clone(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+    .into_response()
 }
 
 /// `GET /metrics` for the Cell role.
@@ -404,7 +481,48 @@ async fn control_ws(
     let claims = state.verifier.verify(token).await?;
     require_scope(&claims, TokenScope::HostControl)?;
     require_endpoint(&claims, &query.endpoint)?;
+    require_cell(&claims, &state.config.cell_id)?;
     validate_endpoint_id(&query.endpoint).map_err(ApiError::from)?;
+    if claims.cell_id.is_some() && claims.route_epoch.is_none() {
+        return Err(ApiError::forbidden(
+            "missing_route_epoch",
+            "cell-bound host tokens must carry a route_epoch",
+        ));
+    }
+    if let Some(route_epoch) = claims.route_epoch {
+        let verdict = state
+            .director
+            .verify_lease(&LeaseVerifyRequest {
+                lease_id: claims.jti.clone(),
+                endpoint_id: query.endpoint.clone(),
+                cell_id: state.config.cell_id.clone(),
+                route_epoch: Some(route_epoch),
+            })
+            .await;
+        match verdict {
+            Ok(response) if response.valid => {}
+            Ok(response) => {
+                return Err(ApiError::unauthorized(
+                    response
+                        .reason
+                        .unwrap_or_else(|| "assignment_invalid".to_owned()),
+                    "host assignment rejected by director",
+                ));
+            }
+            Err(VerifyError::EpochStale(message)) => {
+                state
+                    .metrics
+                    .record_epoch_fencing_rejection(&state.config.role_label);
+                return Err(ApiError::new(StatusCode::CONFLICT, "epoch_stale", message));
+            }
+            Err(VerifyError::Unavailable(message)) => {
+                return Err(ApiError::service_unavailable(
+                    "director_unavailable",
+                    message,
+                ));
+            }
+        }
+    }
     if state.is_draining() {
         return Err(ApiError::service_unavailable(
             "cell_draining",
@@ -501,7 +619,7 @@ async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_
         return;
     }
 
-    let (tx, mut rx) = mpsc::channel::<ControlMessage>(64);
+    let (tx, mut rx) = mpsc::channel::<ControlCommand>(64);
     let conn_id = state.register_endpoint(endpoint_id.clone(), tx);
     state.sync_routes_if_shared().await;
 
@@ -529,10 +647,14 @@ async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_
             }
             outgoing = rx.recv() => {
                 match outgoing {
-                    Some(message) => {
+                    Some(ControlCommand::Message(message)) => {
                         if send_control_message(&mut socket, &message).await.is_err() {
                             break;
                         }
+                    }
+                    Some(ControlCommand::Close { code, reason }) => {
+                        close_socket(&mut socket, code, reason).await;
+                        break;
                     }
                     None => {
                         close_socket(&mut socket, close_codes::SUPERSEDED, "superseded").await;
@@ -589,26 +711,40 @@ async fn splice_dialer(
     validate_endpoint_id(&endpoint_id).map_err(ApiError::from)?;
     validate_resource_id("lease_id", &claims.jti).map_err(ApiError::from)?;
 
-    if state.is_draining() {
-        return Err(ApiError::service_unavailable(
-            "cell_draining",
-            "cell is draining and rejects new splices",
-        ));
-    }
-
     let verdict = state
         .director
         .verify_lease(&LeaseVerifyRequest {
             lease_id: claims.jti.clone(),
             endpoint_id: endpoint_id.clone(),
             cell_id: state.config.cell_id.clone(),
+            route_epoch: claims.route_epoch,
         })
-        .await
-        .map_err(|err| ApiError::service_unavailable("director_unavailable", err))?;
+        .await;
+    let verdict = match verdict {
+        Ok(verdict) => verdict,
+        Err(VerifyError::EpochStale(message)) => {
+            state
+                .metrics
+                .record_epoch_fencing_rejection(&state.config.role_label);
+            return Err(ApiError::new(StatusCode::CONFLICT, "epoch_stale", message));
+        }
+        Err(VerifyError::Unavailable(message)) => {
+            return Err(ApiError::service_unavailable(
+                "director_unavailable",
+                message,
+            ));
+        }
+    };
     if !verdict.valid {
         return Err(ApiError::unauthorized(
             verdict.reason.unwrap_or_else(|| "lease_invalid".to_owned()),
             "lease rejected by director",
+        ));
+    }
+    if state.is_draining() {
+        return Err(ApiError::service_unavailable(
+            "cell_draining",
+            "cell is draining and rejects new splices",
         ));
     }
 
@@ -693,7 +829,11 @@ async fn splice_dialer(
         lease_id: claims.jti.clone(),
         expires_at_unix_ms: claims.exp.saturating_mul(1000),
     };
-    if control_tx.send(open).await.is_err() {
+    if control_tx
+        .send(ControlCommand::Message(open))
+        .await
+        .is_err()
+    {
         state.cleanup_splice(&splice_id);
         drop(lock(&state.pending).remove(&splice_id));
         return Err(ApiError::not_found(
@@ -992,7 +1132,9 @@ async fn internal_revoke(
         let endpoints = lock(&state.endpoints);
         for endpoint_id in &affected {
             if let Some(control) = endpoints.get(endpoint_id)
-                && let Err(err) = control.tx.try_send(notification.clone())
+                && let Err(err) = control
+                    .tx
+                    .try_send(ControlCommand::Message(notification.clone()))
             {
                 tracing::debug!(
                     endpoint_id = %endpoint_id,
@@ -1020,10 +1162,7 @@ async fn internal_drain(
 ) -> Result<Json<CellDrainResponse>, ApiError> {
     state.require_internal(&headers)?;
     let request: CellDrainRequest = parse_optional_json(&body)?;
-    state.draining.store(true, Ordering::Relaxed);
-    if state.config.role_label != crate::config::Role::Combined.as_str() {
-        state.metrics.record_drain(&state.config.role_label);
-    }
+    state.begin_drain();
     if let Some(deadline_ms) = request.deadline_ms {
         let state_for_deadline = state.clone();
         state.tracker.spawn(async move {
@@ -1044,12 +1183,27 @@ async fn internal_drain(
     Ok(Json(CellDrainResponse { draining: true }))
 }
 
+async fn internal_undrain(
+    State(state): State<Arc<CellState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<CellDrainResponse>, ApiError> {
+    state.require_internal(&headers)?;
+    let _: CellDrainRequest = parse_optional_json(&body)?;
+    state.end_drain();
+    tracing::info!(cell_id = %state.config.cell_id, "cell left draining state");
+    Ok(Json(CellDrainResponse { draining: false }))
+}
+
 /// Periodic HTTP heartbeat loop used by standalone Cells.
 pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: CancellationToken) {
     let interval = Duration::from_millis(state.config.heartbeat_interval_ms.max(50));
     loop {
         if shutdown.is_cancelled() {
             break;
+        }
+        if !state.verifier.is_ready().await {
+            state.verifier.warm_up().await;
         }
         let heartbeat = HeartbeatRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -1060,6 +1214,8 @@ pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: Ca
             active_splices: state.active_splices(),
             endpoints: state.endpoint_ids(),
             draining: state.is_draining(),
+            cell_incarnation: state.cell_incarnation.clone(),
+            ready: !state.is_draining() && state.verifier.is_ready().await,
         };
         let url = format!(
             "{}/v1/cells/heartbeat",
@@ -1077,10 +1233,8 @@ pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: Ca
         match response {
             Ok(response) if response.status().is_success() => {
                 match response.json::<HeartbeatResponse>().await {
-                    Ok(ack) if ack.draining => {
-                        state.draining.store(true, Ordering::Relaxed);
-                    }
-                    Ok(_) => {}
+                    Ok(ack) if ack.draining => state.begin_drain(),
+                    Ok(_) => state.end_drain(),
                     Err(err) => tracing::warn!(error = %err, "invalid heartbeat ack"),
                 }
             }
@@ -1116,6 +1270,8 @@ pub(crate) async fn combined_heartbeat_loop(
             active_splices: state.active_splices(),
             endpoints: state.endpoint_ids(),
             draining: state.is_draining(),
+            cell_incarnation: state.cell_incarnation.clone(),
+            ready: !state.is_draining(),
             now_unix_ms: now_unix_ms(),
         };
         if let Err(err) = store.upsert_cell_heartbeat(&heartbeat).await {
@@ -1158,6 +1314,7 @@ pub(crate) fn build_cell_state(
         pending: Mutex::new(HashMap::new()),
         active: Mutex::new(HashMap::new()),
         draining: AtomicBool::new(false),
+        cell_incarnation: random_id("cellinc"),
         route_sync: AsyncMutex::new(()),
         cancel,
         tracker,

@@ -49,6 +49,8 @@ async fn concurrent_resolve_and_heartbeat_writes_return_no_500_or_locked_errors(
         active_splices: 0,
         endpoints: vec![ENDPOINT.to_owned()],
         draining: false,
+        cell_incarnation: "inc-stress".to_owned(),
+        ready: true,
     };
     let seed = client
         .post(format!("{base_url}/v1/cells/heartbeat"))

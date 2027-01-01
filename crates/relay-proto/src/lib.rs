@@ -21,11 +21,11 @@ pub use e2ee::{
 pub use ids::{validate_cell_id, validate_endpoint_id, validate_resource_id};
 pub use mux::{MuxFrame, ResetCode};
 pub use protocol::{
-    AdminStatusResponse, CellDrainRequest, CellDrainResponse, CellRevokeRequest,
-    CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse, ErrorResponse,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView, LeaseGrant,
-    LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, PROTOCOL_VERSION, ResolveRequest,
-    ResolveResponse, RevokeRequest, RevokeResponse, RouteView, close_codes,
+    AdminStatusResponse, AssignRequest, AssignResponse, CellDrainRequest, CellDrainResponse,
+    CellRevokeRequest, CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse,
+    ErrorResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView,
+    LeaseGrant, LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, PROTOCOL_VERSION,
+    ResolveRequest, ResolveResponse, RevokeRequest, RevokeResponse, RouteView, close_codes,
 };
 pub use ts_export::{GENERATED_HEADER, TsExportError, export_typescript};
 

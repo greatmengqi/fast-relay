@@ -61,6 +61,10 @@ pub struct CapabilityClaims {
     /// Cell this token is bound to (set on lease tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_id: Option<String>,
+    /// Routing epoch this lease was issued under (set on lease tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub route_epoch: Option<u64>,
 }
 
 impl CapabilityClaims {

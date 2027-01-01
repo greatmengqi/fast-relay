@@ -108,6 +108,7 @@ async fn unidirectional_permissions_and_quota() {
         scope: TokenScope::ClientConnect,
         endpoint: Some(ENDPOINT.to_owned()),
         cell_id: None,
+        route_epoch: None,
     };
     let expired_token = authority
         .sign_claims(&expired_claims)
@@ -134,6 +135,7 @@ async fn unidirectional_permissions_and_quota() {
         scope: TokenScope::LeaseSplice,
         endpoint: Some(ENDPOINT.to_owned()),
         cell_id: Some("cell-local".to_owned()),
+        route_epoch: None,
     };
     let expired_lease_token = authority
         .sign_claims(&expired_lease_claims)

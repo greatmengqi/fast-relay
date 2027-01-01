@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use backon::{ExponentialBuilder, Retryable};
 use futures_util::{SinkExt, StreamExt};
+use std::sync::Mutex as StdMutex;
+
 use relay_proto::HandshakeMode;
 use relay_proto::mux::{DEFAULT_MAX_CONCURRENT_STREAMS, ResetCode};
-use relay_proto::protocol::{ControlMessage, PROTOCOL_VERSION, validate_ws_url};
+use relay_proto::protocol::{
+    AssignRequest, AssignResponse, ControlMessage, PROTOCOL_VERSION, validate_ws_url,
+};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
@@ -37,7 +41,12 @@ pub const DEFAULT_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(2);
 /// Configuration for [`HostAgent`].
 #[derive(Debug, Clone)]
 pub struct HostConfig {
+    /// Optional Director base URL used for HA assignment. When set, the host
+    /// obtains Cell assignments and short-lived tokens from `POST /v1/assign`
+    /// and automatically migrates when a Cell drains or fails.
+    pub director_url: Option<String>,
     /// Base WebSocket URL of the Cell (for example `ws://127.0.0.1:9000`).
+    /// Ignored when [`Self::director_url`] is configured.
     pub cell_ws_url: String,
     /// Host capability token with the `host_control` scope bound to `endpoint_id`.
     pub token: String,
@@ -74,6 +83,7 @@ impl HostConfig {
         target_addr: impl Into<String>,
     ) -> Self {
         Self {
+            director_url: None,
             cell_ws_url: cell_ws_url.into(),
             token: token.into(),
             endpoint_id: endpoint_id.into(),
@@ -87,6 +97,35 @@ impl HostConfig {
             reconnect_min_delay: DEFAULT_RECONNECT_MIN_DELAY,
             reconnect_max_delay: DEFAULT_RECONNECT_MAX_DELAY,
         }
+    }
+
+    /// Creates an HA config that obtains Cell assignments from a Director LB URL.
+    #[must_use]
+    pub fn new_ha(
+        director_url: impl Into<String>,
+        token: impl Into<String>,
+        endpoint_id: impl Into<String>,
+        target_addr: impl Into<String>,
+    ) -> Self {
+        Self::new("", token, endpoint_id, target_addr).with_director_url(director_url)
+    }
+
+    /// Creates an HA config that obtains Cell assignments from a Director LB URL.
+    #[must_use]
+    pub fn for_director(
+        director_url: impl Into<String>,
+        token: impl Into<String>,
+        endpoint_id: impl Into<String>,
+        target_addr: impl Into<String>,
+    ) -> Self {
+        Self::new_ha(director_url, token, endpoint_id, target_addr)
+    }
+
+    /// Enables Director-driven HA assignment through a single Director/LB URL.
+    #[must_use]
+    pub fn with_director_url(mut self, director_url: impl Into<String>) -> Self {
+        self.director_url = Some(director_url.into());
+        self
     }
 
     /// Sets the control handshake timeout.
@@ -162,6 +201,7 @@ pub struct HostRegistration {
 /// Handle to a running [`HostAgent`] background task.
 pub struct HostHandle {
     registration: HostRegistration,
+    current_cell: Arc<StdMutex<String>>,
     identity_public_key: [u8; 32],
     control_cancel: CancellationToken,
     splice_cancel: CancellationToken,
@@ -199,10 +239,19 @@ impl HostHandle {
         &self.registration.endpoint_id
     }
 
-    /// Cell that accepted this host.
+    /// Cell that accepted this host at startup.
     #[must_use]
     pub fn cell_id(&self) -> &str {
         &self.registration.cell_id
+    }
+
+    /// Returns the currently assigned Cell id, updated after HA failover.
+    #[must_use]
+    pub fn current_cell_id(&self) -> String {
+        self.current_cell.lock().map_or_else(
+            |poisoned| poisoned.into_inner().clone(),
+            |guard| guard.clone(),
+        )
     }
 
     /// Returns the 32-byte host static public key used by Noise XX.
@@ -264,19 +313,32 @@ impl HostAgent {
             None => HostIdentity::generate()?,
         };
         config.identity = Some(identity.clone());
+        let base_token = config.token.clone();
+        let http = build_http_client(&config)?;
+        if config.director_url.is_some() {
+            let assignment = request_assignment(&config, &base_token, &http).await?;
+            apply_assignment(&mut config, &assignment);
+        }
         let (ws, registration) = connect_control(&config).await?;
         let control_cancel = CancellationToken::new();
         let splice_cancel = CancellationToken::new();
         let control_closed = Arc::new(Notify::new());
         let tracker = TaskTracker::new();
+        let current_cell = Arc::new(StdMutex::new(registration.cell_id.clone()));
         let task_config = config;
         let task_control_cancel = control_cancel.clone();
         let task_splice_cancel = splice_cancel.clone();
         let task_closed = Arc::clone(&control_closed);
         let task_tracker = tracker.clone();
+        let task_shared = LifecycleShared {
+            base_token,
+            http,
+            current_cell: Arc::clone(&current_cell),
+        };
         tracker.spawn(async move {
             run_control_lifecycle(
                 task_config,
+                task_shared,
                 ws,
                 task_control_cancel,
                 task_splice_cancel,
@@ -287,12 +349,73 @@ impl HostAgent {
         });
         Ok(HostHandle {
             registration,
+            current_cell,
             identity_public_key: identity.public_key_bytes(),
             control_cancel,
             splice_cancel,
             control_closed,
             tracker,
         })
+    }
+}
+
+fn build_http_client(config: &HostConfig) -> Result<reqwest::Client, SdkError> {
+    let timeout = config.control_timeout.max(Duration::from_secs(2));
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if let Some(pem) = &config.ca_cert_pem {
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(pem)?);
+    }
+    Ok(builder.build()?)
+}
+
+async fn request_assignment(
+    config: &HostConfig,
+    base_token: &str,
+    http: &reqwest::Client,
+) -> Result<AssignResponse, SdkError> {
+    let Some(director_url) = config.director_url.as_deref() else {
+        return Err(SdkError::Handshake(
+            "director_url is not configured for host assignment".to_owned(),
+        ));
+    };
+    let url = format!("{}/v1/assign", director_url.trim_end_matches('/'));
+    let request = AssignRequest {
+        endpoint_id: config.endpoint_id.clone(),
+    };
+    let response = http
+        .post(url)
+        .bearer_auth(base_token)
+        .json(&request)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(SdkError::HttpStatus {
+            status: status.as_u16(),
+            body: crate::client::error_summary_public(&body),
+        });
+    }
+    let assignment: AssignResponse = serde_json::from_str(&body)?;
+    if assignment.endpoint_id != config.endpoint_id {
+        return Err(SdkError::Handshake(format!(
+            "director assigned endpoint {:?} but host requested {:?}",
+            assignment.endpoint_id, config.endpoint_id
+        )));
+    }
+    validate_ws_url(assignment.cell_ws_url.trim_end_matches('/'))?;
+    Ok(assignment)
+}
+
+fn apply_assignment(config: &mut HostConfig, assignment: &AssignResponse) {
+    config.cell_ws_url = assignment.cell_ws_url.clone();
+    config.token = assignment.token.clone();
+}
+
+fn update_current_cell(current_cell: &StdMutex<String>, cell_id: &str) {
+    match current_cell.lock() {
+        Ok(mut guard) => *guard = cell_id.to_owned(),
+        Err(poisoned) => *poisoned.into_inner() = cell_id.to_owned(),
     }
 }
 
@@ -412,7 +535,7 @@ async fn wait_for_hello_ack(
 async fn reconnect_control(
     config: &HostConfig,
     cancel: &CancellationToken,
-) -> Option<Result<WsStream, SdkError>> {
+) -> Option<Result<(WsStream, HostRegistration), SdkError>> {
     let backoff = ExponentialBuilder::default()
         .with_min_delay(config.reconnect_min_delay)
         .with_max_delay(config.reconnect_max_delay)
@@ -423,7 +546,7 @@ async fn reconnect_control(
         if cancel.is_cancelled() {
             return Err(SdkError::Join("host agent cancelled".to_owned()));
         }
-        connect_control(config).await.map(|(ws, _)| ws)
+        connect_control(config).await
     };
     let future = retry
         .retry(backoff)
@@ -441,8 +564,59 @@ async fn reconnect_control(
     }
 }
 
+async fn reconnect_assigned(
+    config: &HostConfig,
+    base_token: &str,
+    http: &reqwest::Client,
+    cancel: &CancellationToken,
+) -> Option<Result<(HostConfig, WsStream, HostRegistration), SdkError>> {
+    let backoff = ExponentialBuilder::default()
+        .with_min_delay(config.reconnect_min_delay)
+        .with_max_delay(config.reconnect_max_delay)
+        .with_factor(2.0)
+        .with_jitter()
+        .with_max_times(usize::MAX);
+    let retry = || async {
+        if cancel.is_cancelled() {
+            return Err(SdkError::Join("host agent cancelled".to_owned()));
+        }
+        let attempt = async {
+            let assignment = request_assignment(config, base_token, http).await?;
+            let mut next = config.clone();
+            apply_assignment(&mut next, &assignment);
+            let (ws, registration) = connect_control(&next).await?;
+            Ok((next, ws, registration))
+        };
+        tokio::select! {
+            () = cancel.cancelled() => Err(SdkError::Join("host agent cancelled".to_owned())),
+            result = attempt => result,
+        }
+    };
+    let future = retry
+        .retry(backoff)
+        .when(|err| !cancel.is_cancelled() && !is_permanent_auth_error(err))
+        .notify(|err, delay| {
+            tracing::warn!(
+                error = %err,
+                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                "host reassign/reconnect failed; retrying with backoff"
+            );
+        });
+    tokio::select! {
+        () = cancel.cancelled() => None,
+        result = future => Some(result),
+    }
+}
+
+struct LifecycleShared {
+    base_token: String,
+    http: reqwest::Client,
+    current_cell: Arc<StdMutex<String>>,
+}
+
 async fn run_control_lifecycle(
-    config: HostConfig,
+    mut config: HostConfig,
+    shared: LifecycleShared,
     mut ws: WsStream,
     control_cancel: CancellationToken,
     splice_cancel: CancellationToken,
@@ -463,17 +637,46 @@ async fn run_control_lifecycle(
             break;
         }
         tracing::info!("control connection lost; reconnecting with backoff");
-        let Some(result) = reconnect_control(&config, &control_cancel).await else {
-            break;
-        };
-        match result {
-            Ok(new_ws) => {
-                ws = new_ws;
-                tracing::info!(endpoint = %config.endpoint_id, "control connection re-established");
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "host agent reconnect stopped");
+        if config.director_url.is_some() {
+            let Some(result) =
+                reconnect_assigned(&config, &shared.base_token, &shared.http, &control_cancel)
+                    .await
+            else {
                 break;
+            };
+            match result {
+                Ok((next_config, new_ws, registration)) => {
+                    update_current_cell(&shared.current_cell, &registration.cell_id);
+                    config = next_config;
+                    ws = new_ws;
+                    tracing::info!(
+                        endpoint = %config.endpoint_id,
+                        cell_id = %registration.cell_id,
+                        "host control connection re-established on assigned cell"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "host agent reassign stopped");
+                    break;
+                }
+            }
+        } else {
+            let Some(result) = reconnect_control(&config, &control_cancel).await else {
+                break;
+            };
+            match result {
+                Ok((new_ws, registration)) => {
+                    update_current_cell(&shared.current_cell, &registration.cell_id);
+                    ws = new_ws;
+                    tracing::info!(
+                        endpoint = %config.endpoint_id,
+                        "control connection re-established"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "host agent reconnect stopped");
+                    break;
+                }
             }
         }
     }

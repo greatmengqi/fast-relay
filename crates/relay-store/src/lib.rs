@@ -7,6 +7,7 @@
 //! syntax.
 
 pub mod models;
+pub mod postgres;
 pub mod sqlite;
 
 use std::future::Future;
@@ -15,6 +16,7 @@ use std::pin::Pin;
 use relay_proto::LeaseGrant;
 
 pub use models::{CellHeartbeat, CellRecord, LeaseRecord, RouteRecord, RouteResolution};
+pub use postgres::PostgresStore;
 pub use sqlite::SqliteStore;
 
 /// SQLite WAL checkpoint mode requested by store maintenance.
@@ -85,6 +87,18 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Lists all endpoint routes ordered by endpoint id.
     fn list_routes(&self) -> StoreFuture<'_, Vec<RouteRecord>>;
 
+    /// Fetches the current route for an endpoint.
+    fn get_route<'a>(&'a self, endpoint_id: &'a str) -> StoreFuture<'a, Option<RouteRecord>>;
+
+    /// Assigns an endpoint host to the healthiest least-loaded Cell, keeping the
+    /// current route when it is still eligible and bumping the epoch on move.
+    fn assign_route<'a>(
+        &'a self,
+        endpoint_id: &'a str,
+        now_ms: u64,
+        healthy_after_ms: u64,
+    ) -> StoreFuture<'a, Option<RouteResolution>>;
+
     /// Synchronises the endpoint set reported by a Cell and updates sticky routes.
     fn sync_cell_routes<'a>(
         &'a self,
@@ -139,4 +153,7 @@ pub trait RelayStore: Send + Sync + 'static {
 
     /// Counts revocation log entries.
     fn count_revocations(&self) -> StoreFuture<'_, u64>;
+
+    /// Verifies the backing database is reachable and accepting queries.
+    fn ping(&self) -> StoreFuture<'_, ()>;
 }

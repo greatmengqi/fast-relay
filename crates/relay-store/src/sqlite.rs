@@ -146,6 +146,8 @@ fn row_to_cell(row: &SqliteRow, endpoints: Vec<String>) -> Result<CellRecord, St
         healthy: row.try_get::<i64, _>("healthy")? != 0,
         last_heartbeat_unix_ms: to_u64(row.try_get("last_heartbeat_ms")?),
         endpoints,
+        cell_incarnation: row.try_get("cell_incarnation")?,
+        ready: row.try_get::<i64, _>("ready")? != 0,
     })
 }
 
@@ -203,6 +205,29 @@ async fn fetch_cell(
     Ok(Some(row_to_cell(&row, endpoints)?))
 }
 
+async fn next_route_epoch_sqlite(
+    conn: &mut sqlx::SqliteConnection,
+    endpoint_id: &str,
+    current_epoch: Option<i64>,
+) -> Result<i64, StoreError> {
+    let last = sqlx::query("SELECT last_epoch FROM route_epochs WHERE endpoint_id = ?")
+        .bind(endpoint_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .map_or(Ok(0_i64), |row| row.try_get::<i64, _>("last_epoch"))?;
+    let base = current_epoch.map_or(last, |current| current.max(last));
+    let next = base.saturating_add(1);
+    sqlx::query(
+        "INSERT INTO route_epochs (endpoint_id, last_epoch) VALUES (?, ?)
+         ON CONFLICT(endpoint_id) DO UPDATE SET last_epoch = excluded.last_epoch",
+    )
+    .bind(endpoint_id)
+    .bind(next)
+    .execute(&mut *conn)
+    .await?;
+    Ok(next)
+}
+
 async fn sync_cell_routes_tx(
     conn: &mut sqlx::SqliteConnection,
     cell_id: &str,
@@ -251,12 +276,14 @@ async fn sync_cell_routes_tx(
             .await?;
         match route {
             None => {
+                let next_epoch = next_route_epoch_sqlite(conn, endpoint, None).await?;
                 sqlx::query(
                     "INSERT INTO routes (endpoint_id, cell_id, epoch, updated_at_ms)
-                     VALUES (?, ?, 1, ?)",
+                     VALUES (?, ?, ?, ?)",
                 )
                 .bind(endpoint)
                 .bind(cell_id)
+                .bind(next_epoch)
                 .bind(now_ms)
                 .execute(&mut *conn)
                 .await?;
@@ -265,7 +292,7 @@ async fn sync_cell_routes_tx(
                 let current_cell: String = route.try_get("cell_id")?;
                 if current_cell != cell_id {
                     let current =
-                        sqlx::query("SELECT healthy, draining FROM cells WHERE cell_id = ?")
+                        sqlx::query("SELECT healthy, draining, ready FROM cells WHERE cell_id = ?")
                             .bind(&current_cell)
                             .fetch_optional(&mut *conn)
                             .await?;
@@ -273,17 +300,20 @@ async fn sync_cell_routes_tx(
                         Some(row) => {
                             row.try_get::<i64, _>("healthy")? != 0
                                 && row.try_get::<i64, _>("draining")? == 0
+                                && row.try_get::<i64, _>("ready")? != 0
                         }
                         None => false,
                     };
                     if !eligible {
                         let epoch: i64 = route.try_get("epoch")?;
+                        let next_epoch =
+                            next_route_epoch_sqlite(conn, endpoint, Some(epoch)).await?;
                         sqlx::query(
                             "UPDATE routes SET cell_id = ?, epoch = ?, updated_at_ms = ?
                              WHERE endpoint_id = ?",
                         )
                         .bind(cell_id)
-                        .bind(epoch.saturating_add(1))
+                        .bind(next_epoch)
                         .bind(now_ms)
                         .bind(endpoint)
                         .execute(&mut *conn)
@@ -302,18 +332,22 @@ impl RelayStore for SqliteStore {
             let now = to_i64(hb.now_unix_ms);
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-            let existing =
-                sqlx::query("SELECT epoch, healthy, draining FROM cells WHERE cell_id = ?")
-                    .bind(&hb.cell_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let existing = sqlx::query(
+                "SELECT epoch, healthy, draining, cell_incarnation FROM cells WHERE cell_id = ?",
+            )
+            .bind(&hb.cell_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
             let (epoch, draining) = match existing {
                 Some(row) => {
                     let old_epoch: i64 = row.try_get("epoch")?;
                     let was_healthy = row.try_get::<i64, _>("healthy")? != 0;
                     let draining = row.try_get::<i64, _>("draining")? != 0;
-                    let epoch = if was_healthy {
+                    let old_incarnation: String = row.try_get("cell_incarnation")?;
+                    let same_incarnation =
+                        old_incarnation.is_empty() || old_incarnation == hb.cell_incarnation;
+                    let epoch = if was_healthy && same_incarnation {
                         old_epoch
                     } else {
                         old_epoch.saturating_add(1)
@@ -326,8 +360,9 @@ impl RelayStore for SqliteStore {
             sqlx::query(
                 "INSERT INTO cells (
                     cell_id, advertise_url, internal_url, capacity, active_splices,
-                    epoch, draining, healthy, last_heartbeat_ms, created_at_ms, updated_at_ms
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    epoch, draining, healthy, last_heartbeat_ms, created_at_ms, updated_at_ms,
+                    cell_incarnation, ready
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                  ON CONFLICT(cell_id) DO UPDATE SET
                     advertise_url = excluded.advertise_url,
                     internal_url = excluded.internal_url,
@@ -337,7 +372,9 @@ impl RelayStore for SqliteStore {
                     draining = excluded.draining,
                     healthy = 1,
                     last_heartbeat_ms = excluded.last_heartbeat_ms,
-                    updated_at_ms = excluded.updated_at_ms",
+                    updated_at_ms = excluded.updated_at_ms,
+                    cell_incarnation = excluded.cell_incarnation,
+                    ready = excluded.ready",
             )
             .bind(&hb.cell_id)
             .bind(&hb.advertise_url)
@@ -349,6 +386,8 @@ impl RelayStore for SqliteStore {
             .bind(now)
             .bind(now)
             .bind(now)
+            .bind(&hb.cell_incarnation)
+            .bind(i64::from(hb.ready))
             .execute(&mut *tx)
             .await?;
 
@@ -462,6 +501,16 @@ impl RelayStore for SqliteStore {
         })
     }
 
+    fn get_route<'a>(&'a self, endpoint_id: &'a str) -> StoreFuture<'a, Option<RouteRecord>> {
+        Box::pin(async move {
+            let row = sqlx::query("SELECT * FROM routes WHERE endpoint_id = ?")
+                .bind(endpoint_id)
+                .fetch_optional(&self.pool)
+                .await?;
+            row.as_ref().map(row_to_route).transpose()
+        })
+    }
+
     fn sync_cell_routes<'a>(
         &'a self,
         cell_id: &'a str,
@@ -492,7 +541,8 @@ impl RelayStore for SqliteStore {
                         r.updated_at_ms AS route_updated
                  FROM routes r JOIN cells c ON c.cell_id = r.cell_id
                  WHERE r.endpoint_id = ?
-                   AND c.healthy = 1 AND c.draining = 0 AND c.last_heartbeat_ms >= ?",
+                   AND c.healthy = 1 AND c.draining = 0 AND c.ready = 1
+                   AND c.last_heartbeat_ms >= ?",
             )
             .bind(endpoint_id)
             .bind(healthy_after)
@@ -513,7 +563,8 @@ impl RelayStore for SqliteStore {
                     "SELECT ce.cell_id FROM cell_endpoints ce
                      JOIN cells c ON c.cell_id = ce.cell_id
                      WHERE ce.endpoint_id = ?
-                       AND c.healthy = 1 AND c.draining = 0 AND c.last_heartbeat_ms >= ?
+                       AND c.healthy = 1 AND c.draining = 0 AND c.ready = 1
+                       AND c.last_heartbeat_ms >= ?
                      ORDER BY c.active_splices ASC, c.cell_id ASC
                      LIMIT 1",
                 )
@@ -531,7 +582,7 @@ impl RelayStore for SqliteStore {
                     .fetch_optional(&mut *tx)
                     .await?
                     .map_or(Ok(0_i64), |row| row.try_get::<i64, _>("epoch"))?;
-                let epoch = old_epoch.saturating_add(1);
+                let epoch = next_route_epoch_sqlite(&mut tx, endpoint_id, Some(old_epoch)).await?;
                 sqlx::query(
                     "INSERT INTO routes (endpoint_id, cell_id, epoch, updated_at_ms)
                      VALUES (?, ?, ?, ?)
@@ -560,6 +611,96 @@ impl RelayStore for SqliteStore {
                 .ok_or_else(|| StoreError::Config("route points to unknown cell".into()))?;
             tx.commit().await?;
             Ok(Some(RouteResolution { route, cell }))
+        }))
+    }
+
+    fn assign_route<'a>(
+        &'a self,
+        endpoint_id: &'a str,
+        now_ms: u64,
+        healthy_after_ms: u64,
+    ) -> StoreFuture<'a, Option<RouteResolution>> {
+        Box::pin(with_busy_retry(move || async move {
+            let now = to_i64(now_ms);
+            let healthy_after = to_i64(healthy_after_ms);
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let primary = sqlx::query(
+                "SELECT r.endpoint_id AS route_endpoint, r.cell_id AS route_cell,
+                        r.epoch AS route_epoch, r.updated_at_ms AS route_updated
+                 FROM routes r JOIN cells c ON c.cell_id = r.cell_id
+                 WHERE r.endpoint_id = ?
+                   AND c.healthy = 1 AND c.draining = 0 AND c.ready = 1
+                   AND c.last_heartbeat_ms >= ?",
+            )
+            .bind(endpoint_id)
+            .bind(healthy_after)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let resolution = if let Some(row) = primary {
+                let route = RouteRecord {
+                    endpoint_id: row.try_get("route_endpoint")?,
+                    cell_id: row.try_get("route_cell")?,
+                    epoch: to_u64(row.try_get("route_epoch")?),
+                    updated_at_unix_ms: to_u64(row.try_get("route_updated")?),
+                };
+                let cell = fetch_cell(&mut tx, &route.cell_id)
+                    .await?
+                    .ok_or_else(|| StoreError::Config("route points to unknown cell".into()))?;
+                Some(RouteResolution { route, cell })
+            } else {
+                let candidate = sqlx::query(
+                    "SELECT cell_id FROM cells
+                     WHERE healthy = 1 AND draining = 0 AND ready = 1
+                       AND last_heartbeat_ms >= ?
+                       AND (capacity = 0 OR active_splices < capacity)
+                     ORDER BY (CAST(active_splices AS REAL) / CASE WHEN capacity > 0 THEN capacity ELSE 1 END) ASC,
+                              active_splices ASC, cell_id ASC
+                     LIMIT 1",
+                )
+                .bind(healthy_after)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match candidate {
+                    None => None,
+                    Some(row) => {
+                        let cell_id: String = row.try_get("cell_id")?;
+                        let old_epoch =
+                            sqlx::query("SELECT epoch FROM routes WHERE endpoint_id = ?")
+                                .bind(endpoint_id)
+                                .fetch_optional(&mut *tx)
+                                .await?
+                                .map_or(Ok(0_i64), |row| row.try_get::<i64, _>("epoch"))?;
+                        let epoch =
+                            next_route_epoch_sqlite(&mut tx, endpoint_id, Some(old_epoch)).await?;
+                        sqlx::query(
+                            "INSERT INTO routes (endpoint_id, cell_id, epoch, updated_at_ms)
+                             VALUES (?, ?, ?, ?)
+                             ON CONFLICT(endpoint_id) DO UPDATE SET
+                                cell_id = excluded.cell_id,
+                                epoch = excluded.epoch,
+                                updated_at_ms = excluded.updated_at_ms",
+                        )
+                        .bind(endpoint_id)
+                        .bind(&cell_id)
+                        .bind(epoch)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                        let route = RouteRecord {
+                            endpoint_id: endpoint_id.to_owned(),
+                            cell_id: cell_id.clone(),
+                            epoch: to_u64(epoch),
+                            updated_at_unix_ms: now_ms,
+                        };
+                        let cell = fetch_cell(&mut tx, &cell_id)
+                            .await?
+                            .ok_or_else(|| StoreError::Config("assigned unknown cell".into()))?;
+                        Some(RouteResolution { route, cell })
+                    }
+                }
+            };
+            tx.commit().await?;
+            Ok(resolution)
         }))
     }
 
@@ -745,6 +886,13 @@ impl RelayStore for SqliteStore {
                 .await?;
             let count: i64 = row.try_get("count")?;
             Ok(to_u64(count))
+        })
+    }
+
+    fn ping(&self) -> StoreFuture<'_, ()> {
+        Box::pin(async move {
+            sqlx::query("SELECT 1").execute(&self.pool).await?;
+            Ok(())
         })
     }
 }

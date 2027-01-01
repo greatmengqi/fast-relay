@@ -1,5 +1,7 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 export type { AdminStatusResponse } from "./AdminStatusResponse";
+export type { AssignRequest } from "./AssignRequest";
+export type { AssignResponse } from "./AssignResponse";
 export type { CapabilityClaims } from "./CapabilityClaims";
 export type { CellDrainRequest } from "./CellDrainRequest";
 export type { CellDrainResponse } from "./CellDrainResponse";

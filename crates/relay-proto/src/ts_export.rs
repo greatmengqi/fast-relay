@@ -9,11 +9,11 @@ use ts_rs::TS;
 use crate::claims::{CapabilityClaims, TokenScope};
 use crate::e2ee::{HandshakeFrame, HandshakeMode};
 use crate::protocol::{
-    AdminStatusResponse, CellDrainRequest, CellDrainResponse, CellRevokeRequest,
-    CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse, ErrorResponse,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView, LeaseGrant,
-    LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, ResolveRequest, ResolveResponse,
-    RevokeRequest, RevokeResponse, RouteView,
+    AdminStatusResponse, AssignRequest, AssignResponse, CellDrainRequest, CellDrainResponse,
+    CellRevokeRequest, CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse,
+    ErrorResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView,
+    LeaseGrant, LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, ResolveRequest,
+    ResolveResponse, RevokeRequest, RevokeResponse, RouteView,
 };
 
 /// Header written at the top of every generated TypeScript file.
@@ -59,6 +59,8 @@ fn export_types(out_dir: &Path, file_stems: &mut BTreeSet<String>) -> Result<(),
     export!(
         ResolveRequest,
         ResolveResponse,
+        AssignRequest,
+        AssignResponse,
         LeaseGrant,
         LeaseView,
         HeartbeatRequest,

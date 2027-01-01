@@ -51,6 +51,7 @@ fn rejects_expired_and_tampered_tokens() {
         scope: TokenScope::ClientConnect,
         endpoint: Some("echo@dev".into()),
         cell_id: None,
+        route_epoch: None,
     };
     let token = authority.sign_claims(&expired).unwrap();
     assert!(matches!(

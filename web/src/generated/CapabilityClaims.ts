@@ -36,4 +36,8 @@ endpoint?: string | null,
 /**
  * Cell this token is bound to (set on lease tokens).
  */
-cell_id?: string | null, };
+cell_id?: string | null, 
+/**
+ * Routing epoch this lease was issued under (set on lease tokens).
+ */
+route_epoch?: number | null, };

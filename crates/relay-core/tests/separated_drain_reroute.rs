@@ -207,12 +207,12 @@ async fn separated_director_cells_drain_reroute() {
     );
     stream2.close().await;
 
-    // The draining cell rejects new splices even when presented with an old lease.
+    // The old lease is fenced by the route epoch even before draining is considered.
     let stale = dialer
         .connect_resolved(&resolved1)
         .await
-        .expect_error("draining cell must reject new splices");
-    assert_eq!(stale.http_status(), Some(503), "error={stale:?}");
+        .expect_error("stale route epoch must be fenced");
+    assert_eq!(stale.http_status(), Some(409), "error={stale:?}");
 
     let status = fetch_status(&director.http_url, &admin_token).await;
     let drained_cell = status

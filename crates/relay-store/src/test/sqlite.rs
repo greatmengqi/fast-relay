@@ -21,6 +21,8 @@ fn heartbeat(cell_id: &str, endpoints: &[&str], now_ms: u64) -> CellHeartbeat {
         active_splices: 0,
         endpoints: endpoints.iter().map(|e| (*e).to_owned()).collect(),
         draining: false,
+        cell_incarnation: format!("inc-{cell_id}"),
+        ready: true,
         now_unix_ms: now_ms,
     }
 }
@@ -190,12 +192,13 @@ async fn embedded_migrations_are_versioned_once() {
         .fetch_one(reopened.pool())
         .await
         .unwrap();
-    assert_eq!(applied, 1);
-    let version: i64 = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
-        .fetch_one(reopened.pool())
-        .await
-        .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(applied, 3);
+    let version: i64 =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version DESC LIMIT 1")
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(version, 3);
 }
 
 #[tokio::test]

@@ -15,4 +15,8 @@ endpoint_id: string,
 /**
  * Cell asking for verification.
  */
-cell_id: string, };
+cell_id: string, 
+/**
+ * Routing epoch carried by the lease token; must match the latest route epoch.
+ */
+route_epoch?: number | null, };

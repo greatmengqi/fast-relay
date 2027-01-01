@@ -152,7 +152,9 @@ async fn combined_metrics_count_revoke_and_drain_once_with_labels_and_histogram(
     assert!(metrics.contains("fast_relay_resolve_duration_seconds_sum"));
     assert!(metrics.contains("fast_relay_resolve_duration_seconds_count"));
     assert!(metrics.contains("fast_relay_splices 0"));
-    assert!(metrics.contains("fast_relay_controls 1"));
+    // Draining notifies existing HostControl sessions with close code 4002 so
+    // HA host agents immediately reassign to another Cell.
+    assert!(metrics.contains("fast_relay_controls 0"));
 
     host.shutdown().await;
     server.shutdown().await;

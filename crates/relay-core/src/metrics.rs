@@ -63,6 +63,7 @@ pub struct Metrics {
     drains: Family<RoleLabel, Counter>,
     host_timeouts: Family<RoleLabel, Counter>,
     rate_limited: Family<ScopeLabel, Counter>,
+    epoch_fencing_rejections: Family<RoleLabel, Counter>,
 }
 
 impl Default for Metrics {
@@ -154,6 +155,12 @@ impl Metrics {
             "Total requests rejected by pre-auth rate limiting",
             rate_limited.clone(),
         );
+        let epoch_fencing_rejections = Family::<RoleLabel, Counter>::default();
+        registry.register(
+            "fast_relay_epoch_fencing_rejections",
+            "Total lease or assignment verifications rejected for stale route epochs",
+            epoch_fencing_rejections.clone(),
+        );
         Self {
             registry,
             controls,
@@ -169,6 +176,7 @@ impl Metrics {
             drains,
             host_timeouts,
             rate_limited,
+            epoch_fencing_rejections,
         }
     }
 
@@ -246,6 +254,13 @@ impl Metrics {
             .get_or_create(&ScopeLabel {
                 scope: scope.as_str(),
             })
+            .inc();
+    }
+
+    /// Records a lease verification rejected because its route epoch is stale.
+    pub fn record_epoch_fencing_rejection(&self, role: &str) {
+        self.epoch_fencing_rejections
+            .get_or_create(&Self::role(role))
             .inc();
     }
 

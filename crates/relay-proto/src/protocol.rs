@@ -80,6 +80,42 @@ pub struct ResolveResponse {
     pub epoch: u64,
 }
 
+/// Host assignment request (`POST /v1/assign`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AssignRequest {
+    /// Endpoint the host wants to expose.
+    pub endpoint_id: String,
+}
+
+impl AssignRequest {
+    /// Validates the endpoint identifier.
+    ///
+    /// # Errors
+    /// Returns [`ProtoError::InvalidIdentifier`] when the endpoint id is invalid.
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_endpoint_id(&self.endpoint_id)
+    }
+}
+
+/// Successful response of `POST /v1/assign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AssignResponse {
+    /// Endpoint assigned to the host.
+    pub endpoint_id: String,
+    /// Healthiest, least-loaded non-draining Cell chosen by the Director.
+    pub cell_id: String,
+    /// WebSocket base URL of the assigned Cell.
+    pub cell_ws_url: String,
+    /// Routing epoch assigned to this host registration.
+    #[ts(type = "number")]
+    pub route_epoch: u64,
+    /// Expiry of the assigned HostControl ticket in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub expires_at_unix_ms: u64,
+    /// Short-lived HostControl capability token bound to endpoint, cell and route epoch.
+    pub token: String,
+}
+
 /// A lease grant created by the Director.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LeaseGrant {
@@ -121,6 +157,16 @@ pub struct HeartbeatRequest {
     pub endpoints: Vec<String>,
     /// Whether the Cell is draining.
     pub draining: bool,
+    /// Monotonic Cell process incarnation generated on each startup.
+    #[serde(default)]
+    pub cell_incarnation: String,
+    /// Whether the Cell is ready to accept new work (JWKS warm and not draining).
+    #[serde(default = "default_true")]
+    pub ready: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl HeartbeatRequest {
@@ -180,6 +226,12 @@ pub struct CellView {
     pub last_heartbeat_unix_ms: u64,
     /// Endpoints registered on this Cell.
     pub endpoints: Vec<String>,
+    /// Latest Cell incarnation reported via heartbeat.
+    #[serde(default)]
+    pub cell_incarnation: String,
+    /// Latest readiness reported via heartbeat.
+    #[serde(default = "default_true")]
+    pub ready: bool,
 }
 
 /// Endpoint → Cell route exposed by `/v1/admin/status`.
@@ -324,6 +376,10 @@ pub struct LeaseVerifyRequest {
     pub endpoint_id: String,
     /// Cell asking for verification.
     pub cell_id: String,
+    /// Routing epoch carried by the lease token; must match the latest route epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub route_epoch: Option<u64>,
 }
 
 /// Director-internal lease verification response.

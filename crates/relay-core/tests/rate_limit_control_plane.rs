@@ -69,11 +69,14 @@ fn spawn_control_plane_probes(
             active_splices: 0,
             endpoints: Vec::new(),
             draining: false,
+            cell_incarnation: "inc-probe".to_owned(),
+            ready: true,
         };
         let verify = LeaseVerifyRequest {
             lease_id: "missing-lease".to_owned(),
             endpoint_id: ENDPOINT.to_owned(),
             cell_id: "cell-1".to_owned(),
+            route_epoch: None,
         };
         let mut rounds = 0_u32;
         while Instant::now() < deadline {

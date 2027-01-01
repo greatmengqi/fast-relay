@@ -10,10 +10,12 @@ references point at the implementation.
 
 `fast-relay` has two logical roles:
 
-- **Director** (control plane): owns the ES256 signing key, issues short-lived
-  lease tokens, tracks Cells via heartbeats, computes sticky endpoint -> Cell
-  routes, exposes admin APIs (`status`, `revoke`, `drain`) and JWKS, and pushes
-  revoke/drain notifications to Cells.
+- **Director** (control plane): stateless active-active service behind one
+  load-balancer URL in HA deployments; signs capability/lease tokens with the
+  shared ES256 key, tracks Cells via heartbeats, computes sticky endpoint ->
+  Cell routes, assigns Hosts (`POST /v1/assign`), exposes admin APIs (`status`,
+  `revoke`, `drain`, `undrain`) and JWKS, and pushes revoke/drain/undrain
+  notifications to Cells. All authoritative state lives in the store.
 - **Cell** (data plane): terminates host Control WebSockets, receives dialer
   WebSocket splices, asks the Director to verify leases, enforces quotas, and
   blindly forwards encrypted frames between dialer and host. It also applies
@@ -22,7 +24,9 @@ references point at the implementation.
 A single process can run both roles (`--role combined`), or they can be deployed
 separately (`--role director`, `--role cell`). In separated mode Cells
 authenticate to the Director with a shared `internal_secret` and verify capability
-tokens using the Director's JWKS.
+tokens using the Director's JWKS. SQLite in `--data-dir` is the single-node/dev
+store; multi-Director HA shares PostgreSQL via `--database-url` /
+`FAST_RELAY_DATABASE_URL` (`postgres://`/`postgresql://`).
 
 ### Combined mode
 
@@ -60,16 +64,75 @@ flowchart LR
     C2 -->|POST /v1/internal/leases/verify| D
     D --- Store[(SQLite)]
 ```
+### Active-active HA topology (stateless Directors + PostgreSQL)
+
+```mermaid
+flowchart LR
+    Host[HostAgent HA] -->|POST /v1/assign| LB[Load balancer URL]
+    Host -->|WS Control assigned Cell| C1[Cell 1]
+    Host -.->|automatic migration| C2[Cell 2]
+    Client[ClientDialer] -->|resolve / admin / JWKS| LB
+    Client -->|WS splice| C1
+    Client -.->|new resolve| C2
+    LB --> D1[Director 1<br/>stateless]
+    LB --> D2[Director 2<br/>stateless]
+    D1 <--> PG[(PostgreSQL<br/>authoritative store)]
+    D2 <--> PG
+    C1 -->|heartbeat / JWKS / lease verify| LB
+    C2 -->|heartbeat / JWKS / lease verify| LB
+```
+
+No leader election or Director-to-Director sync exists. Cells, Hosts, and clients
+are configured with a single load-balanced Director URL; any healthy Director
+can serve any request because Cells, heartbeat health/load, endpoints, routes,
+monotonic `route_epochs`, leases, and revocations all live in PostgreSQL. Every
+Director uses the same shared signing key (`--signing-key-path` /
+`FAST_RELAY_SIGNING_KEY_PATH` or `FAST_RELAY_SIGNING_KEY_PEM`), so
+`/v1/jwks.json` is identical regardless of which Director answers. Key rotation
+adds historical public keys via repeatable `--verify-key-path` /
+`FAST_RELAY_VERIFY_KEYS_PEM`.
+
+HA-specific behavior:
+
+- **PostgreSQL store**: binary/TOML/CLI select `PostgresStore` for
+  `postgres://`/`postgresql://`, otherwise `SqliteStore` (`sqlite://` or local
+  `--data-dir`). PostgreSQL migrations are embedded from
+  `crates/relay-store/migrations_postgres/` and run at startup under
+  `pg_advisory_lock`, serializing concurrent Director starts.
+- **Dynamic Host assignment**: `POST /v1/assign` (host-authenticated) chooses the
+  healthy, ready, non-draining Cell with available capacity and lowest load
+  ratio, transactionally writes the sticky route, bumps `route_epoch` when the
+  Cell changes, and returns `{cell_id, cell_ws_url, route_epoch,
+  expires_at_unix_ms, token}` where the token is a short-lived `host_control`
+  ticket bound to `cell_id`, `endpoint_id`, and `route_epoch`. A `HostAgent`
+  started with `--director-url` (or global `--director`) calls `/v1/assign` on
+  startup/reconnect and migrates automatically when its Cell drains or fails;
+  `expose --cell <ws-url>` keeps the legacy direct Cell mode.
+- **Epoch fencing**: `host_control` assignment tickets, `lease_splice` tokens,
+  and `POST /v1/internal/leases/verify` carry `route_epoch`. Director verify
+  requires equality with the current route epoch and the lease epoch; stale or
+  ahead epochs return HTTP `409` with `error: "epoch_stale"` and increment
+  `fast_relay_epoch_fencing_rejections_total{role=...}`. Cells also validate the
+  epoch of incoming assignments and leases before accepting them.
+- **Persist-first control plane**: drain/undrain/revoke persist authoritative
+  state in PostgreSQL first and then push Cells with retries. Heartbeats report
+  `cell_incarnation`, `ready`, and load, and return the persisted `draining`
+  flag for idempotent Cell sync, so a failed push or Director failure never loses
+  drain/revoke state.
+- **Readiness**: `GET /readyz` returns `503 dependency_unavailable` when
+  Director/Combined `store.ping()` fails; a Cell returns `503 cell_draining`
+  while draining and `503 jwks_unavailable` until its JWKS cache is usable. This
+  lets a load balancer drain/fail over stateless Directors safely.
 
 ## 2. Crate map
 
 | Crate | Key modules | Notes |
 | --- | --- | --- |
 | `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `mux.rs`, `ids.rs`, `hex.rs`, `ts_export.rs` | Pure data types, validation, constants, handshake mode and binary mux frame codec; `ts-rs` v11 TypeScript export with generated headers and `index.ts`; no async runtime or storage. |
-| `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `models.rs`, `migrations/0001_init.sql` | Object-safe async trait using boxed futures; SQLite via `sqlx`, with embedded versioned migrations (`sqlx::migrate!`). |
-| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `rate_limit.rs`, `tls.rs`, `error.rs`, `ui.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful cancellation/task-tracked shutdown; rate limit, HTTP limits, metrics, native TLS, embedded Director console routes (`ui.rs`) and the admin cross-Cell metrics proxy live here. |
-| `relay-sdk` | `e2ee.rs`, `transport.rs`, `mux.rs`, `mux_tunnel.rs`, `host.rs`, `client.rs` | Host agent, client dialer, mux session/streams/tunnel, Noise XX (`snow`) E2EE session/record layer with persistent host identity/pinning, `backon` reconnect/retry, WebSocket TLS/custom-CA setup. Does not depend on `relay-core`. |
-| `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, `expose`/`dial` processes, and `generate-ts` TypeScript export. |
+| `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `postgres.rs`, `models.rs`, `migrations/`, `migrations_postgres/0001_init.sql` | Object-safe async trait using boxed futures; `SqliteStore` and `PostgresStore` via `sqlx`, both with embedded versioned migrations (`sqlx::migrate!`). PostgreSQL adds advisory-locked migrations, row locks, `FOR UPDATE SKIP LOCKED`, and try-lock reapers; includes `get_route`, `assign_route`, `ping`, and monotonic `route_epochs`. |
+| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `rate_limit.rs`, `tls.rs`, `error.rs`, `ui.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful cancellation/task-tracked shutdown; rate limit, HTTP limits, metrics, native TLS, embedded Director console routes (`ui.rs`), `/v1/assign`, `/readyz`, persist-first drain/undrain pushes, multi-key JWKS rotation/stale-if-error cache, epoch fencing, and the admin cross-Cell metrics proxy live here. |
+| `relay-sdk` | `e2ee.rs`, `transport.rs`, `mux.rs`, `mux_tunnel.rs`, `host.rs`, `client.rs` | Host agent (including HA `/v1/assign` assignment/migration and direct `cell_ws_url` compatibility), client dialer, mux session/streams/tunnel, Noise XX (`snow`) E2EE session/record layer with persistent host identity/pinning, `backon` reconnect/retry, WebSocket TLS/custom-CA setup. Does not depend on `relay-core`. |
+| `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, HA `--director-url`/key/database/JWKS flags, `cell undrain`, `expose`/`dial` processes, and `generate-ts` TypeScript export. |
 
 Dependency direction: `relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`;
 `relay-sdk` depends on `relay-proto` only, and `relay-core` uses `relay-sdk` in
@@ -79,26 +142,39 @@ tests (dev-dependency), keeping the core server independent from SDK clients.
 
 Tokens are ES256 JWTs (`iss = "fast-relay"`) signed by the Director authority.
 Claims include `sub`, `iat`, `exp` (seconds), `jti`, `scope`, optional `endpoint`,
-optional `cell_id`.
+optional `cell_id`, and optional `route_epoch` (present on `host_control`
+assignment tickets and `lease_splice` tokens).
 
 | Scope | Issued to | Accepted by | Constraints |
 | --- | --- | --- | --- |
 | `client_connect` | Client / dialer | `POST /v1/resolve` | Must be bound to the requested endpoint. |
-| `host_control` | Host agent | Control WS, `/v1/splice/host` | Must be bound to the Control/splice endpoint. |
-| `lease_splice` | Director `/v1/resolve` only | Cell `/v1/splice` | Short TTL (default 30 s), `jti = lease_id`, endpoint-bound, cell-bound. Not accepted by resolve/control/admin. |
-| `admin` | Operator | `/v1/admin/status`, `/v1/admin/revoke`, `/v1/admin/cells/{id}/drain` | Or `x-fast-relay-admin-secret` header when configured. |
+| `host_control` | Host agent / Director `/v1/assign` ticket | Control WS, `/v1/assign`, `/v1/splice/host` | Must be bound to the Control/splice endpoint. HA assignment tickets are short-lived and additionally bound to `cell_id` + `route_epoch`; legacy direct host tokens remain accepted for compatibility. |
+| `lease_splice` | Director `/v1/resolve` only | Cell `/v1/splice` | Short TTL (default 30 s), `jti = lease_id`, endpoint-bound, cell-bound, route-epoch-bound. Not accepted by resolve/control/admin. |
+| `admin` | Operator | `/v1/admin/status`, `/v1/admin/revoke`, `/v1/admin/cells/{id}/drain`, `/v1/admin/cells/{id}/undrain` | Or `x-fast-relay-admin-secret` header when configured. |
 
 Every token is checked for algorithm (ES256), issuer, expiry and signature. Cells
 in combined mode verify locally with the in-process authority; standalone Cells
-fetch and cache `/v1/jwks.json` from the Director (`JwksVerifier`). Wrong scope
-returns `403`, expired/invalid signatures `401`, endpoint/cell mismatch `403`.
+fetch and cache `/v1/jwks.json` from the Director (`JwksVerifier`). The verifier
+caches the full multi-key map (`HashMap<kid, DecodingKey>`). A successful JWKS
+fetch that omits the requested `kid` fails closed immediately; only network or
+5xx fetch failures may fall back to cached public keys inside a bounded
+`jwks_max_stale_ms` window (default 30 minutes) subject to a
+`jwks_fetch_retry_after_ms` cooldown (default 30 seconds). Beyond `max_stale` the
+verifier is not ready and rejects tokens until a refresh succeeds. Wrong scope
+returns `403`, expired/invalid signatures `401`, endpoint/cell mismatch `403`,
+and Cell validates assignment/lease epochs against the Director, returning `409
+epoch_stale` for stale epochs and recording the fencing metric.
 
 Leases are persisted in the `leases` table (`lease_id`, endpoint, cell, subject,
 routing epoch, issue/expiry timestamps, optional revocation timestamp). Before
 creating a splice the Cell calls `POST /v1/internal/leases/verify` on the
-Director, which rejects revoked, expired, endpoint-mismatched or
-cell-mismatched leases. This makes revocation durable even after a Cell restart,
-while the synchronous push handles real-time kicking of in-flight splices.
+Director, which rejects revoked, expired, endpoint-mismatched, cell-mismatched
+or epoch-mismatched leases. The verify request carries `route_epoch`; the
+Director requires it to equal both the lease epoch and the current route epoch
+and returns HTTP `409` `{"error":"epoch_stale"}` for behind/ahead epochs while
+recording `fast_relay_epoch_fencing_rejections_total{role=...}`. This makes
+revocation and routing fences durable even after a Cell or Director restart,
+while synchronous pushes handle real-time kicking of in-flight splices.
 
 ## 4. Control plane flows
 
@@ -142,17 +218,28 @@ current endpoint list in periodic HTTP heartbeats, and the Director's
 ### 4.2 Heartbeats and unhealthy Cells
 
 - Combined mode: an in-process loop calls `store.upsert_cell_heartbeat` with the
-  local Cell's endpoints, active splice count and draining flag.
-- Separated mode: each Cell `POST /v1/cells/heartbeat` with the internal secret;
-  the Director stores the heartbeat and returns `HeartbeatResponse{draining}` so
-  a drain requested in the store is honored by the Cell loop.
+  local Cell's endpoints, active splice count, `cell_incarnation`, `ready`, and
+  draining flag.
+- Separated mode: each Cell `POST /v1/cells/heartbeat` with the internal secret
+  and its `cell_incarnation`, endpoint list, active splices, capacity, and
+  `ready` state. The Director stores health/load and returns
+  `HeartbeatResponse{draining}` with the authoritative persisted `draining`
+  flag, so drain/undrain state survives a failed push and any Director instance
+  serves the same answer. A Cell incarnation change resets stale health state.
 - A Director reaper loop calls `reap_unhealthy_cells` on an interval; Cells with
   `last_heartbeat_ms < now - cell_timeout_ms` are marked unhealthy and their
   routes are removed. `resolve` also checks `last_heartbeat_ms >= now - timeout`.
+  On PostgreSQL, background reapers and lease cleanup guard themselves with
+  `pg_try_advisory_xact_lock`, so only one Director reaps at a time without
+  blocking request paths.
 - Routing is sticky: `sync_cell_routes` keeps the existing primary while it is
-  healthy and not draining, and switches (incrementing route `epoch`) when the
-  primary is ineligible. `resolve_route` falls back to the healthy, non-draining
-  Cell advertising the endpoint with the fewest active splices (ties by cell id).
+  healthy, ready, and not draining, and switches when the primary is
+  ineligible. Route epochs come from the monotonic `route_epochs` table and are
+  incremented on every Cell switch even if route rows are later deleted.
+  `resolve_route` falls back to the healthy, ready, non-draining Cell advertising
+  the endpoint with the fewest active splices (ties by cell id), and
+  `assign_route` applies the same eligibility plus available capacity and lowest
+  load ratio for dynamic Host assignment.
 
 ### 4.3 Resolve and lease issuance
 
@@ -163,12 +250,12 @@ sequenceDiagram
     participant C as Cell
     participant H as HostAgent
     D->>Dir: POST /v1/resolve {endpoint_id} (Bearer client_connect)
-    Dir->>Dir: verify token/scope/endpoint; choose route/cell; insert lease
+    Dir->>Dir: verify token/scope/endpoint; choose route/cell; read route_epoch; insert lease
     Dir-->>D: ResolveResponse{cell_id, cell_url, lease_id, lease_token, expires_at, epoch}
     D->>C: WS /v1/splice?splice_id=<client-chosen> (Bearer lease_token)
-    C->>Dir: POST /v1/internal/leases/verify {lease_id, endpoint_id, cell_id}
-    Dir-->>C: {valid: true}
-    C->>C: check draining, endpoint online, quota & capacity; create pending splice
+    C->>Dir: POST /v1/internal/leases/verify {lease_id, endpoint_id, cell_id, route_epoch}
+    Dir-->>C: {valid: true} or 409 epoch_stale
+    C->>C: check epoch, draining, endpoint online, quota & capacity; create pending splice
     C-->>H: Control OpenSplice{splice_id, endpoint_id, lease_id, expires_at}
     H->>C: WS /v1/splice/host?splice_id=...&endpoint=... (Bearer host_control)
     C->>C: join pending splice -> active; proxy frames
@@ -181,10 +268,65 @@ client omits `splice_id`, the Cell generates one; the SDK always supplies it.
 Duplicate active splice ids are rejected with `409 splice_exists`.
 
 `/v1/resolve` returns `404 endpoint_offline` when no healthy, non-draining Cell
-currently advertises the endpoint. Quota/capacity is enforced at splice creation
+currently advertises the endpoint. The returned lease token and `ResolveResponse`
+carry the current `route_epoch`; Cells validate it on accept and Director verify
+rejects any request whose epoch differs from both the lease and current route
+epoch with `409 epoch_stale`. The rejected request also increments
+`fast_relay_epoch_fencing_rejections_total{role=...}`. Quota/capacity is enforced at splice creation
 on the Cell: per-endpoint `max_splices_per_endpoint` and Cell-wide `capacity`
 both return `429` (`quota_exceeded` / `capacity_exceeded`) before any host
 `OpenSplice` is emitted. Pending splices count toward both.
+
+### 4.4 Dynamic Host assignment and HA failover
+
+```mermaid
+sequenceDiagram
+    participant H as HostAgent (HA mode)
+    participant Dir as Director (any instance)
+    participant PG as PostgreSQL
+    participant C1 as Cell 1
+    participant C2 as Cell 2
+    H->>Dir: POST /v1/assign {endpoint_id} (Bearer host_control token)
+    Dir->>PG: transaction: choose healthy/ready/non-draining/lowest-load Cell, upsert route, bump route_epoch if changed, insert ticket lease
+    Dir-->>H: AssignResponse{cell_id, cell_ws_url, route_epoch, expires_at_unix_ms, token}
+    H->>C1: WS /v1/control (assignment ticket bound to cell_id + route_epoch)
+    C1->>Dir: verify assignment epoch/ticket as needed
+    C1-->>H: HelloAck
+    Note over C1: drain or failure -> Control closes / route becomes ineligible
+    H->>Dir: POST /v1/assign {endpoint_id}
+    Dir->>PG: route moves to Cell 2; route_epoch bumped to N+1
+    Dir-->>H: AssignResponse{cell_id: cell-2, route_epoch: N+1, token}
+    H->>C2: WS /v1/control (epoch N+1)
+    Note over C1: old epoch N splice/lease presented to Cell 1
+    C1->>Dir: POST /v1/internal/leases/verify {route_epoch: N}
+    Dir-->>C1: 409 {"error":"epoch_stale"}
+```
+
+- `POST /v1/assign` is host-authenticated (`host_control` token bound to the
+  endpoint) and stateless from the Director's perspective: the transaction
+  reads/writes PostgreSQL only. It excludes unhealthy, not-ready, draining, and
+  full Cells and picks the lowest load ratio (`active_splices / capacity`, ties
+  broken deterministically). The returned `HostControl` ticket is a short-lived
+  JWT carrying `cell_id`, `endpoint_id`, and `route_epoch`.
+- `HostAgent` in HA mode (`director_url`, including CLI `expose --director-url`
+  or global `--director`) calls `/v1/assign` on startup and on every reconnect.
+  When the assigned Cell drains (Control closes with `4002`) or fails, the
+  lifecycle asks for a fresh assignment and reconnects to the new Cell; the
+  original host token remains the base credential. `HostHandle::current_cell_id()`
+  reflects the active assigned Cell while `cell_id()` preserves the startup
+  registration identity. Direct `cell_ws_url` mode remains supported and
+  reconnects to the same Cell with backoff.
+- Strict fencing: Cells validate `route_epoch` on assignment acceptance and on
+  lease verification. An old epoch-1 lease sent to Cell-1 after the route moved
+  to Cell-2 at epoch 2 receives `409 epoch_stale` from Director verify and Cell
+  increments its fencing rejection metric; the new epoch-2 lease on Cell-2
+  succeeds. Cells also report `cell_incarnation`, `ready`, and load in
+  heartbeats so a restarted Cell cannot inherit stale draining/health state.
+- Because Directors hold no local control state, an LB can route any request to
+  any live Director; killing one Director only drops in-flight connections that
+  the LB/client retries, while heartbeats, `/v1/assign`, `resolve`, `revoke`, and
+  `drain` continue on the surviving instance using the same PostgreSQL rows and
+  signing key.
 
 ## 5. Data plane and E2EE
 
@@ -370,35 +512,49 @@ of endpoint/lease required; admin JWT or admin secret). The Director:
 2. Selects target Cells: for a lease-specific revoke, the lease's Cell (or all
    known Cells if the lease is unknown); for an endpoint revoke, every known
    Cell.
-3. Synchronously pushes `CellRevokeRequest` to each target Cell's
-   `/v1/internal/revoke` with the internal secret. Each Cell cancels matching
+3. Persist-first: after the database transaction commits, best-effort pushes
+   `CellRevokeRequest` to each target Cell's `/v1/internal/revoke` with the
+   internal secret, retrying transient failures. Each Cell cancels matching
    active splices (`4001`), sends `ControlMessage::Revoke` to affected endpoint
    Control connections, increments revocation/kick metrics, and returns
    `kicked_splices`.
 4. Aggregates `RevokeResponse{revoked, revoked_leases, notified_cells,
    kicked_splices}`. Push failures are logged and reflected in `notified_cells`;
-   durable lease revocation still rejects future splices via lease verification.
+   durable revocation is never lost because it was committed first and future
+   splices are rejected via lease verification on any Director.
 
 ### 6.2 Drain
 
 `POST /v1/admin/cells/{cell_id}/drain` with optional `{deadline_ms}`:
 
-1. Marks the Cell draining in the store (`set_cell_draining`), so route
-   resolution excludes it and the next heartbeat ack/report propagates draining.
-2. Pushes `CellDrainRequest` to the Cell `/v1/internal/drain`. The Cell sets its
-   in-memory `draining` flag (rejecting new Control registrations and new
-   splices with `503 cell_draining`) and, if `deadline_ms` is present, sleeps
-   that long and cancels all still-active splices with `Drained` (`4002`).
+1. Persists the Cell as draining in the store (`set_cell_draining`) first, so
+   route resolution and `/v1/assign` exclude it immediately and any Director
+   returns the authoritative `draining` flag in heartbeat acks.
+2. Best-effort pushes `CellDrainRequest` to the Cell `/v1/internal/drain` with
+   retries. The Cell sets its in-memory `draining` flag (rejecting new Control
+   registrations and new splices with `503 cell_draining`), reports it in
+   heartbeats, and, if `deadline_ms` is present, sleeps that long and cancels
+   all still-active splices with `Drained` (`4002`). Close code `4002` lets an
+   HA `HostAgent` know to request a new assignment.
 3. Returns `DrainResponse{cell_id, draining, notified_cell}`.
 
-New resolves route to another healthy, non-draining Cell advertising the
-endpoint; existing splices keep running until their side closes or the deadline
-fires.
+`POST /v1/admin/cells/{cell_id}/undrain` (`fast-relay cell undrain <cell-id>`)
+clears the persisted draining flag first and then best-effort pushes
+`POST /v1/internal/undrain` to the Cell with retries. Cell heartbeat handling
+idempotently applies `drain:true` and `undrain:false` from the Director's
+authoritative response, so a missed push heals on the next heartbeat. New
+resolves route to another healthy, non-draining Cell advertising the endpoint;
+existing splices keep running until their side closes or the deadline fires.
 
 ### 6.3 Observability
 
-`GET /healthz` returns `{status, role, version}`; `GET /metrics` renders text
-exposition from an official `prometheus-client` `Registry`:
+`GET /healthz` returns `{status, role, version}` liveness; `GET /readyz`
+returns readiness for load balancers: Director/Combined call `store.ping()` and
+return `503 {"error":"dependency_unavailable"}` on store failure; Cell returns
+`503 {"error":"cell_draining"}` while draining and `503
+{"error":"jwks_unavailable"}` when its JWKS verifier has no usable cache. Both
+probes are public like `/healthz`. `GET /metrics` renders text exposition from
+an official `prometheus-client` `Registry`:
 
 - Gauges: `fast_relay_controls`, `fast_relay_splices`.
 - Counters (stored in `Family` values and rendered with `_total` and a `role`
@@ -407,8 +563,9 @@ exposition from an official `prometheus-client` `Registry`:
   `fast_relay_splices_created_total`, `fast_relay_revocations_total`,
   `fast_relay_kicked_splices_total`, `fast_relay_resolve_total`,
   `fast_relay_heartbeats_total`, `fast_relay_drains_total`,
-  `fast_relay_host_timeouts_total`. `fast_relay_splice_bytes_relayed_total` is
-  an unlabelled counter.
+  `fast_relay_host_timeouts_total`, and
+  `fast_relay_epoch_fencing_rejections_total{role=...}`.
+  `fast_relay_splice_bytes_relayed_total` is an unlabelled counter.
 - Histogram: `fast_relay_resolve_duration_seconds` with exponential buckets,
   `_sum`, and `_count`, observed on every successful resolve.
 - Rate-limit counter: `fast_relay_rate_limited_total{scope="ip"|"global"}`.
@@ -473,24 +630,51 @@ or `just generate-ts`). Checked-in `web/src/generated/` is enforced by
 `crates/relay-proto/tests/generated_ts_drift.rs`; `web/dist/` is rebuilt with
 `npm --prefix web run build` (`just ui-build`) and checked by the CI `web` job.
 
-## 7. Storage schema (SQLite)
+### 6.5 Readiness lifecycle
 
-Migration `crates/relay-store/migrations/0001_init.sql`:
+`GET /readyz` is intended for load-balancer and orchestrator probes; it does not
+replace `/healthz`. Director/Combined readiness tracks `RelayStore::ping()` so a
+Director that cannot reach PostgreSQL is removed from rotation and the LB can
+fail over to a healthy stateless Director. Cell readiness is false while
+draining (set by persisted drain and heartbeat sync) and while `JwksVerifier` is
+not ready (no successful cache and stale-if-error window expired); it recovers
+after `undrain` or a successful JWKS refresh.
+
+## 7. Storage schema (SQLite and PostgreSQL)
+
+SQLite migrations live in `crates/relay-store/migrations/` (`0001_init.sql`
+plus additive migrations `0002_cell_heartbeat_fields.sql` and
+`0003_route_epochs.sql`); PostgreSQL uses the embedded equivalent in
+`crates/relay-store/migrations_postgres/0001_init.sql`.
 
 | Table | Purpose |
 | --- | --- |
-| `cells` | Cell id, advertise URL, internal URL, capacity, active splices, epoch, draining/healthy flags, last heartbeat, timestamps. |
+| `cells` | Cell id, advertise URL, internal URL, capacity, active splices, epoch, `cell_incarnation`, `ready`, draining/healthy flags, last heartbeat, timestamps. |
 | `cell_endpoints` | Which Cell currently advertises which endpoint (reported by heartbeats/registration). |
 | `routes` | Sticky primary endpoint -> Cell mapping with routing `epoch` and update time. |
-| `leases` | Lease id (pk), endpoint, cell, subject, epoch, issued/expires/revoked timestamps. |
+| `route_epochs` | Monotonic per-endpoint epoch counter; bumped whenever a route changes Cell so epochs never reuse even if route rows are deleted. |
+| `leases` | Lease id (pk), endpoint, cell, subject, route epoch, issued/expires/revoked timestamps. |
 | `revocations` | Append-only revocation log: endpoint, lease, reason, timestamp. |
 
 `RelayStore` is an object-safe trait (`Box<dyn Future + Send>`) so it can be
-wrapped in `Arc<dyn RelayStore>`; the SQLite implementation uses
-`SqliteStore::open(path)` and runs `sqlx::migrate!("./migrations").run(&pool)`
-so migrations are embedded, checksum-tracked in `_sqlx_migrations`, and applied
-exactly once; it enforces foreign keys/WAL where applicable. A PostgreSQL
-implementation can satisfy the same trait without changing `relay-core`.
+wrapped in `Arc<dyn RelayStore>`. `SqliteStore::open(path)` runs
+`sqlx::migrate!("./migrations")` and enforces foreign keys/WAL where
+applicable; SQLite is single-node/dev only and is not shared across Directors.
+
+`PostgresStore::open(url)` runs `sqlx::migrate!("./migrations_postgres")` on its
+pool. Startup migrations acquire `pg_advisory_lock` so concurrent Director
+starts serialize migrations; hot-path transactions follow deterministic lock
+ordering (Cell row, endpoint advisory lock, route row) and use `FOR UPDATE` /
+`FOR UPDATE SKIP LOCKED` where appropriate. Heartbeat upserts preserve the
+authoritative persisted `draining` flag, store `cell_incarnation`, `ready`, and
+load, and bump Cell epoch on incarnation change/unhealthy transitions.
+Candidate selection for resolve/assign filters healthy, ready, non-draining
+Cells advertising the endpoint; `assign_route` transactionally picks the lowest
+load ratio with available capacity, upserts the sticky route, bumps
+`route_epochs` when the Cell changes, and creates the assignment lease/ticket in
+the same transaction. Background reapers and lease cleanup use
+`pg_try_advisory_xact_lock` so one Director performs each sweep without
+blocking; `store.ping().await` backs `/readyz`.
 
 ## 8. Configuration and operation notes
 
@@ -502,7 +686,35 @@ implementation can satisfy the same trait without changing `relay-core`.
 - `TokenAuthority::load_or_generate` creates `<data_dir>/signing-key.pem` (PKCS#8
   PEM, owner-only Unix permissions) and derives `kid = fr-<sha256(pubkey)[..8]>`.
   The private key never leaves the Director/combined process except through
-  operator tooling (`token issue` reads the same file).
+  operator tooling (`token issue` reads the same file). In HA deployments set
+  shared `--signing-key-path` / `FAST_RELAY_SIGNING_KEY_PATH` or inline
+  `FAST_RELAY_SIGNING_KEY_PEM` on every Director so all publish the same active
+  `kid`; include historical public keys with repeatable `--verify-key-path` or
+  `FAST_RELAY_VERIFY_KEYS_PEM` for zero-downtime rotation.
+- **Store and HA configuration**: `--database-url` / `FAST_RELAY_DATABASE_URL`
+  selects `PostgresStore` for `postgres://` or `postgresql://` and `SqliteStore`
+  for `sqlite://` or the default file under `--data-dir`. `--director-url`
+  points Cells and HA HostAgents at the single Director LB URL; `--cell` keeps
+  direct HostAgent compatibility. `--jwks-max-stale-ms` (default `1800000`),
+  `--jwks-fetch-retry-after-ms` (default `30000`), and
+  `--jwks-refresh-interval-ms` (default `60000`) tune the Cell verifier.
+  `fast-relay cell undrain <cell-id>` clears persisted drain state. Production HA
+  requires a shared PostgreSQL instance and shared signing key; SQLite files
+  must not be shared between Directors.
+- **Readiness and failure handling**: `/readyz` on Directors checks
+  `store.ping()` (`503 dependency_unavailable`); on Cells it reports draining
+  (`503 cell_draining`) or JWKS unavailability (`503 jwks_unavailable`). Run
+  multiple stateless Directors behind an LB whose health check uses `/readyz`;
+  drain/undrain/revoke commit to PostgreSQL before best-effort Cell pushes, and
+  Cell heartbeat acks reconcile `draining` idempotently, so a failed push or LB
+  failover self-heals.
+- **PostgreSQL HA tests**: `crates/relay-core/tests/postgres_ha.rs` is gated by
+  `FAST_RELAY_TEST_POSTGRES_URL` and skips gracefully when unset; CI's
+  `postgres-ha` job runs it against a PostgreSQL 16 service and exercises two
+  stateless Directors sharing one key/DB behind a local LB, concurrent
+  migrations, advisory-lock reaper exclusion, concurrent heartbeat/assign/
+  resolve bursts, Director-1 kill/failover, HostAgent Cell migration, and
+  revoke.
 - **Native TLS (rustls + tokio-rustls, no `axum-server`)**: setting both
   `--tls-cert <pem>` (certificate chain) and `--tls-key <pem>` (private key), or
   `tls_cert_path`/`tls_key_path` in TOML, or `FAST_RELAY_TLS_CERT`/
@@ -569,14 +781,22 @@ implementation can satisfy the same trait without changing `relay-core`.
 | `tls_https_wss` (`tls_https_wss.rs`) | Native tokio-rustls HTTPS/WSS with ephemeral rcgen CA/leaf chain, custom CA client, combined internal TLS | HTTPS health check succeeds with custom CA; ClientDialer does `https://` resolve + `wss://` mux round-trip; admin HTTPS revoke works through the combined internal client. |
 | `metrics_shutdown` (`metrics_shutdown.rs`) | Combined metrics double-count regression, Prometheus text validity, histogram/labels, `RunningServer::shutdown` | Revoke/kicked/drain counted once under `role="combined"`; `/metrics` has valid `# TYPE`/histogram bucket/sum/count and labels; shutdown cancels active host/splice tasks within grace period without hanging. |
 | `director_ui` (`crates/relay-core/tests/director_ui.rs`) | Embedded console routes, root redirect, asset content types, formal fused UI bundle, admin Cell metrics proxy | `/` redirects to `/ui`; HTML/JS/CSS served with expected content types and formal console title/features; metrics proxy rejects unauthenticated (`401`), proxies Cell Prometheus text (`200`), and returns `404` for unknown Cells. |
+| `host_assign_failover` (`host_assign_failover.rs`) | HA `HostAgent` via `/v1/assign`, drain switch, Cell failure switch | Host obtains Cell via assignment, migrates on drain and on Cell shutdown; route epochs bump and traffic succeeds on new Cells. |
+| `epoch_fencing` (`epoch_fencing.rs`) | Route migration epoch 1 -> epoch 2, old lease on old Cell, new lease, internal verify | Old epoch-1 lease on Cell-1 gets `409 epoch_stale` and metrics increment; epoch-2 lease on Cell-2 succeeds; behind/ahead verify epochs get 409. |
+| `jwks_rotation_stale` (`jwks_rotation_stale.rs`) | Real local JWKS server: multi-key rotation, unknown kid, 5xx stale-if-error, expiry, recovery | Cached full multi-key map; successful fetch missing kid fails closed; 5xx within `max_stale` uses cached key; beyond `max_stale` `JwksUnavailable`/`is_ready=false`; recovery updates keys. |
+| `undrain_readyz` (`undrain_readyz.rs`) | Director and Cell `/readyz`, drain persist + push, undrain and traffic recovery | Drain yields Cell `503 cell_draining`, Director status persisted; undrain restores readiness and real traffic idempotently. |
+| `postgres_ha` (`postgres_ha.rs`, gated by `FAST_RELAY_TEST_POSTGRES_URL`) | Real PostgreSQL 16: 2 stateless Directors same key/DB, LB, 2 Cells, HA HostAgent, ClientDialer | Concurrent migrations under `pg_advisory_lock`, reaper mutex under `pg_try_advisory_xact_lock`, identical JWKS/kid, concurrent assign/resolve/heartbeat burst without deadlock, Director-1 kill + LB failover with live traffic/heartbeats/new resolve, HostAgent migration after Cell loss, revoke through LB. Skips gracefully when env unset. |
 | `cli_serve_token_status_revoke_drain` (`crates/relay-cli/tests/cli_admin_smoke.rs`), `cli_expose_and_dial_roundtrip` (`crates/relay-cli/tests/cli_expose_dial_smoke.rs`), `cli_expose_dial_mux_carries_many_connections_over_one_splice` (`crates/relay-cli/tests/cli_expose_dial_mux.rs`) | Compiled `fast-relay` binary | Token issuance, `serve` health, `status`, `revoke`, `cell drain`, `expose`, `dial` real TCP echo round-trip; under quota 1, 16 concurrent ~50 KiB local TCP connections succeed over one default-mux splice (`fast_relay_splices 1`). |
-| Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite versioned migrations/sticky routes/reaper/revocation, auth/JWKS cache, Prometheus metrics rendering, Noise XX round-trip/tamper/replay/pin-mismatch/oversize and handshake metadata binding, mux frame boundaries/malformed rejection, window flow control, half-close, reset/session errors, stream limits. |
+| Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite versioned migrations/sticky routes/route_epochs/reaper/revocation, PostgreSQL migration schema constraints, auth/multi-key JWKS cache, Prometheus metrics rendering, Noise XX round-trip/tamper/replay/pin-mismatch/oversize and handshake metadata binding, mux frame boundaries/malformed rejection, window flow control, half-close, reset/session errors, stream limits. |
 
 CI runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
 `cargo test --workspace`, `cargo deny check advisories bans licenses sources`,
-and a `web` job that runs `npm ci --prefix web`, `npm --prefix web run build`,
-and verifies checked-in `web/dist/` matches the source build.
+a `postgres-ha` job with a `postgres:16` service that sets
+`FAST_RELAY_TEST_POSTGRES_URL` and runs `cargo test -p relay-core --test
+postgres_ha -- --nocapture`, and a `web` job that runs `npm ci --prefix web`,
+`npm --prefix web run build`, and verifies checked-in `web/dist/` matches the
+source build.
 
 ## 10. Known limitations and roadmap
 
@@ -585,8 +805,13 @@ and verifies checked-in `web/dist/` matches the source build.
   (unpinned dialers use trust-on-first-use). There is no client static identity
   or host-side client pinning, and host public keys must be distributed/pinned
   out of band; key rotation and PKI integration are future work.
-- **PostgreSQL store**: implement `RelayStore` on PostgreSQL for multi-region
-  Director HA; SQLite is single-node.
+- **HA deployment boundary**: PostgreSQL-backed stateless multi-Director HA is
+  implemented, but SQLite remains single-node/dev only and must not be shared
+  across Directors. HA requires shared PostgreSQL and a shared ES256 signing key;
+  key rotation requires operators to distribute historical keys via
+  `--verify-key-path`/`FAST_RELAY_VERIFY_KEYS_PEM` (no online key-management
+  service). Cross-region active-active PostgreSQL latency and automatic LB
+  configuration are deployment concerns; readiness is exposed via `/readyz`.
 - **Token issuance API**: operator tokens are minted offline from the signing
   key (`token issue`); an online OIDC/team-backed issuance service is out of
   scope for the MVP.

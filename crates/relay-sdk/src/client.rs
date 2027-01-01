@@ -248,6 +248,10 @@ impl ClientDialer {
     }
 }
 
+pub(crate) fn error_summary_public(body: &str) -> String {
+    error_summary(body)
+}
+
 fn error_summary(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()

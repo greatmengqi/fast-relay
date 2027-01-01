@@ -32,6 +32,38 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
 
+  postgres-ha:
+    name: PostgreSQL multi-Director HA tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: fast_relay_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d fast_relay_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      FAST_RELAY_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/fast_relay_test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: PostgreSQL HA integration tests
+        run: cargo test -p relay-core --test postgres_ha -- --nocapture
+
   web:
     name: frontend build and embedded dist
     runs-on: ubuntu-latest

@@ -5,13 +5,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use relay_proto::{HealthResponse, ids::random_id, now_unix_ms, validate_cell_id};
-use relay_store::{CellHeartbeat, RelayStore, SqliteStore};
+use relay_store::{CellHeartbeat, PostgresStore, RelayStore, SqliteStore};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio::net::TcpListener;
@@ -25,12 +26,12 @@ use tower_http::trace::TraceLayer;
 use crate::auth::{JwksVerifier, TokenAuthority, TokenVerifier};
 use crate::cell::{
     CellConfig, CellState, build_cell_state, cell_api_routes, cell_health,
-    cell_http_heartbeat_loop, cell_metrics, combined_heartbeat_loop,
+    cell_http_heartbeat_loop, cell_metrics, cell_ready, combined_heartbeat_loop,
 };
 use crate::config::{Role, ServerConfig};
 use crate::director::{
     DirectorConfig, DirectorState, director_api_routes, director_health, director_metrics,
-    director_reaper_loop, metrics_response,
+    director_ready, director_reaper_loop, metrics_response,
 };
 use crate::error::CoreError;
 use crate::metrics::{Metrics, TrafficObserver, TrafficSnapshot};
@@ -197,10 +198,71 @@ fn spawn_serve(
     });
 }
 
-async fn open_store(data_dir: &Path) -> Result<Arc<dyn RelayStore>, CoreError> {
-    tokio::fs::create_dir_all(data_dir).await?;
-    let store = SqliteStore::open(data_dir.join("fast-relay.sqlite")).await?;
-    Ok(Arc::new(store))
+async fn open_store(config: &ServerConfig) -> Result<Arc<dyn RelayStore>, CoreError> {
+    tokio::fs::create_dir_all(&config.data_dir).await?;
+    let env_url = std::env::var("FAST_RELAY_DATABASE_URL").ok();
+    let configured = config
+        .database_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            env_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    match configured {
+        Some(url) if url.starts_with("postgres://") || url.starts_with("postgresql://") => {
+            let store = PostgresStore::open(url).await?;
+            Ok(Arc::new(store))
+        }
+        Some(url) => {
+            let path = url.strip_prefix("sqlite://").unwrap_or(url);
+            if path.is_empty() {
+                return Err(CoreError::Config(
+                    "sqlite database url must include a file path".into(),
+                ));
+            }
+            let store = SqliteStore::open(path).await?;
+            Ok(Arc::new(store))
+        }
+        None => {
+            let store = SqliteStore::open(config.data_dir.join("director.db")).await?;
+            Ok(Arc::new(store))
+        }
+    }
+}
+
+fn load_authority(config: &ServerConfig) -> Result<Arc<TokenAuthority>, CoreError> {
+    let env_signing = std::env::var("FAST_RELAY_SIGNING_KEY_PEM").ok();
+    let env_verify = std::env::var("FAST_RELAY_VERIFY_KEYS_PEM").ok();
+    let signing_pem = config.signing_key_pem.as_deref().or(env_signing.as_deref());
+    let verify_pem = config.verify_keys_pem.as_deref().or(env_verify.as_deref());
+    let authority = TokenAuthority::load_configured(
+        &config.data_dir,
+        config.signing_key_path.as_deref(),
+        signing_pem,
+        &config.verify_key_paths,
+        verify_pem,
+    )?;
+    Ok(Arc::new(authority))
+}
+
+async fn combined_ready(
+    State((director, cell)): State<(Arc<DirectorState>, Arc<CellState>)>,
+) -> axum::response::Response {
+    match director.store.ping().await {
+        Ok(()) => cell_ready(State(cell)).await,
+        Err(err) => {
+            tracing::warn!(error = %err, "combined readiness store probe failed");
+            crate::error::ApiError::service_unavailable(
+                "dependency_unavailable",
+                "state store is unavailable",
+            )
+            .into_response()
+        }
+    }
 }
 
 /// Starts a single-process combined Director + Cell server.
@@ -210,8 +272,8 @@ async fn open_store(data_dir: &Path) -> Result<Arc<dyn RelayStore>, CoreError> {
 pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreError> {
     init_crypto_provider();
     let tls = tls_acceptor(&config)?;
-    let store = open_store(&config.data_dir).await?;
-    let authority = Arc::new(TokenAuthority::load_or_generate(&config.data_dir)?);
+    let store = open_store(&config).await?;
+    let authority = load_authority(&config)?;
     let listener = TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
     let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
@@ -288,6 +350,8 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
             active_splices: 0,
             endpoints: Vec::new(),
             draining: false,
+            cell_incarnation: cell.cell_incarnation.clone(),
+            ready: true,
             now_unix_ms: now_unix_ms(),
         })
         .await?;
@@ -306,6 +370,10 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 })
             }),
+        )
+        .route(
+            "/readyz",
+            get(combined_ready).with_state((director.clone(), cell.clone())),
         )
         .route(
             "/metrics",
@@ -345,8 +413,8 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
         ));
     }
     let tls = tls_acceptor(&config)?;
-    let store = open_store(&config.data_dir).await?;
-    let authority = Arc::new(TokenAuthority::load_or_generate(&config.data_dir)?);
+    let store = open_store(&config).await?;
+    let authority = load_authority(&config)?;
     let listener = TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
     let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
@@ -373,6 +441,7 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
         .merge(ui_routes())
         .merge(director_api_routes())
         .route("/healthz", get(director_health))
+        .route("/readyz", get(director_ready))
         .route("/metrics", get(director_metrics))
         .with_state(director.clone());
     let app = with_http_layers(app, &config, metrics);
@@ -431,7 +500,14 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
     let http = build_http_client(config.tls_cert_path.as_deref())?;
     let cancel = CancellationToken::new();
     let tracker = TaskTracker::new();
-    let verifier = TokenVerifier::Jwks(Arc::new(JwksVerifier::new(&director_url, http.clone())));
+    let jwks = Arc::new(
+        JwksVerifier::new(&director_url, http.clone())
+            .with_max_stale(Duration::from_millis(config.jwks_max_stale_ms))
+            .with_fetch_retry_after(Duration::from_millis(config.jwks_fetch_retry_after_ms))
+            .with_refresh_interval(Duration::from_millis(config.jwks_refresh_interval_ms)),
+    );
+    jwks.warm_up().await;
+    let verifier = TokenVerifier::Jwks(jwks);
 
     let cell = build_cell_state(
         CellConfig {
@@ -459,6 +535,7 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
     let app = Router::new()
         .merge(cell_api_routes())
         .route("/healthz", get(cell_health))
+        .route("/readyz", get(cell_ready))
         .route("/metrics", get(cell_metrics))
         .with_state(cell.clone());
     let app = with_http_layers(app, &config, metrics);

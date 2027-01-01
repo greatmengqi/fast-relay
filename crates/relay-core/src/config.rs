@@ -55,8 +55,25 @@ pub struct ServerConfig {
     pub role: Role,
     /// Listen address (port `0` picks an ephemeral port).
     pub listen_addr: SocketAddr,
-    /// Directory holding the SQLite database and the ES256 signing key.
+    /// Directory holding the local SQLite database and optional signing key.
     pub data_dir: PathBuf,
+    /// Database URL: `postgres://`/`postgresql://` selects PostgreSQL, `sqlite://`
+    /// selects a SQLite file, and unset defaults to `<data_dir>/director.db`.
+    pub database_url: Option<String>,
+    /// Optional path to a shared PKCS#8 PEM signing key for stateless Directors.
+    pub signing_key_path: Option<PathBuf>,
+    /// Optional inline PEM signing key (for example from an environment variable).
+    pub signing_key_pem: Option<String>,
+    /// Optional historical verification key PEM paths for key rotation.
+    pub verify_key_paths: Vec<PathBuf>,
+    /// Optional inline concatenated verification key PEMs for key rotation.
+    pub verify_keys_pem: Option<String>,
+    /// Maximum stale-if-error window for cached JWKS keys in milliseconds.
+    pub jwks_max_stale_ms: u64,
+    /// Cooldown between failed JWKS refresh attempts in milliseconds.
+    pub jwks_fetch_retry_after_ms: u64,
+    /// Periodic JWKS refresh interval in milliseconds.
+    pub jwks_refresh_interval_ms: u64,
     /// Cell identifier (ignored by a pure Director).
     pub cell_id: String,
     /// Director base HTTP URL. Required for `Role::Cell`, unused otherwise.
@@ -112,6 +129,14 @@ impl Default for ServerConfig {
                 .parse()
                 .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 9000))),
             data_dir: PathBuf::from(".fast-relay"),
+            database_url: None,
+            signing_key_path: None,
+            signing_key_pem: None,
+            verify_key_paths: Vec::new(),
+            verify_keys_pem: None,
+            jwks_max_stale_ms: 30 * 60 * 1_000,
+            jwks_fetch_retry_after_ms: 30 * 1_000,
+            jwks_refresh_interval_ms: 60 * 1_000,
             cell_id: "cell-local".to_owned(),
             director_url: None,
             advertise_url: None,
@@ -157,6 +182,62 @@ impl ServerConfig {
     #[must_use]
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.data_dir = data_dir.into();
+        self
+    }
+
+    /// Sets the database URL.
+    #[must_use]
+    pub fn with_database_url(mut self, url: impl Into<String>) -> Self {
+        self.database_url = Some(url.into());
+        self
+    }
+
+    /// Sets the shared signing key path.
+    #[must_use]
+    pub fn with_signing_key_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.signing_key_path = Some(path.into());
+        self
+    }
+
+    /// Sets the inline signing key PEM.
+    #[must_use]
+    pub fn with_signing_key_pem(mut self, pem: impl Into<String>) -> Self {
+        self.signing_key_pem = Some(pem.into());
+        self
+    }
+
+    /// Sets historical verification key paths for rotation.
+    #[must_use]
+    pub fn with_verify_key_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.verify_key_paths = paths;
+        self
+    }
+
+    /// Sets inline historical verification key PEMs for rotation.
+    #[must_use]
+    pub fn with_verify_keys_pem(mut self, pem: impl Into<String>) -> Self {
+        self.verify_keys_pem = Some(pem.into());
+        self
+    }
+
+    /// Sets the maximum stale-if-error window for cached JWKS keys.
+    #[must_use]
+    pub const fn with_jwks_max_stale_ms(mut self, ms: u64) -> Self {
+        self.jwks_max_stale_ms = ms;
+        self
+    }
+
+    /// Sets the cooldown between failed JWKS refresh attempts.
+    #[must_use]
+    pub const fn with_jwks_fetch_retry_after_ms(mut self, ms: u64) -> Self {
+        self.jwks_fetch_retry_after_ms = ms;
+        self
+    }
+
+    /// Sets the periodic JWKS refresh interval.
+    #[must_use]
+    pub const fn with_jwks_refresh_interval_ms(mut self, ms: u64) -> Self {
+        self.jwks_refresh_interval_ms = ms;
         self
     }
 

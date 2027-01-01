@@ -23,6 +23,10 @@ pub struct CellRecord {
     pub last_heartbeat_unix_ms: u64,
     /// Endpoints currently registered on this Cell.
     pub endpoints: Vec<String>,
+    /// Latest Cell process incarnation.
+    pub cell_incarnation: String,
+    /// Latest Cell readiness flag.
+    pub ready: bool,
 }
 
 /// Heartbeat update pushed by a Cell (or by the in-process Cell in combined mode).
@@ -42,6 +46,10 @@ pub struct CellHeartbeat {
     pub endpoints: Vec<String>,
     /// Cell-reported draining flag.
     pub draining: bool,
+    /// Monotonic Cell process incarnation.
+    pub cell_incarnation: String,
+    /// Whether the Cell is ready to serve new work.
+    pub ready: bool,
     /// Current wall clock in milliseconds since the Unix epoch.
     pub now_unix_ms: u64,
 }

@@ -35,4 +35,12 @@ endpoints: Array<string>,
 /**
  * Whether the Cell is draining.
  */
-draining: boolean, };
+draining: boolean, 
+/**
+ * Monotonic Cell process incarnation generated on each startup.
+ */
+cell_incarnation: string, 
+/**
+ * Whether the Cell is ready to accept new work (JWKS warm and not draining).
+ */
+ready: boolean, };
