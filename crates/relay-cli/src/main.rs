@@ -258,7 +258,13 @@ fn parse_addr(value: &str) -> Result<SocketAddr> {
 }
 
 fn init_tracing(format: &str) -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = match EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(err) => {
+            eprintln!("warning: invalid RUST_LOG filter ({err}); defaulting to info");
+            EnvFilter::new("info")
+        }
+    };
     if format.eq_ignore_ascii_case("json") {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -427,7 +433,10 @@ async fn admin_get<R: DeserializeOwned>(director: &str, token: &str, path: &str)
         .await
         .with_context(|| format!("GET {url}"))?;
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("read response body from {url}"))?;
     if !status.is_success() {
         bail!("director returned {status}: {body}");
     }
@@ -449,7 +458,10 @@ async fn admin_post<B: Serialize, R: DeserializeOwned>(
         .await
         .with_context(|| format!("POST {url}"))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = response
+        .text()
+        .await
+        .with_context(|| format!("read response body from {url}"))?;
     if !status.is_success() {
         bail!("director returned {status}: {text}");
     }

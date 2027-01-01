@@ -70,8 +70,10 @@ impl RunningServer {
 
     /// Signals shutdown and waits (with a bounded grace period) for background tasks.
     pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
+        if let Some(tx) = self.shutdown_tx.take()
+            && tx.send(true).is_err()
+        {
+            tracing::debug!("server shutdown receivers already dropped");
         }
         let tasks = std::mem::take(&mut self.tasks);
         for mut handle in tasks {
@@ -80,7 +82,9 @@ impl RunningServer {
                 .is_err()
             {
                 handle.abort();
-                let _ = handle.await;
+                if let Err(err) = handle.await {
+                    tracing::debug!(error = %err, "server task failed after abort");
+                }
             }
         }
     }
@@ -88,8 +92,10 @@ impl RunningServer {
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
+        if let Some(tx) = self.shutdown_tx.take()
+            && tx.send(true).is_err()
+        {
+            tracing::debug!("server shutdown receivers already dropped");
         }
     }
 }

@@ -117,13 +117,23 @@ impl TokenAuthority {
         let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &rng)
             .map_err(|err| AuthError::Crypto(format!("invalid P-256 PKCS#8 key: {err}")))?;
         let public = key_pair.public_key().as_ref();
-        if public.len() != 65 || public[0] != 0x04 {
+        if public.len() != 65 || public.first() != Some(&0x04) {
             return Err(AuthError::Crypto("unexpected public key encoding".into()));
         }
-        let x = URL_SAFE_NO_PAD.encode(&public[1..33]);
-        let y = URL_SAFE_NO_PAD.encode(&public[33..65]);
+        let Some(rest) = public.strip_prefix(&[0x04]) else {
+            return Err(AuthError::Crypto("unexpected public key encoding".into()));
+        };
+        let Some((x_bytes, y_bytes)) = rest.split_at_checked(32) else {
+            return Err(AuthError::Crypto("unexpected public key encoding".into()));
+        };
+        if y_bytes.len() != 32 {
+            return Err(AuthError::Crypto("unexpected public key encoding".into()));
+        }
+        let x = URL_SAFE_NO_PAD.encode(x_bytes);
+        let y = URL_SAFE_NO_PAD.encode(y_bytes);
         let digest = Sha256::digest(public);
-        let kid = format!("fr-{}", hex::encode(&digest[..8]));
+        let kid_bytes: Vec<u8> = digest.iter().take(8).copied().collect();
+        let kid = format!("fr-{}", hex::encode(&kid_bytes));
         let decoding = DecodingKey::from_ec_components(&x, &y)
             .map_err(|err| AuthError::Crypto(err.to_string()))?;
         let jwk = Jwk {
@@ -284,7 +294,13 @@ fn pem_decode(pem: &str) -> Result<Vec<u8>, AuthError> {
 #[cfg(unix)]
 fn restrict_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(
+            error = %err,
+            path = %path.display(),
+            "failed to restrict signing key permissions"
+        );
+    }
 }
 
 #[cfg(not(unix))]
@@ -460,109 +476,5 @@ impl TokenVerifier {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pretty_assertions::assert_eq;
-
-    fn test_authority() -> TokenAuthority {
-        let dir = tempfile::tempdir().unwrap();
-        TokenAuthority::load_or_generate(dir.path()).unwrap()
-    }
-
-    #[test]
-    fn generated_key_persists_and_reloads() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = TokenAuthority::load_or_generate(dir.path()).unwrap();
-        let second = TokenAuthority::load_or_generate(dir.path()).unwrap();
-        assert_eq!(first.kid(), second.kid());
-        assert_eq!(first.jwks(), second.jwks());
-        assert_eq!(first.jwks().keys.len(), 1);
-    }
-
-    #[test]
-    fn signs_and_verifies_tokens() {
-        let authority = test_authority();
-        let (token, claims) = authority
-            .issue_token(TokenScope::ClientConnect, "client-a", Some("echo@dev"), 60)
-            .unwrap();
-        let decoded = authority.verify(&token).unwrap();
-        assert_eq!(decoded, claims);
-        require_scope(&decoded, TokenScope::ClientConnect).unwrap();
-        require_endpoint(&decoded, "echo@dev").unwrap();
-        assert!(require_scope(&decoded, TokenScope::Admin).is_err());
-        assert!(require_endpoint(&decoded, "other@dev").is_err());
-    }
-
-    #[test]
-    fn rejects_expired_and_tampered_tokens() {
-        let authority = test_authority();
-        let now = now_unix_ms() / 1000;
-        let expired = CapabilityClaims {
-            iss: TOKEN_ISSUER.into(),
-            sub: "client-a".into(),
-            iat: now.saturating_sub(120),
-            exp: now.saturating_sub(60),
-            jti: "tok_expired".into(),
-            scope: TokenScope::ClientConnect,
-            endpoint: Some("echo@dev".into()),
-            cell_id: None,
-        };
-        let token = authority.sign_claims(&expired).unwrap();
-        assert!(matches!(
-            authority.verify(&token),
-            Err(AuthError::InvalidToken(_))
-        ));
-
-        let (valid, _) = authority
-            .issue_token(TokenScope::Admin, "ops", None, 60)
-            .unwrap();
-        let mut tampered = valid.clone();
-        tampered.push('x');
-        assert!(authority.verify(&tampered).is_err());
-
-        let other = test_authority();
-        let (foreign_token, _) = other
-            .issue_token(TokenScope::Admin, "ops", None, 60)
-            .unwrap();
-        assert!(authority.verify(&foreign_token).is_err());
-    }
-
-    #[tokio::test]
-    async fn jwks_verifier_caches_key() {
-        let authority = test_authority();
-        let jwks_json = serde_json::to_string(authority.jwks()).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().route(
-            "/v1/jwks.json",
-            axum::routing::get(move || {
-                let body = jwks_json.clone();
-                async move { body }
-            }),
-        );
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let verifier = JwksVerifier::new(
-            &format!("http://{addr}"),
-            reqwest::Client::builder().build().unwrap(),
-        );
-        let (token, claims) = authority
-            .issue_token(TokenScope::HostControl, "host-a", Some("echo@dev"), 60)
-            .unwrap();
-        let decoded = verifier.verify(&token).await.unwrap();
-        assert_eq!(decoded, claims);
-        // Second verification uses the cache.
-        let decoded_again = verifier.verify(&token).await.unwrap();
-        assert_eq!(decoded_again, claims);
-        server.abort();
-    }
-
-    #[test]
-    fn constant_time_eq_works() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secrex"));
-        assert!(!constant_time_eq(b"secret", b"short"));
-    }
-}
+#[path = "test/auth.rs"]
+mod tests;

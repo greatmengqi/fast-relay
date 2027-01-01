@@ -17,11 +17,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (1.96.0)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.96.0"
-          components: rustfmt, clippy
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show
 
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -34,3 +31,13 @@ jobs:
 
       - name: Workspace tests
         run: cargo test --workspace
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check advisories, bans, licenses and sources
+        uses: EmbarkStudios/cargo-deny-action@v2

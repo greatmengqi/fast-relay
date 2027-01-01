@@ -67,7 +67,18 @@ impl SdkError {
     pub const fn http_status(&self) -> Option<u16> {
         match self {
             Self::HttpStatus { status, .. } => Some(*status),
-            _ => None,
+            Self::Proto(_)
+            | Self::Ws(_)
+            | Self::Http(_)
+            | Self::Json(_)
+            | Self::Io(_)
+            | Self::Crypto(_)
+            | Self::Handshake(_)
+            | Self::Closed { .. }
+            | Self::Timeout(_)
+            | Self::UnexpectedFrame(_)
+            | Self::Remote { .. }
+            | Self::Join(_) => None,
         }
     }
 }

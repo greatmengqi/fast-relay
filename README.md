@@ -179,8 +179,14 @@ non-zero exit code and diagnostic on API errors.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# or: just check   (fmt-check + clippy + test)
+cargo deny check advisories bans licenses sources
+# or: just check-everything  (fmt-check + check + test-no-run + clippy)
+# or: just ci               (check-everything + test)
 ```
+
+Before opening a PR, run `just pre-pr-check` on a clean tree after committing;
+it checks merge conflicts against `origin/main` and runs fmt, clippy, tests and
+cargo-deny. See [AGENTS.md](AGENTS.md) for the full code and test conventions.
 
 The integration suite runs real loopback TCP and WebSocket servers with no mocks:
 
@@ -201,9 +207,9 @@ The integration suite runs real loopback TCP and WebSocket servers with no mocks
    rejects a second concurrent splice (429) without affecting the first, and
    closing the splice releases the slot.
 
-`crates/relay-cli/tests/cli_smoke.rs` additionally executes the compiled
-`fast-relay` binary for `serve`, `token issue`, `status`, `revoke`,
-`cell drain`, `expose`, and `dial`.
+`crates/relay-cli/tests/cli_admin_smoke.rs` and `cli_expose_dial_smoke.rs`
+additionally execute the compiled `fast-relay` binary for `serve`,
+`token issue`, `status`, `revoke`, `cell drain`, `expose`, and `dial`.
 
 ## Protocol and API surface
 

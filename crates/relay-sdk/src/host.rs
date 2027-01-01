@@ -133,14 +133,18 @@ impl HostHandle {
 
     /// Signals shutdown and waits briefly for the background task to finish.
     pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
+        if self.shutdown_tx.send(true).is_err() {
+            tracing::debug!("host agent task already stopped before shutdown");
+        }
         if let Some(mut task) = self.task.take()
             && tokio::time::timeout(Duration::from_secs(2), &mut task)
                 .await
                 .is_err()
         {
             task.abort();
-            let _ = task.await;
+            if let Err(err) = task.await {
+                tracing::debug!(error = %err, "host agent task failed after abort");
+            }
         }
     }
 }
@@ -219,7 +223,9 @@ async fn wait_for_hello_ack(
                     ControlMessage::Error { code, message } => {
                         return Err(SdkError::Remote { code, message });
                     }
-                    other => {
+                    other @ ControlMessage::Hello { .. }
+                    | other @ ControlMessage::OpenSplice { .. }
+                    | other @ ControlMessage::Revoke { .. } => {
                         return Err(SdkError::UnexpectedFrame(format!(
                             "expected HelloAck, got {other:?}"
                         )));
@@ -308,7 +314,9 @@ async fn run_agent(
                             Ok(ControlMessage::Error { code, message }) => {
                                 tracing::warn!(code = %code, message = %message, "control error");
                             }
-                            Ok(_) => {}
+                            Ok(ControlMessage::Hello { .. } | ControlMessage::HelloAck { .. }) => {
+                                tracing::debug!("ignoring unexpected control message on established host connection");
+                            }
                             Err(err) => {
                                 tracing::warn!(error = %err, "invalid control message");
                             }
@@ -329,7 +337,9 @@ async fn run_agent(
             }
         }
     }
-    let _ = ws.close(None).await;
+    if let Err(err) = ws.close(None).await {
+        tracing::debug!(error = %err, "failed to close control websocket");
+    }
 }
 
 async fn run_host_splice(

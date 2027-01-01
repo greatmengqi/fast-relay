@@ -222,11 +222,13 @@ impl CellState {
                 },
             )
         };
-        if let Some(old) = previous {
-            let _ = old.tx.try_send(ControlMessage::Error {
+        if let Some(old) = previous
+            && let Err(err) = old.tx.try_send(ControlMessage::Error {
                 code: "superseded".to_owned(),
                 message: "a new Control connection replaced this one".to_owned(),
-            });
+            })
+        {
+            tracing::debug!(error = ?err, "superseded control connection could not be notified");
         }
         Metrics::inc(&self.metrics.controls);
         Metrics::inc(&self.metrics.controls_total);
@@ -249,7 +251,14 @@ impl CellState {
         if removed {
             Metrics::dec(&self.metrics.controls);
             self.sync_routes_if_shared().await;
-            let _ = self.cancel_matching(Some(endpoint_id), None, SpliceCancel::HostGone);
+            let (kicked, _) = self.cancel_matching(Some(endpoint_id), None, SpliceCancel::HostGone);
+            if kicked > 0 {
+                tracing::debug!(
+                    endpoint_id = %endpoint_id,
+                    kicked_splices = kicked,
+                    "cancelled splices after host control disconnected"
+                );
+            }
         }
         removed
     }
@@ -368,12 +377,15 @@ async fn send_control_message(socket: &mut WebSocket, message: &ControlMessage) 
 }
 
 async fn close_socket(socket: &mut WebSocket, code: u16, reason: &str) {
-    let _ = socket
+    if let Err(err) = socket
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: reason.to_owned().into(),
         })))
-        .await;
+        .await
+    {
+        tracing::debug!(error = ?err, code, "failed to send websocket close frame");
+    }
 }
 
 async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_id: String) {
@@ -416,7 +428,10 @@ async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_
                 return;
             }
         }
-        _ => {
+        ControlMessage::HelloAck { .. }
+        | ControlMessage::OpenSplice { .. }
+        | ControlMessage::Revoke { .. }
+        | ControlMessage::Error { .. } => {
             close_socket(&mut socket, close_codes::PROTOCOL_ERROR, "expected_hello").await;
             return;
         }
@@ -601,7 +616,7 @@ async fn splice_dialer(
     };
     if control_tx.send(open).await.is_err() {
         state.cleanup_splice(&splice_id);
-        let _ = lock(&state.pending).remove(&splice_id);
+        drop(lock(&state.pending).remove(&splice_id));
         return Err(ApiError::not_found(
             "endpoint_offline",
             "host control connection closed",
@@ -638,7 +653,9 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<SpliceCancel>) -> SpliceCancel
 }
 
 async fn wait_for_stop(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|value| *value).await;
+    if let Err(err) = rx.wait_for(|value| *value).await {
+        tracing::debug!(error = %err, "stop signal channel closed");
+    }
 }
 
 async fn run_dialer_splice(
@@ -659,7 +676,7 @@ async fn run_dialer_splice(
         () = tokio::time::sleep(timeout) => WaitOutcome::TimedOut,
         signal = wait_for_cancel(&mut cancel_rx) => WaitOutcome::Cancelled(signal),
     };
-    let _ = lock(&state.pending).remove(&splice_id);
+    drop(lock(&state.pending).remove(&splice_id));
 
     match outcome {
         WaitOutcome::Joined(join) => {
@@ -782,13 +799,18 @@ async fn run_half(
             }
         }
     }
-    let _ = tx
+    if let Err(err) = tx
         .send(Message::Close(Some(CloseFrame {
             code,
             reason: reason.to_owned().into(),
         })))
-        .await;
-    let _ = tx.close().await;
+        .await
+    {
+        tracing::debug!(error = ?err, code, "failed to send splice close frame");
+    }
+    if let Err(err) = tx.close().await {
+        tracing::debug!(error = ?err, "failed to close splice sink");
+    }
     stop_tx.send_replace(true);
 }
 
@@ -825,7 +847,9 @@ async fn splice_host(
     }
     let host_tx = pending.host_tx;
     Ok(ws.on_upgrade(move |socket| async move {
-        let _ = host_tx.send(HostJoin { ws: socket });
+        if host_tx.send(HostJoin { ws: socket }).is_err() {
+            tracing::debug!("dialer splice task ended before host connected");
+        }
     }))
 }
 
@@ -852,8 +876,14 @@ async fn internal_revoke(
     {
         let endpoints = lock(&state.endpoints);
         for endpoint_id in &affected {
-            if let Some(control) = endpoints.get(endpoint_id) {
-                let _ = control.tx.try_send(notification.clone());
+            if let Some(control) = endpoints.get(endpoint_id)
+                && let Err(err) = control.tx.try_send(notification.clone())
+            {
+                tracing::debug!(
+                    endpoint_id = %endpoint_id,
+                    error = ?err,
+                    "could not deliver revoke notice to control connection"
+                );
             }
         }
     }

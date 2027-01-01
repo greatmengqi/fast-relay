@@ -2,17 +2,23 @@
 
 use crate::ProtoError;
 
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
 /// Encodes bytes as lowercase hexadecimal.
 #[must_use]
 pub fn encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+        out.push(hex_digit(byte >> 4));
+        out.push(hex_digit(byte & 0x0f));
     }
     out
+}
+
+fn hex_digit(nibble: u8) -> char {
+    if nibble < 10 {
+        char::from(b'0' + nibble)
+    } else {
+        char::from(b'a' + (nibble - 10))
+    }
 }
 
 /// Decodes a hexadecimal string into raw bytes.
@@ -27,8 +33,11 @@ pub fn decode(input: &str) -> Result<Vec<u8>, ProtoError> {
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
     for pair in raw.chunks_exact(2) {
-        let hi = nibble(pair[0])?;
-        let lo = nibble(pair[1])?;
+        let Ok([hi_byte, lo_byte]) = <[u8; 2]>::try_from(pair) else {
+            return Err(ProtoError::InvalidHex("odd number of hex digits".into()));
+        };
+        let hi = nibble(hi_byte)?;
+        let lo = nibble(lo_byte)?;
         out.push((hi << 4) | lo);
     }
     Ok(out)
@@ -44,22 +53,5 @@ fn nibble(byte: u8) -> Result<u8, ProtoError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pretty_assertions::assert_eq;
-
-    #[test]
-    fn roundtrip() {
-        let bytes = [0x00, 0x0f, 0xa5, 0xff];
-        let encoded = encode(&bytes);
-        assert_eq!(encoded, "000fa5ff");
-        assert_eq!(decode(&encoded).unwrap(), bytes);
-        assert_eq!(decode("000FA5FF").unwrap(), bytes);
-    }
-
-    #[test]
-    fn rejects_malformed_input() {
-        assert!(decode("abc").is_err());
-        assert!(decode("zz").is_err());
-    }
-}
+#[path = "test/hex.rs"]
+mod tests;

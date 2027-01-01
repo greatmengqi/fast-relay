@@ -25,7 +25,12 @@ static CRYPTO_INIT: std::sync::Once = std::sync::Once::new();
 /// Installs the rustls crypto provider once before any TLS client is built.
 pub fn init_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        if rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .is_err()
+        {
+            tracing::debug!("rustls crypto provider was already installed");
+        }
     });
 }
 
@@ -41,7 +46,17 @@ pub(crate) fn map_ws_error(err: tungstenite::Error) -> SdkError {
                 .unwrap_or_default();
             SdkError::HttpStatus { status, body }
         }
-        other => SdkError::Ws(other),
+        tungstenite::Error::ConnectionClosed
+        | tungstenite::Error::AlreadyClosed
+        | tungstenite::Error::Io(_)
+        | tungstenite::Error::Tls(_)
+        | tungstenite::Error::Capacity(_)
+        | tungstenite::Error::Protocol(_)
+        | tungstenite::Error::WriteBufferFull(_)
+        | tungstenite::Error::Utf8(_)
+        | tungstenite::Error::AttackAttempt
+        | tungstenite::Error::Url(_)
+        | tungstenite::Error::HttpFormat(_) => SdkError::Ws(err),
     }
 }
 
@@ -153,7 +168,9 @@ impl SecureStream {
 
     /// Sends a normal WebSocket close frame.
     pub async fn close(mut self) {
-        let _ = self.sender.close().await;
+        if let Err(err) = self.sender.close().await {
+            tracing::debug!(error = %err, "failed to send secure stream close frame");
+        }
     }
 }
 
@@ -191,7 +208,9 @@ impl SecureSender {
             .send(Message::Close(None))
             .await
             .map_err(map_ws_error)?;
-        let _ = self.sink.close().await;
+        if let Err(err) = self.sink.close().await {
+            tracing::debug!(error = %err, "failed to close websocket sink");
+        }
         Ok(())
     }
 }
@@ -285,10 +304,18 @@ async fn pump_tcp_to_secure(
     loop {
         let read = reader.read(&mut buf).await?;
         if read == 0 {
-            let _ = sender.close().await;
+            if let Err(err) = sender.close().await {
+                tracing::debug!(error = %err, "failed to close secure sender after EOF");
+            }
             return Ok(());
         }
-        sender.send(&buf[..read]).await?;
+        let Some(chunk) = buf.get(..read) else {
+            return Err(SdkError::Handshake(format!(
+                "tcp read returned {read} bytes beyond buffer size {}",
+                buf.len()
+            )));
+        };
+        sender.send(chunk).await?;
     }
 }
 
@@ -299,7 +326,9 @@ async fn pump_secure_to_tcp(
     while let Some(data) = receiver.recv().await? {
         writer.write_all(&data).await?;
     }
-    let _ = writer.shutdown().await;
+    if let Err(err) = writer.shutdown().await {
+        tracing::debug!(error = %err, "failed to shutdown tcp writer");
+    }
     Ok(())
 }
 
@@ -316,12 +345,16 @@ pub async fn bridge_secure_tcp(stream: SecureStream, tcp: TcpStream) -> Result<(
     tokio::select! {
         result = &mut to_remote => {
             to_local.abort();
-            let _ = to_local.await;
+            if let Err(err) = to_local.await {
+                tracing::debug!(error = %err, "failed to join aborted tcp writer task");
+            }
             result.map_err(join_error)??;
         }
         result = &mut to_local => {
             to_remote.abort();
-            let _ = to_remote.await;
+            if let Err(err) = to_remote.await {
+                tracing::debug!(error = %err, "failed to join aborted tcp reader task");
+            }
             result.map_err(join_error)??;
         }
     }
