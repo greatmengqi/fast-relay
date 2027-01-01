@@ -67,13 +67,21 @@ flowchart LR
 | --- | --- | --- |
 | `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `mux.rs`, `ids.rs`, `hex.rs`, `ts_export.rs` | Pure data types, validation, constants, handshake mode and binary mux frame codec; `ts-rs` v11 TypeScript export with generated headers and `index.ts`; no async runtime or storage. |
 | `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `models.rs`, `migrations/0001_init.sql` | Object-safe async trait using boxed futures; SQLite via `sqlx`, with embedded versioned migrations (`sqlx::migrate!`). |
-| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `rate_limit.rs`, `tls.rs`, `error.rs`, `ui.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful cancellation/task-tracked shutdown; rate limit, HTTP limits, metrics, native TLS, embedded Director console routes (`ui.rs`) and the admin cross-Cell metrics proxy live here. |
+| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `rate_limit.rs`, `tls.rs`, `cors.rs`, `ui.rs`, `error.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful cancellation/task-tracked shutdown; rate limit, HTTP limits, metrics, native TLS, explicit-origin CORS (`cors.rs`), optional `--ui-dir` static console routes (`ui.rs`) and the admin cross-Cell metrics proxy live here. No frontend asset is embedded at compile time. |
 | `relay-sdk` | `e2ee.rs`, `transport.rs`, `mux.rs`, `mux_tunnel.rs`, `host.rs`, `client.rs` | Host agent, client dialer, mux session/streams/tunnel, Noise XX (`snow`) E2EE session/record layer with persistent host identity/pinning, `backon` reconnect/retry, WebSocket TLS/custom-CA setup. Does not depend on `relay-core`. |
 | `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, `expose`/`dial` processes, and `generate-ts` TypeScript export. |
 
 Dependency direction: `relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`;
 `relay-sdk` depends on `relay-proto` only, and `relay-core` uses `relay-sdk` in
 tests (dev-dependency), keeping the core server independent from SDK clients.
+
+Frontend packages live outside the Rust workspace and are never required by
+`cargo build` or `cargo test`:
+
+| Package | Path | Notes |
+| --- | --- | --- |
+| `console-web` | `console-web/` | Standalone React 19 + TypeScript + Vite 6 + Tailwind CSS v4 SPA using shadcn/ui-style Radix primitives, `lucide-react`, `cmdk`, `sonner`, and `@tanstack/react-query`. DTOs come exclusively from `console-web/src/generated/`. `dist/` is not checked in. |
+| `console-desktop` | `console-desktop/` | TypeScript Electron shell (`main`, `preload`) loading the `console-web` bundle through a custom `fast-relay-console://` protocol with CSP, `contextIsolation: true`, `nodeIntegration: false`, native menu, and `electron-builder` macOS `.app`/`.dmg` config. |
 
 ## 3. Capability and permission model
 
@@ -435,19 +443,39 @@ with Director `/metrics` to aggregate cross-Cell Prometheus series.
 
 ### 6.4 Director console UI
 
-`crates/relay-core/src/ui.rs` embeds `web/dist/index.html`,
-`web/dist/assets/app.js`, and `web/dist/assets/app.css` at compile time with
-`include_bytes!`. Combined and Director routers serve `GET /` as a `302` to
-`/ui`, plus `GET /ui`, `GET /ui/assets/app.js`, and `GET /ui/assets/app.css`
-with `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
-`web/` is a React 18 + Vite 5 + TypeScript single-page console; built assets are
-checked into `web/dist/`, so Rust-only builds and tests work without Node.js.
+Frontend and backend are fully decoupled. `crates/relay-core/src/ui.rs` no longer
+embeds any built asset; when `--ui-dir <path>` (or `FAST_RELAY_UI_DIR` / TOML
+`ui_dir`) is set at startup, combined and Director routers validate the directory
+contains `index.html` and serve `GET /` as a `302` to `/ui`, `/ui`, `/ui/`, and
+`/ui/{*path}` (SPA fallback, safe canonicalized path containment, content types,
+`Cache-Control: no-cache`, `X-Content-Type-Options: nosniff`). When `--ui-dir` is
+unset, no UI routes are mounted and `/` returns `404`. Cross-origin access for
+an independently hosted console is explicit opt-in via `--cors-origin <origin>`
+(repeatable/comma-separated, env `FAST_RELAY_CORS_ORIGIN`, TOML `cors_origin`;
+scheme://host[:port] origins including the Electron `fast-relay-console://app`
+scheme are supported); `*` is rejected, and CORS headers are added only to
+matching origins on
+`/v1/admin/*`, `/healthz`, `/metrics`, and `/v1/jwks.json`, with `OPTIONS`
+preflight returning `204` and `Vary: Origin`.
+
+`console-web/` is a standalone React 19 + TypeScript + Vite 6 single-page console
+styled with Tailwind CSS v4 and shadcn/ui-style Radix primitives
+(dialog/tabs/tooltip/sheet), `lucide-react` icons, `cmdk` command palette,
+`sonner` toasts, and `@tanstack/react-query` polling/cache invalidation. It can
+connect to any Director Base URL (defaulting to same-origin when mounted by the
+Director, or `http://127.0.0.1:19480` standalone/Electron), keeps saved
+environment profiles, and can run via Vite dev/preview, any static host, or the
+optional Director mount. `console-desktop/` is a thin Electron wrapper that loads
+the same built `console-web` bundle in a macOS `hiddenInset` window via the
+`fast-relay-console://` protocol (its origin `fast-relay-console://app` must be
+listed in `--cors-origin` when connecting to a Director).
 
 The console authenticates with an admin secret (`x-fast-relay-admin-secret`) or
-admin JWT and keeps the credential only in tab-scoped `sessionStorage`. It polls
-`/v1/admin/status`, `/metrics`, `/healthz`, and (in separated mode) the per-Cell
-metrics proxy every 2 seconds (configurable to 5 s or paused). Data displayed in
-the UI is real runtime state, not fixtures:
+admin JWT and keeps the credential only in tab-scoped `sessionStorage`. TanStack
+Query polls `/v1/admin/status`, `/metrics`, `/healthz`, and (in separated mode)
+the per-Cell metrics proxy every 2 seconds (configurable to 5 s or paused) and
+invalidates caches after mutations. Data displayed in the UI is real runtime
+state, not fixtures:
 
 - The KPI strip, interactive SVG topology (`Director → Cells → Endpoints →
   Active Splices`), dense Cells/Routes/Active Leases tables, and Node Inspector
@@ -464,14 +492,21 @@ the UI is real runtime state, not fixtures:
 - The Admin API Playground logs the actual admin requests/responses issued by
   the console (method, path, status, duration, JSON bodies or text) for
   troubleshooting and copying.
-- `⌘K` / `Ctrl+K` fuzzy-searches Cells, Endpoints, Leases and operations;
-  `j`/`k`, `d`, `r`, `/`, and `Esc` provide keyboard navigation/actions.
+- `⌘K` / `Ctrl+K` opens the `cmdk` command palette over Cells, Endpoints, Leases,
+  saved environment switching, and operations; `j`/`k`, `d`, `r`, `/`, and `Esc`
+  provide keyboard navigation/actions. The Node Inspector is rendered in a Radix
+  Sheet; mutations surface `sonner` toasts. In Electron on macOS the preload
+  bridge exposes only desktop metadata and a palette IPC event, and the top bar
+  reserves traffic-light spacing with drag/no-drag regions.
 
 Frontend DTOs are generated from Rust with `ts-rs` v11 by
-`relay-proto/src/ts_export.rs` (`fast-relay generate-ts --out web/src/generated`,
-or `just generate-ts`). Checked-in `web/src/generated/` is enforced by
-`crates/relay-proto/tests/generated_ts_drift.rs`; `web/dist/` is rebuilt with
-`npm --prefix web run build` (`just ui-build`) and checked by the CI `web` job.
+`relay-proto/src/ts_export.rs`
+(`fast-relay generate-ts --out console-web/src/generated`, or
+`just generate-ts`). Checked-in `console-web/src/generated/` is enforced by
+`crates/relay-proto/tests/generated_ts_drift.rs`; `console-web/dist/` is not
+checked in and is built with `npm --prefix console-web run build` (`just
+console-web-build`). `console-desktop` is compiled with
+`npm --prefix console-desktop run build`.
 
 ## 7. Storage schema (SQLite)
 
@@ -515,6 +550,14 @@ implementation can satisfy the same trait without changing `relay-core`.
   PEM (`ca_cert_pem` / `--ca-cert`) for private-CA HTTPS resolves and WSS
   splices; the combined internal HTTP client also trusts the configured cert
   chain.
+- **CORS and optional console hosting**: `--cors-origin <origin>` (repeatable,
+  comma-separated; env `FAST_RELAY_CORS_ORIGIN`; TOML `cors_origin`) allows
+  explicit browser origins to call `/v1/admin/*`, `/healthz`, `/metrics`, and
+  `/v1/jwks.json`; wildcard `*` is rejected and CORS is disabled by default.
+  `--ui-dir <path>` (env `FAST_RELAY_UI_DIR`; TOML `ui_dir`) optionally serves a
+  prebuilt `console-web/dist` at `/ui` with `/` redirecting to `/ui`; startup
+  fails fast when the directory or `index.html` is missing, and no UI routes are
+  mounted when unset.
 - **Pre-auth HTTP hardening**: `governor` middleware runs before authentication
   and body parsing with global and per-IP token buckets (defaults 10,000/s
   burst 20,000 and 500/s burst 1,000; configurable in TOML/CLI) and returns
@@ -568,15 +611,19 @@ implementation can satisfy the same trait without changing `relay-core`.
 | `control_idle_timeout` (`control_idle_timeout.rs`) | Silent Control WS with short `control_idle_timeout_ms`, endpoint cleanup, metrics | Idle Control connection is closed, endpoint/routes removed, matching active splices cancelled, controls gauge returns to 0, registration metric labelled `role="combined"`. |
 | `tls_https_wss` (`tls_https_wss.rs`) | Native tokio-rustls HTTPS/WSS with ephemeral rcgen CA/leaf chain, custom CA client, combined internal TLS | HTTPS health check succeeds with custom CA; ClientDialer does `https://` resolve + `wss://` mux round-trip; admin HTTPS revoke works through the combined internal client. |
 | `metrics_shutdown` (`metrics_shutdown.rs`) | Combined metrics double-count regression, Prometheus text validity, histogram/labels, `RunningServer::shutdown` | Revoke/kicked/drain counted once under `role="combined"`; `/metrics` has valid `# TYPE`/histogram bucket/sum/count and labels; shutdown cancels active host/splice tasks within grace period without hanging. |
-| `director_ui` (`crates/relay-core/tests/director_ui.rs`) | Embedded console routes, root redirect, asset content types, formal fused UI bundle, admin Cell metrics proxy | `/` redirects to `/ui`; HTML/JS/CSS served with expected content types and formal console title/features; metrics proxy rejects unauthenticated (`401`), proxies Cell Prometheus text (`200`), and returns `404` for unknown Cells. |
+| `director_ui` (`crates/relay-core/tests/director_ui.rs`) | `--ui-dir` static console routes, no-UI default, configurable CORS/preflight + wildcard rejection, invalid UI dir validation, admin Cell metrics proxy | `/` redirects to `/ui`; HTML/JS/CSS served with expected content types, SPA fallback and traversal `404`; no UI routes when unset; CORS headers appear only for allowed origins (including the Electron desktop scheme) and `OPTIONS` preflight returns `204`, `*` rejected; invalid `ui_dir` fails startup; metrics proxy rejects unauthenticated (`401`), proxies Cell Prometheus text (`200`), and returns `404` for unknown Cells. |
+| `cli_cors_ui` (`crates/relay-cli/tests/cli_cors_ui.rs`) | Compiled `fast-relay serve` CLI/TOML/env config | `--cors-origin` / `--ui-dir` flags, TOML `ui_dir`, and `FAST_RELAY_CORS_ORIGIN` configure CORS responses and `/ui` serving. |
 | `cli_serve_token_status_revoke_drain` (`crates/relay-cli/tests/cli_admin_smoke.rs`), `cli_expose_and_dial_roundtrip` (`crates/relay-cli/tests/cli_expose_dial_smoke.rs`), `cli_expose_dial_mux_carries_many_connections_over_one_splice` (`crates/relay-cli/tests/cli_expose_dial_mux.rs`) | Compiled `fast-relay` binary | Token issuance, `serve` health, `status`, `revoke`, `cell drain`, `expose`, `dial` real TCP echo round-trip; under quota 1, 16 concurrent ~50 KiB local TCP connections succeed over one default-mux splice (`fast_relay_splices 1`). |
 | Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite versioned migrations/sticky routes/reaper/revocation, auth/JWKS cache, Prometheus metrics rendering, Noise XX round-trip/tamper/replay/pin-mismatch/oversize and handshake metadata binding, mux frame boundaries/malformed rejection, window flow control, half-close, reset/session errors, stream limits. |
 
-CI runs `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`, `cargo deny check advisories bans licenses sources`,
-and a `web` job that runs `npm ci --prefix web`, `npm --prefix web run build`,
-and verifies checked-in `web/dist/` matches the source build.
+CI runs a pure-Rust `rust` job with no Node installed
+(`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
+warnings`, `cargo test --workspace`), a `cargo-deny` job
+(`cargo deny check advisories bans licenses sources`), and a separate `console`
+job that installs from public-registry lockfiles and runs
+`npm ci --prefix console-web && npm --prefix console-web run build`, then
+`ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --prefix console-desktop` and
+`npm --prefix console-desktop run build` (TypeScript compilation).
 
 ## 10. Known limitations and roadmap
 

@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod cell;
 pub mod config;
+pub mod cors;
 pub mod director;
 pub mod error;
 pub mod metrics;
@@ -14,6 +15,7 @@ pub mod ui;
 pub use auth::{AuthError, TokenAuthority, TokenVerifier};
 pub use cell::{CellConfig, CellState};
 pub use config::{Role, ServerConfig};
+pub use cors::CorsConfig;
 pub use director::{DirectorConfig, DirectorState};
 pub use error::{ApiError, CoreError};
 pub use metrics::{Metrics, TrafficObserver, TrafficSnapshot};

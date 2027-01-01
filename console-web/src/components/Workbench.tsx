@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { Activity, LineChart, TerminalSquare } from "lucide-react";
 import type { ApiCall } from "../api";
 import type { LiveEvent } from "../events";
 import { formatAge, formatBytesRate, formatCompact, formatCount, formatEventTime } from "../format";
@@ -6,6 +7,8 @@ import { matchesFilter } from "../fuzzy";
 import { Sparkline } from "./Sparkline";
 import type { MetricSample, PrometheusRow } from "../metrics";
 import type { LowerTab, MetricsView } from "../types";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
+import { cn } from "../lib/utils";
 
 interface WorkbenchProps {
   tab: LowerTab;
@@ -80,37 +83,35 @@ export function Workbench({
   };
 
   return (
-    <section className="panel workbench-panel" aria-label="Live detail workbench">
-      <div className="workbench-tabs" role="tablist">
-        <div className="tab-buttons">
-          <button
-            role="tab"
-            aria-selected={tab === "events"}
-            className={`wb-tab ${tab === "events" ? "active" : ""}`}
-            onClick={() => onTabChange("events")}
+    <Tabs
+      value={tab}
+      onValueChange={(value) => onTabChange(value as LowerTab)}
+      className="panel workbench-panel"
+    >
+      <div className="workbench-tabs">
+        <TabsList className="tab-buttons">
+          <TabsTrigger
+            value="events"
+            className={cn("wb-tab", tab === "events" && "active")}
           >
+            <Activity className="h-3 w-3" />
             <i className={`status-dot ${pollSeconds === 0 ? "paused" : "healthy"}`} /> LIVE EVENT FEED
             <span className="tab-count">{events.length}</span>
-          </button>
-          <button
-            role="tab"
-            aria-selected={tab === "metrics"}
-            className={`wb-tab ${tab === "metrics" ? "active" : ""}`}
-            onClick={() => onTabChange("metrics")}
+          </TabsTrigger>
+          <TabsTrigger
+            value="metrics"
+            className={cn("wb-tab", tab === "metrics" && "active")}
           >
+            <LineChart className="h-3 w-3" />
             PROMETHEUS TRENDS
             <span className="tab-count">{history.length}</span>
-          </button>
-          <button
-            role="tab"
-            aria-selected={tab === "api"}
-            className={`wb-tab ${tab === "api" ? "active" : ""}`}
-            onClick={() => onTabChange("api")}
-          >
+          </TabsTrigger>
+          <TabsTrigger value="api" className={cn("wb-tab", tab === "api" && "active")}>
+            <TerminalSquare className="h-3 w-3" />
             ADMIN API PLAYGROUND
             <span className="tab-count">{apiCalls.length}</span>
-          </button>
-        </div>
+          </TabsTrigger>
+        </TabsList>
         <div className="workbench-tools">
           {tab === "events" && (
             <>
@@ -169,28 +170,28 @@ export function Workbench({
         </div>
       </div>
 
-      <div className="workbench-body">
-        {tab === "events" && (
-          <div className="event-feed" aria-label="Live event feed">
-            {filteredEvents.length === 0 && (
-              <div className="dense-empty">
-                {events.length === 0 ? "FEED CLEARED — WAITING FOR CHANGES" : "NO EVENTS MATCH FILTER"}
-              </div>
-            )}
-            {filteredEvents.map((event) => (
-              <div key={event.id} className={`event-row level-${event.level}`}>
-                <span className="event-time">{formatEventTime(event.at)}</span>
-                <span className={`event-code kind-${event.kind}`}>{event.code}</span>
-                <span className="event-target" title={event.target}>
-                  {event.target}
-                </span>
-                <span className="event-detail">{event.detail}</span>
-              </div>
-            ))}
-          </div>
-        )}
+      <TabsContent value="events" className="workbench-body">
+        <div className="event-feed" aria-label="Live event feed">
+          {filteredEvents.length === 0 && (
+            <div className="dense-empty">
+              {events.length === 0 ? "FEED CLEARED — WAITING FOR CHANGES" : "NO EVENTS MATCH FILTER"}
+            </div>
+          )}
+          {filteredEvents.map((event) => (
+            <div key={event.id} className={`event-row level-${event.level}`}>
+              <span className="event-time">{formatEventTime(event.at)}</span>
+              <span className={`event-code kind-${event.kind}`}>{event.code}</span>
+              <span className="event-target" title={event.target}>
+                {event.target}
+              </span>
+              <span className="event-detail">{event.detail}</span>
+            </div>
+          ))}
+        </div>
+      </TabsContent>
 
-        {tab === "metrics" && metricsView === "trends" && (
+      <TabsContent value="metrics" className="workbench-body">
+        {metricsView === "trends" && (
           <div className="chart-grid workbench-chart-grid">
             <Sparkline
               id="splices"
@@ -243,7 +244,7 @@ export function Workbench({
           </div>
         )}
 
-        {tab === "metrics" && metricsView === "parsed" && (
+        {metricsView === "parsed" && (
           <div className="metrics-table-wrap">
             <table className="metrics-table">
               <thead>
@@ -271,80 +272,78 @@ export function Workbench({
           </div>
         )}
 
-        {tab === "metrics" && metricsView === "raw" && (
+        {metricsView === "raw" && (
           <pre className="raw-metrics" id="raw-metrics">
             {rawMetrics || "Awaiting /metrics scrape…"}
           </pre>
         )}
+      </TabsContent>
 
-        {tab === "api" && (
-          <div className="api-playground">
-            <div className="api-list">
-              {apiCalls.length === 0 && <div className="dense-empty">NO API CALLS RECORDED</div>}
-              {apiCalls.map((call) => (
-                <button
-                  key={call.id}
-                  className={`api-call ${selectedCall?.id === call.id ? "selected" : ""}`}
-                  onClick={() => setSelectedCallId(call.id)}
-                >
-                  <span className={`api-method ${call.method.toLowerCase()}`}>{call.method}</span>
-                  <span className="api-path" title={call.path}>
-                    {call.path}
-                  </span>
-                  <span className={`api-status ${call.ok ? "ok" : "err"}`}>{call.status}</span>
-                  <span className="api-duration">{call.duration_ms.toFixed(1)}ms</span>
-                  <span className="api-time">{formatEventTime(call.at)}</span>
-                </button>
-              ))}
-            </div>
-            <div className="api-detail">
-              {selectedCall ? (
-                <>
-                  <div className="api-detail-head">
-                    <div className="api-detail-line">
-                      <span className={`api-method ${selectedCall.method.toLowerCase()}`}>
-                        {selectedCall.method}
-                      </span>
-                      <span className="api-detail-path">{selectedCall.path}</span>
-                      <span className={`api-status ${selectedCall.ok ? "ok" : "err"}`}>
-                        {selectedCall.status}
-                      </span>
-                      <span className="api-duration">
-                        {selectedCall.duration_ms.toFixed(1)}ms
-                      </span>
-                    </div>
-                    <button className="mini-btn" onClick={copySelectedCall}>
-                      {copied ? "COPIED" : "COPY JSON"}
-                    </button>
-                  </div>
-                  <div className="api-payloads">
-                    <div className="api-payload">
-                      <div className="detail-label">REQUEST BODY</div>
-                      <pre>
-                        {selectedCall.request_body === null
-                          ? "—"
-                          : JSON.stringify(selectedCall.request_body, null, 2)}
-                      </pre>
-                    </div>
-                    <div className="api-payload">
-                      <div className="detail-label">
-                        RESPONSE {selectedCall.response_body === null ? "TEXT" : "JSON"}
-                      </div>
-                      <pre>
-                        {selectedCall.response_body !== null
-                          ? JSON.stringify(selectedCall.response_body, null, 2)
-                          : selectedCall.response_text ?? "—"}
-                      </pre>
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <div className="dense-empty">SELECT A RECORDED REQUEST</div>
-              )}
-            </div>
+      <TabsContent value="api" className="workbench-body">
+        <div className="api-playground">
+          <div className="api-list">
+            {apiCalls.length === 0 && <div className="dense-empty">NO API CALLS RECORDED</div>}
+            {apiCalls.map((call) => (
+              <button
+                key={call.id}
+                className={`api-call ${selectedCall?.id === call.id ? "selected" : ""}`}
+                onClick={() => setSelectedCallId(call.id)}
+              >
+                <span className={`api-method ${call.method.toLowerCase()}`}>{call.method}</span>
+                <span className="api-path" title={call.path}>
+                  {call.path}
+                </span>
+                <span className={`api-status ${call.ok ? "ok" : "err"}`}>{call.status}</span>
+                <span className="api-duration">{call.duration_ms.toFixed(1)}ms</span>
+                <span className="api-time">{formatEventTime(call.at)}</span>
+              </button>
+            ))}
           </div>
-        )}
-      </div>
-    </section>
+          <div className="api-detail">
+            {selectedCall ? (
+              <>
+                <div className="api-detail-head">
+                  <div className="api-detail-line">
+                    <span className={`api-method ${selectedCall.method.toLowerCase()}`}>
+                      {selectedCall.method}
+                    </span>
+                    <span className="api-detail-path">{selectedCall.path}</span>
+                    <span className={`api-status ${selectedCall.ok ? "ok" : "err"}`}>
+                      {selectedCall.status}
+                    </span>
+                    <span className="api-duration">{selectedCall.duration_ms.toFixed(1)}ms</span>
+                  </div>
+                  <button className="mini-btn" onClick={copySelectedCall}>
+                    {copied ? "COPIED" : "COPY JSON"}
+                  </button>
+                </div>
+                <div className="api-payloads">
+                  <div className="api-payload">
+                    <div className="detail-label">REQUEST BODY</div>
+                    <pre>
+                      {selectedCall.request_body === null
+                        ? "—"
+                        : JSON.stringify(selectedCall.request_body, null, 2)}
+                    </pre>
+                  </div>
+                  <div className="api-payload">
+                    <div className="detail-label">
+                      RESPONSE {selectedCall.response_body === null ? "TEXT" : "JSON"}
+                    </div>
+                    <pre>
+                      {selectedCall.response_body !== null
+                        ? JSON.stringify(selectedCall.response_body, null, 2)
+                        : selectedCall.response_text ?? "—"}
+                    </pre>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="dense-empty">SELECT A RECORDED REQUEST</div>
+            )}
+          </div>
+        </div>
+      </TabsContent>
+    </Tabs>
   );
 }

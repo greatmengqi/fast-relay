@@ -102,6 +102,11 @@ pub struct ServerConfig {
     pub request_timeout_ms: u64,
     /// Idle timeout for host Control WebSocket sessions in milliseconds.
     pub control_idle_timeout_ms: u64,
+    /// Explicit CORS origins allowed to call the Director API from a browser.
+    /// Empty means CORS headers are never emitted.
+    pub cors_origins: Vec<String>,
+    /// Optional directory containing a built `console-web` bundle to serve at `/ui`.
+    pub ui_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -134,6 +139,8 @@ impl Default for ServerConfig {
             max_request_body_bytes: 1024 * 1024,
             request_timeout_ms: 30_000,
             control_idle_timeout_ms: 75_000,
+            cors_origins: Vec::new(),
+            ui_dir: None,
         }
     }
 }
@@ -259,6 +266,27 @@ impl ServerConfig {
     #[must_use]
     pub const fn with_control_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.control_idle_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Adds one explicit CORS origin.
+    #[must_use]
+    pub fn with_cors_origin(mut self, origin: impl Into<String>) -> Self {
+        self.cors_origins.push(origin.into());
+        self
+    }
+
+    /// Replaces the CORS allow-list with the provided origins.
+    #[must_use]
+    pub fn with_cors_origins(mut self, origins: impl IntoIterator<Item = String>) -> Self {
+        self.cors_origins = origins.into_iter().collect();
+        self
+    }
+
+    /// Serves a prebuilt `console-web` bundle from this directory at `/ui`.
+    #[must_use]
+    pub fn with_ui_dir(mut self, ui_dir: impl Into<PathBuf>) -> Self {
+        self.ui_dir = Some(ui_dir.into());
         self
     }
 }

@@ -75,27 +75,47 @@ function authHeaders(auth: AuthCredential, includeJson: boolean): Record<string,
 }
 
 export class DirectorClient {
+  private readonly baseUrl: string;
   private readonly auth: AuthCredential;
   private readonly onCall: ((call: ApiCall) => void) | null;
   private nextId = 1;
 
-  constructor(auth: AuthCredential, onCall?: (call: ApiCall) => void) {
+  constructor(baseUrl: string, auth: AuthCredential, onCall?: (call: ApiCall) => void) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.auth = auth;
     this.onCall = onCall ?? null;
   }
 
-  private async send(
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  private url(path: string): string {
+    return `${this.baseUrl}${path}`;
+  }
+
+  private async request(
     method: "GET" | "POST",
     path: string,
     body: unknown | undefined,
     log: boolean,
-  ): Promise<unknown> {
+    auth: boolean,
+  ): Promise<{ response: Response; text: string; parsed: unknown | null }> {
     const started = performance.now();
-    const response = await fetch(path, {
-      method,
-      headers: authHeaders(this.auth, body !== undefined),
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    let response: Response;
+    try {
+      response = await fetch(this.url(path), {
+        method,
+        headers: auth ? authHeaders(this.auth, body !== undefined) : body === undefined ? {} : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (error) {
+      throw new ApiError(
+        `network error contacting ${this.baseUrl || window.location.origin}: ${error instanceof Error ? error.message : String(error)}`,
+        0,
+        null,
+      );
+    }
     const text = await response.text();
     const parsed = parseBody(text);
     const duration = performance.now() - started;
@@ -113,6 +133,15 @@ export class DirectorClient {
         response_text: parsed === null && text.length > 0 ? text : null,
       });
     }
+    return { response, text, parsed };
+  }
+
+  private async send(
+    method: "GET" | "POST",
+    path: string,
+    body: unknown | undefined,
+  ): Promise<unknown> {
+    const { response, text, parsed } = await this.request(method, path, body, true, true);
     if (!response.ok) {
       throw new ApiError(
         errorMessage(parsed, `HTTP ${response.status} ${response.statusText}`),
@@ -126,49 +155,32 @@ export class DirectorClient {
     return parsed;
   }
 
-  status(log = true): Promise<AdminStatusResponse> {
-    return this.send("GET", "/v1/admin/status", undefined, log) as Promise<AdminStatusResponse>;
+  status(): Promise<AdminStatusResponse> {
+    return this.send("GET", "/v1/admin/status", undefined) as Promise<AdminStatusResponse>;
   }
 
   async health(): Promise<HealthResponse> {
-    const response = await fetch("/healthz", { method: "GET" });
+    const { response, text, parsed } = await this.request("GET", "/healthz", undefined, false, false);
     if (!response.ok) {
-      throw new ApiError(`HTTP ${response.status}`, response.status, await response.text());
+      throw new ApiError(`HTTP ${response.status}`, response.status, parsed ?? text);
     }
-    return (await response.json()) as HealthResponse;
+    if (parsed === null) {
+      throw new ApiError("director returned non-JSON health payload", response.status, text);
+    }
+    return parsed as HealthResponse;
   }
 
   async metrics(): Promise<string> {
-    const response = await fetch("/metrics", { method: "GET" });
-    const text = await response.text();
+    const { response, text } = await this.request("GET", "/metrics", undefined, false, false);
     if (!response.ok) {
       throw new ApiError(`metrics unavailable (HTTP ${response.status})`, response.status, text);
     }
     return text;
   }
 
-  async cellMetricsText(cellId: string, log = true): Promise<string> {
-    const started = performance.now();
-    const response = await fetch(`/v1/admin/cells/${encodeURIComponent(cellId)}/metrics`, {
-      method: "GET",
-      headers: authHeaders(this.auth, false),
-    });
-    const text = await response.text();
-    const parsed = parseBody(text);
-    if (log && this.onCall) {
-      this.onCall({
-        id: this.nextId++,
-        at: Date.now(),
-        method: "GET",
-        path: `/v1/admin/cells/${encodeURIComponent(cellId)}/metrics`,
-        status: response.status,
-        ok: response.ok,
-        duration_ms: performance.now() - started,
-        request_body: null,
-        response_body: parsed,
-        response_text: parsed === null && text.length > 0 ? text : null,
-      });
-    }
+  async cellMetricsText(cellId: string): Promise<string> {
+    const path = `/v1/admin/cells/${encodeURIComponent(cellId)}/metrics`;
+    const { response, text, parsed } = await this.request("GET", path, undefined, true, true);
     if (!response.ok) {
       throw new ApiError(
         errorMessage(parsed, `HTTP ${response.status} ${response.statusText}`),
@@ -184,11 +196,10 @@ export class DirectorClient {
       "POST",
       `/v1/admin/cells/${encodeURIComponent(cellId)}/drain`,
       request,
-      true,
     ) as Promise<DrainResponse>;
   }
 
   revoke(request: RevokeRequest): Promise<RevokeResponse> {
-    return this.send("POST", "/v1/admin/revoke", request, true) as Promise<RevokeResponse>;
+    return this.send("POST", "/v1/admin/revoke", request) as Promise<RevokeResponse>;
   }
 }

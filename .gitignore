@@ -7,5 +7,9 @@
 *.sqlite-wal
 .env
 
-# Frontend dependency tree
-web/node_modules/
+# Frontend dependency tree and build output
+console-web/node_modules/
+console-web/dist/
+console-desktop/node_modules/
+console-desktop/dist/
+console-desktop/release/

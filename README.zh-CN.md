@@ -20,15 +20,25 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
   Cell 对流与多路复用帧仍然完全无感知。
 - **能力安全**：ES256（P-256）JWT 绑定单个 scope 和单个 endpoint；短期 lease 绑定
   单个 Cell；支持实时吊销、drain 与配额限制。
-- **运维级 Director 控制台**：内嵌深色 NOC 控制台（`/` 重定向到 `/ui`），包含实时可
-  交互 SVG 拓扑（`Director → Cells → Endpoints → Active Splices`）、KPI 指标条、
-  高密度 Cells / Routes / Active Leases 表格（支持 `/` 过滤与行内 `DRAIN`/`REVOKE`）、
-  带两步确认与实时结果卡片的右侧 Node Inspector、毫秒级 diff 的 Live Event Feed、
-  Prometheus 趋势/解析指标/原始文本视图、Admin API Playground，以及 `⌘K` 模糊命令
-  面板与键盘快捷键。
+- **前后端解耦的 Director 控制台（`console-web/`）**：Rust 二进制不包含任何编译期
+  前端依赖（不再使用 `include_bytes!`，不签入 `dist/`）。控制台是独立 SPA，采用
+  React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui（Radix UI）+
+  TanStack Query + cmdk + sonner，可运行在任意 origin 并连接任意 Director Base URL
+  （支持保存多套环境），也可通过 `--ui-dir <dist>` 由 Director 可选挂载到 `/ui`。
+  保留深色 obsidian NOC A+C 融合体验：实时可交互 SVG 拓扑
+  （`Director → Cells → Endpoints → Active Splices`）、KPI 指标条、高密度
+  Cells / Routes / Active Leases 表格（支持 `/` 过滤与行内 `DRAIN`/`REVOKE`）、
+  右侧 Radix Sheet Node Inspector、毫秒级 diff 的 Live Event Feed、Prometheus
+  趋势/解析指标/原始文本视图、Admin API Playground，以及 `cmdk` `⌘K` 命令面板与
+  `j/k/d/r` 快捷键。
+- **Electron 桌面壳（`console-desktop/`）**：轻量 TypeScript Electron 封装，复用同一份
+  `console-web` 产物，支持 macOS `hiddenInset` 原生标题栏拖拽区、原生菜单
+  （`⌘K`、刷新、DevTools）、`contextIsolation: true`、`nodeIntegration: false`，
+  并通过 `electron-builder` 打包 `.app`/`.dmg`。
 - **类型化协议绑定**：通过 `ts-rs` v11 将 Director/协议 DTO 导出到
-  `web/src/generated/`（`fast-relay generate-ts --out web/src/generated`）；测试套件
-  包含生成绑定漂移检查与内嵌 UI/代理集成测试。
+  `console-web/src/generated/`（`fast-relay generate-ts --out console-web/src/generated`）；
+  测试套件包含生成绑定漂移检查，以及无需前端构建即可通过的纯 Rust `--cors-origin` /
+  `--ui-dir` 集成测试。
 - **边界加固**：认证前的 `governor` 全局限流与按 IP 限流、HTTP 请求体大小与请求
   超时限制、WebSocket 帧大小上限、host Control 空闲超时自动清理，以及可选的基于
   rustls 的原生 TLS（HTTPS + WSS）。
@@ -53,11 +63,26 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
 | `relay-core` | `crates/relay-core` | Director 控制面、Cell 数据面、ES256 签发与 JWKS 校验、指标，以及 combined/director/cell 启动逻辑。 |
 | `relay-sdk` | `crates/relay-sdk` | `HostAgent`、`ClientDialer`、`MuxSession`/`MuxStream`/`MuxTunnel`、Noise XX（`snow`）记录层与持久 host 身份/公钥固定、自动重连退避、WebSocket TLS/自定义 CA 配置。 |
 | `relay-cli` | `crates/relay-cli` | `fast-relay` 二进制：`serve`、`status`、`revoke`、`cell drain`、`token issue`、`expose`、`dial`、`generate-ts`。 |
+| `console-web` | `console-web/` | 独立 Director NOC 控制台（React 19、TypeScript、Vite、Tailwind CSS v4、Radix UI/shadcn 风格基础组件、TanStack Query、cmdk、sonner）。协议 DTO 不手写，统一来自 `console-web/src/generated/`。 |
+| `console-desktop` | `console-desktop/` | 轻量 Electron 桌面壳（TypeScript main/preload、安全默认值、原生菜单、electron-builder macOS 打包），复用同一套 `console-web` UI。 |
 
-Director 控制台源码位于 `web/`（React 18 + Vite 5 + TypeScript），构建产物签入
-`web/dist/` 并通过 `include_bytes!` 内嵌进二进制，因此纯 Rust 构建和测试无需
-Node.js；修改前端后请运行 `npm --prefix web run build`（或 `just ui-build`）同步
-产物。
+Rust 工作区与前端完全解耦：`cargo build` / `cargo test` 不内嵌、不依赖、也不触碰
+前端构建产物。Director 仅在显式传入 `--ui-dir <path>` 时才托管本地构建产物；仅在
+显式配置 `--cors-origin <origin>` 时才允许独立部署的浏览器控制台（或 Vite dev
+server）跨域访问。默认不启用 CORS 通配符，也不挂载任何 UI 路由。
+
+前端技术栈概览：
+
+- `console-web/`：React 19 + TypeScript + Vite 6、Tailwind CSS v4
+  （`@tailwindcss/vite`）、基于 Radix UI 的 shadcn/ui 风格组件
+  （`@radix-ui/react-dialog`、`@radix-ui/react-tabs`、`@radix-ui/react-tooltip`、
+  `class-variance-authority`、`clsx`、`tailwind-merge`）、`lucide-react` 图标、
+  `cmdk` 命令面板、`sonner` 通知、`@tanstack/react-query` 轮询与缓存失效。
+  使用公共 npm registry 的 lockfile（`console-web/package-lock.json`）。
+- `console-desktop/`：TypeScript + Electron（macOS `titleBarStyle: 'hiddenInset'`、
+  `contextIsolation: true`、`nodeIntegration: false`、带 CSP 的自定义
+  `fast-relay-console://` 协议、开发/验证时可用的 `FAST_RELAY_CAPTURE_PATH`
+  `capturePage()` 截图钩子），以及 `electron-builder` macOS `.app`/`.dmg` 配置。
 
 ## 快速开始（单进程 combined 模式）
 
@@ -147,11 +172,41 @@ fast-relay --director http://127.0.0.1:9000 --admin-token "$ADMIN_TOKEN" \
 当服务通过 `--admin-secret` / `FAST_RELAY_ADMIN_SECRET` 启动时，管理接口也接受
 `x-fast-relay-admin-secret` 请求头。
 
-### Director 控制台 UI
+### Director 控制台 UI（`console-web/` + `console-desktop/`）
 
-二进制内嵌 Director 控制台，在 `/ui` 提供服务（访问 `/` 会重定向到 `/ui`）。可使
-用管理密钥（`x-fast-relay-admin-secret`）或管理 JWT 登录；凭据仅保存在当前标签页的
+控制台是独立 SPA，可连接任意 Director Base URL。登录页与顶部连接栏都可以填写
+Director Base URL（由 Director 托管时默认同源，独立运行/开发/Electron 时默认
+`http://127.0.0.1:19480`），并可保存多个命名环境配置、切换集群。可使用管理密钥
+（`x-fast-relay-admin-secret`）或管理 JWT 登录；凭据仅保存在当前标签页/会话的
 浏览器 `sessionStorage` 中。
+
+支持三种运行方式：
+
+```sh
+# 1. 独立控制台（Vite dev 或静态 dist）连接独立 Director。
+npm --prefix console-web ci
+npm --prefix console-web run dev                 # http://127.0.0.1:5173，默认 Director http://127.0.0.1:19480
+
+# 跨域时必须把控制台 origin 显式加入 Director 的 CORS 允许列表：
+fast-relay --data-dir .fast-relay serve --role director --listen 127.0.0.1:19480 \
+  --internal-secret "$INTERNAL_SECRET" \
+  --cors-origin http://127.0.0.1:5173
+
+# 静态构建产物可交给任意 Web 服务器（nginx、python -m http.server 等）：
+npm --prefix console-web run build
+npx --prefix console-web vite preview --base /ui/ --port 4173
+
+# 2. 可选单机模式：由 Director 二进制挂载 console-web/dist。
+fast-relay --data-dir .fast-relay serve --role combined --listen 127.0.0.1:19480 \
+  --ui-dir console-web/dist                     # 提供 /ui（并将 / 重定向到 /ui）
+
+# 3. Electron 桌面壳，复用同一份 console-web 构建产物。
+npm --prefix console-web run build
+npm --prefix console-desktop ci
+npm --prefix console-desktop run start           # 原生窗口加载 ../console-web/dist
+npm --prefix console-desktop run dev             # Vite dev server + Electron
+npm --prefix console-desktop run dist            # electron-builder 打包 macOS .app/.dmg
+```
 
 控制台延续深色 obsidian NOC 交互：顶部 KPI 指标条与可交互拓扑下方是三列高密度表格
 （Cells、Routes、Active Leases），每列支持 `/` 过滤与行内 `DRAIN` / `REVOKE`。
@@ -166,21 +221,29 @@ fast-relay --director http://127.0.0.1:9000 --admin-token "$ADMIN_TOKEN" \
 3. **Admin API Playground**：记录最近发出的真实管理请求及 JSON 请求/响应体，便于排查
    与复制。
 
-`⌘K` / `Ctrl+K` 打开模糊命令面板，可搜索 Cell、Endpoint、Lease 以及操作
-（`drain <cell>`、`revoke <lease|endpoint>`、`refresh`、`toggle pause`）；`j`/`k`
-移动选择，`d` 执行 drain，`r` 执行 revoke，`/` 聚焦过滤，`Esc` 关闭。分离模式下，
-控制台通过仅限管理员的代理 `GET /v1/admin/cells/{cell_id}/metrics` 将 Director
-`/metrics` 与各 Cell 指标聚合展示。
+`⌘K` / `Ctrl+K` 打开 `cmdk` 模糊命令面板，可搜索 Cell、Endpoint、Lease 以及操作
+（`drain <cell>`、`revoke <lease|endpoint>`、`refresh`、`toggle pause`、
+`switch director environment`）；`j`/`k` 移动选择，`d` 执行 drain，`r` 执行
+revoke，`/` 聚焦过滤，`Esc` 关闭。Drain/Revoke 与错误提示使用 `sonner` toast，
+轮询/缓存/暂停以及操作后的缓存失效使用 `@tanstack/react-query`，右侧 Node
+Inspector 是 Radix Sheet。分离模式下，控制台通过仅限管理员的代理
+`GET /v1/admin/cells/{cell_id}/metrics` 将 Director `/metrics` 与各 Cell 指标聚合
+展示。在 macOS Electron 中，preload 桥仅暴露最小桌面元数据，顶部栏会自动预留
+信号灯间距并设置 `-webkit-app-region: drag` / `no-drag` 区域。
 
-前端源码与生成绑定：
+前端源码、生成绑定与 CI 命令：
 
 ```sh
-# 重新生成 ts-rs v11 TypeScript 绑定（签入在 web/src/generated/）。
-fast-relay generate-ts --out web/src/generated   # 或：just generate-ts
+# 重新生成 ts-rs v11 TypeScript 绑定（签入在 console-web/src/generated/）。
+fast-relay generate-ts --out console-web/src/generated   # 或：just generate-ts
 
-# 重新构建签入的 web/dist/ 内嵌产物。
-npm --prefix web ci
-npm --prefix web run build                       # 或：just ui-build
+# 构建/运行独立控制台（不签入 dist/）。
+npm --prefix console-web ci --registry=https://registry.npmjs.org/
+npm --prefix console-web run build                        # 或：just console-web-build
+
+# 编译 Electron main/preload TypeScript（CI 跳过 Electron 二进制下载）。
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm --prefix console-desktop ci --registry=https://registry.npmjs.org/
+npm --prefix console-desktop run build                    # 或：just console-desktop-build
 ```
 
 ## Director + Cell 分离部署
@@ -235,6 +298,8 @@ Cell；客户端通过 `http://127.0.0.1:9000` 向 Director 做 resolve。只要
 | `--rate-limit-global-burst <n>` | `20000` | 全局令牌桶突发容量。 |
 | `--rate-limit-per-ip-per-second <n>` | `500` | 按客户端 IP 的认证前请求速率。 |
 | `--rate-limit-per-ip-burst <n>` | `1000` | 按客户端 IP 的令牌桶突发容量。 |
+| `--cors-origin <origin>` | - | 允许浏览器跨域访问 Director API 的显式 origin（可重复/逗号分隔；拒绝通配符 `*`；环境变量 `FAST_RELAY_CORS_ORIGIN`）。 |
+| `--ui-dir <path>` | - | 可选的预构建 `console-web/dist` 目录，挂载到 `/ui` 且 `/` 重定向到 `/ui`；未设置时不挂载任何 UI 路由（环境变量 `FAST_RELAY_UI_DIR`）。 |
 | `--config <file.toml>` | - | 从 TOML 加载默认值；显式 CLI 参数会覆盖文件值。 |
 
 示例 TOML 配置：
@@ -260,6 +325,8 @@ request_timeout_ms = 30000
 control_idle_timeout_ms = 75000
 # tls_cert_path = "cert.pem"
 # tls_key_path = "key.pem"
+cors_origin = "http://127.0.0.1:5173"
+ui_dir = "console-web/dist"
 ```
 
 环境变量：`FAST_RELAY_DIRECTOR`、`FAST_RELAY_ADMIN_TOKEN`、
@@ -267,7 +334,8 @@ control_idle_timeout_ms = 75000
 `FAST_RELAY_INTERNAL_SECRET`、`FAST_RELAY_ADMIN_SECRET`、
 `FAST_RELAY_TLS_CERT`、`FAST_RELAY_TLS_KEY`、`FAST_RELAY_IDENTITY_KEY`、
 `FAST_RELAY_CA_CERT`、`FAST_RELAY_HOST_PUBKEY`、
-`FAST_RELAY_HOST_TOKEN`、`FAST_RELAY_CLIENT_TOKEN`、`RUST_LOG`。
+`FAST_RELAY_HOST_TOKEN`、`FAST_RELAY_CLIENT_TOKEN`、`RUST_LOG`、
+`FAST_RELAY_CORS_ORIGIN`、`FAST_RELAY_UI_DIR`。
 
 ## CLI 参考
 
@@ -353,17 +421,25 @@ cargo deny check advisories bans licenses sources
     与 drain 均只按 `role="combined"` 计数一次，`/metrics` 为合法 Prometheus 文本并
     含直方图 bucket/sum/count；`RunningServer::shutdown` 能及时取消活跃 control/splice
     任务且不挂起。
-18. `director_ui`（`crates/relay-core/tests/director_ui.rs`）：内嵌 `/ui` 控制台资源
-    正常返回、`/` 重定向到 `/ui`，正式融合控制台标题与功能存在；仅管理员可访问的
-    跨 Cell 指标代理返回 Prometheus 文本（未认证 `401`、未知 Cell `404`）。
+18. `director_ui`（`crates/relay-core/tests/director_ui.rs`）：`--ui-dir` 在 `/ui`
+    静态托管控制台（`/` 重定向、SPA 回退、资源 Content-Type、路径穿越/缺失资源
+    `404`），未设置时不挂载 UI 路由，可配置 CORS 响应头与预检并拒绝通配符，
+    启动时校验非法 UI 目录，以及仅管理员可访问的跨 Cell 指标代理（未认证 `401`、
+    未知 Cell `404`）。
+19. `cli_cors_ui`（`crates/relay-cli/tests/cli_cors_ui.rs`）：编译后的
+    `fast-relay serve` 使用 `--cors-origin` / `--ui-dir` 参数、TOML `ui_dir` 与
+    `FAST_RELAY_CORS_ORIGIN` 环境变量配置。
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` 与 `cli_expose_dial_smoke.rs` 还会执行编译
 生成的 `fast-relay` 二进制，覆盖 `serve`、`token issue`、`status`、`revoke`、
 `cell drain`、`expose` 和 `dial`。
 
-`crates/relay-proto/tests/generated_ts_drift.rs` 会校验签入的 `web/src/generated/`
-与 `export_typescript` 输出完全一致。修改前端后应通过 `npm --prefix web run build`，
-CI 的 `web` job 也会重新构建控制台并检查签入的 `web/dist/` 与源码构建结果一致。
+`crates/relay-proto/tests/generated_ts_drift.rs` 会校验签入的
+`console-web/src/generated/` 与 `export_typescript` 输出完全一致。CI 的 Rust job
+在不安装 Node 的情况下运行 `cargo fmt`、`cargo clippy --workspace --all-targets --
+-D warnings`、`cargo test --workspace` 与 `cargo deny check`；独立的 `console` job
+运行 `console-web` 的 `npm ci` + `npm run build`，并以
+`ELECTRON_SKIP_BINARY_DOWNLOAD=1` 编译 `console-desktop` 的 TypeScript。
 
 ## 协议与 API 接口
 
@@ -373,8 +449,10 @@ CI 的 `web` job 也会重新构建控制台并检查签入的 `web/dist/` 与�
   `GET /v1/admin/cells/{cell_id}/metrics`（仅管理员可用的跨 Cell 指标代理）、
   `GET /v1/jwks.json`、`GET /healthz`、`GET /metrics`、
   `POST /v1/internal/leases/verify`（内部密钥）。
-- 内嵌 Director 控制台：`GET /` 重定向到 `/ui`；`GET /ui`、
-  `GET /ui/assets/app.js`、`GET /ui/assets/app.css` 提供构建后的控制台资源。
+- 可选挂载的 Director 控制台（`--ui-dir`）：`GET /` 重定向到 `/ui`；
+  `GET /ui` 与 `GET /ui/*` 提供本地 `console-web/dist` 产物并支持 SPA 回退。
+  未设置 `--ui-dir` 时不挂载这些路由。仅在显式配置 `--cors-origin` 时返回 CORS
+  响应头。
 - WebSocket（Cell）：`GET /v1/control?endpoint=...`（host 控制连接）、
   `GET /v1/splice?splice_id=...`（拨号方）、`GET /v1/splice/host?splice_id=...&endpoint=...`
   （host 加入）、`POST /v1/internal/revoke`、`POST /v1/internal/drain`。

@@ -1,14 +1,48 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import type { AdminStatusResponse, DrainResponse, HealthResponse, RevokeResponse } from "./generated";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowDownUp,
+  Ban,
+  Boxes,
+  ChevronDown,
+  Command,
+  Gauge,
+  KeyRound,
+  Layers,
+  LogOut,
+  Network,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+} from "lucide-react";
+import { toast } from "sonner";
+import type { AdminStatusResponse, DrainResponse, RevokeResponse } from "./generated";
 import type { ApiCall, AuthCredential, AuthKind } from "./api";
 import { ApiError, DirectorClient } from "./api";
 import { CommandPalette, type PaletteEntry } from "./components/CommandPalette";
+import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DetailTables } from "./components/DetailTables";
 import { Inspector } from "./components/Inspector";
 import { Topology } from "./components/Topology";
 import { Workbench } from "./components/Workbench";
+import { Sheet, SheetContent } from "./components/ui/sheet";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
 import { createDiffState, diffStatus, type DiffState, type EventDraft, type LiveEvent } from "./events";
+import {
+  clearSession,
+  describeBaseUrl,
+  loadEnvironments,
+  loadSelectedBaseUrl,
+  loadStoredSession,
+  normalizeBaseUrl,
+  saveEnvironments,
+  saveSelectedBaseUrl,
+  saveSession,
+  upsertEnvironment,
+  type DirectorEnvironment,
+} from "./environments";
+import { getDesktopBridge } from "./desktop";
 import { formatBytesRate, formatClock, formatCompact, formatCount } from "./format";
 import { matchesFilter } from "./fuzzy";
 import {
@@ -22,34 +56,23 @@ import {
 } from "./metrics";
 import type { LowerTab, Selection, TablePanel } from "./types";
 
-const STORAGE_KEY = "fast-relay.noc.auth.v1";
 const API_LOG_LIMIT = 120;
 const EVENT_LIMIT = 240;
 
-interface ToastState {
-  id: number;
-  kind: "ok" | "err";
-  text: string;
+function loadInitialBaseUrl(): string {
+  const session = loadStoredSession();
+  if (session) {
+    return session.baseUrl;
+  }
+  return loadSelectedBaseUrl();
 }
 
-function loadStoredAuth(): AuthCredential | null {
-  try {
-    const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      return null;
-    }
-    const parsed = JSON.parse(raw) as Partial<AuthCredential>;
-    if (
-      (parsed.kind === "secret" || parsed.kind === "jwt") &&
-      typeof parsed.value === "string" &&
-      parsed.value
-    ) {
-      return { kind: parsed.kind, value: parsed.value };
-    }
-  } catch {
-    // Ignore corrupt session storage.
+function loadInitialAuth(): AuthCredential | null {
+  const session = loadStoredSession();
+  if (!session) {
+    return null;
   }
-  return null;
+  return { kind: session.kind, value: session.value };
 }
 
 function errorText(error: unknown): string {
@@ -59,21 +82,32 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+interface MetricsBundle {
+  directorRaw: string;
+  cellScrapes: Array<{ cellId: string; text: string }>;
+  parsed: ReturnType<typeof parsePrometheus>;
+  rows: PrometheusRow[];
+  rawMetrics: string;
+}
+
 export default function App() {
-  const [auth, setAuth] = useState<AuthCredential | null>(() => loadStoredAuth());
+  const queryClient = useQueryClient();
+  const desktop = getDesktopBridge();
+
+  const [baseUrl, setBaseUrl] = useState<string>(() => loadInitialBaseUrl());
+  const [auth, setAuth] = useState<AuthCredential | null>(() => loadInitialAuth());
+  const [environments, setEnvironments] = useState<DirectorEnvironment[]>(() => loadEnvironments());
   const [authKind, setAuthKind] = useState<AuthKind>("secret");
   const [authInput, setAuthInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [authenticating, setAuthenticating] = useState(false);
+  const [connectionOpen, setConnectionOpen] = useState(false);
 
-  const [status, setStatus] = useState<AdminStatusResponse | null>(null);
-  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [health, setHealth] = useState<null | { role: string; version: string }>(null);
   const [history, setHistory] = useState<MetricSample[]>([]);
   const [lastSync, setLastSync] = useState<number | null>(null);
-  const [fetchError, setFetchError] = useState<string | null>(null);
   const [pollSeconds, setPollSeconds] = useState<number>(2);
   const [selected, setSelected] = useState<Selection | null>(null);
-  const [refreshNonce, setRefreshNonce] = useState(0);
 
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [apiCalls, setApiCalls] = useState<ApiCall[]>([]);
@@ -87,180 +121,272 @@ export default function App() {
   const [activePanel, setActivePanel] = useState<TablePanel>("cells");
   const [lowerTab, setLowerTab] = useState<LowerTab>("events");
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [toast, setToast] = useState<ToastState | null>(null);
 
-  const clientRef = useRef<DirectorClient | null>(null);
   const prevStatusRef = useRef<AdminStatusResponse | null>(null);
   const diffStateRef = useRef<DiffState>(createDiffState());
   const eventIdRef = useRef(1);
-
-  useEffect(() => {
-    if (!toast) {
-      return;
-    }
-    const timer = window.setTimeout(() => setToast(null), 4200);
-    return () => window.clearTimeout(timer);
-  }, [toast]);
 
   const pushEvent = useCallback((draft: EventDraft) => {
     const event: LiveEvent = { id: eventIdRef.current++, ...draft };
     setEvents((current) => [event, ...current].slice(0, EVENT_LIMIT));
   }, []);
 
-  const fallbackAuth = auth;
-  useEffect(() => {
-    if (!fallbackAuth) {
-      return;
+  const client = useMemo(() => {
+    if (!auth) {
+      return null;
     }
-    if (!clientRef.current) {
-      clientRef.current = new DirectorClient(fallbackAuth, (call) => {
-        setApiCalls((current) => [call, ...current].slice(0, API_LOG_LIMIT));
-      });
-    }
-    const client = clientRef.current;
-    let cancelled = false;
-    let timer: number | undefined;
+    return new DirectorClient(baseUrl, auth, (call) => {
+      setApiCalls((current) => [call, ...current].slice(0, API_LOG_LIMIT));
+    });
+  }, [baseUrl, auth]);
 
-    const tick = async () => {
-      try {
-        const [nextStatus, directorRaw, nextHealth] = await Promise.all([
-          client.status(true),
-          client.metrics(),
-          client.health(),
-        ]);
-        if (cancelled) {
-          return;
-        }
-        const now = Date.now();
-        const directorMetrics = parsePrometheus(directorRaw);
-        const cellScrapes: Array<{ cellId: string; text: string }> = [];
-        if (nextStatus.role !== "combined" && nextStatus.cells.length > 0) {
-          const results = await Promise.all(
-            nextStatus.cells.map(async (cell) => {
-              try {
-                const text = await client.cellMetricsText(cell.cell_id);
-                return { cellId: cell.cell_id, text };
-              } catch {
-                return { cellId: cell.cell_id, text: "" };
-              }
-            }),
-          );
-          if (cancelled) {
-            return;
-          }
-          for (const result of results) {
-            if (result.text.length > 0) {
-              cellScrapes.push(result);
+  const pollInterval = pollSeconds > 0 ? pollSeconds * 1000 : false;
+
+  const statusQuery = useQuery({
+    queryKey: ["director", baseUrl, "status"],
+    enabled: client !== null,
+    retry: false,
+    refetchInterval: pollInterval,
+    queryFn: async () => {
+      if (!client) {
+        throw new Error("Director client is not connected");
+      }
+      return client.status();
+    },
+  });
+
+  const healthQuery = useQuery({
+    queryKey: ["director", baseUrl, "health"],
+    enabled: client !== null,
+    retry: false,
+    refetchInterval: pollInterval,
+    queryFn: async () => {
+      if (!client) {
+        throw new Error("Director client is not connected");
+      }
+      return client.health();
+    },
+  });
+
+  const statusData = statusQuery.data;
+  const cellIdKey = useMemo(
+    () =>
+      (statusData?.cells ?? [])
+        .map((cell) => cell.cell_id)
+        .sort()
+        .join(","),
+    [statusData],
+  );
+
+  const metricsQuery = useQuery({
+    queryKey: ["director", baseUrl, "metrics", cellIdKey],
+    enabled: client !== null && statusData !== undefined,
+    retry: false,
+    refetchInterval: pollInterval,
+    queryFn: async (): Promise<MetricsBundle> => {
+      if (!client) {
+        throw new Error("Director client is not connected");
+      }
+      const directorRaw = await client.metrics();
+      const cellScrapes: Array<{ cellId: string; text: string }> = [];
+      if (statusData && statusData.role !== "combined" && statusData.cells.length > 0) {
+        const results = await Promise.all(
+          statusData.cells.map(async (cell) => {
+            try {
+              const text = await client.cellMetricsText(cell.cell_id);
+              return { cellId: cell.cell_id, text };
+            } catch {
+              return { cellId: cell.cell_id, text: "" };
             }
+          }),
+        );
+        for (const result of results) {
+          if (result.text.length > 0) {
+            cellScrapes.push(result);
           }
         }
-        const parsed =
-          cellScrapes.length > 0
-            ? mergeDirectorWithCells(
-                directorMetrics,
-                cellScrapes.map((scrape) => parsePrometheus(scrape.text)),
-              )
-            : directorMetrics;
-
-        const drafts = diffStatus(
-          prevStatusRef.current,
-          nextStatus,
-          now,
-          diffStateRef.current,
-        );
-        if (drafts.length > 0) {
-          const stamped = drafts.map((draft) => ({
-            id: eventIdRef.current++,
-            ...draft,
-          }));
-          setEvents((current) => [...stamped.reverse(), ...current].slice(0, EVENT_LIMIT));
-        }
-        prevStatusRef.current = nextStatus;
-        setStatus(nextStatus);
-        setHealth(nextHealth);
-        setHistory((previous) => appendMetricSample(previous, parsed, now));
-        setLastSync(now);
-        setFetchError(null);
-        setRawMetrics(buildRawScrape(directorRaw, cellScrapes));
-        setMetricRows([
+      }
+      const directorMetrics = parsePrometheus(directorRaw);
+      const parsed =
+        cellScrapes.length > 0
+          ? mergeDirectorWithCells(
+              directorMetrics,
+              cellScrapes.map((scrape) => parsePrometheus(scrape.text)),
+            )
+          : directorMetrics;
+      return {
+        directorRaw,
+        cellScrapes,
+        parsed,
+        rows: [
           ...parsePrometheusRows(directorRaw, "director"),
           ...cellScrapes.flatMap((scrape) =>
             parsePrometheusRows(scrape.text, scrape.cellId),
           ),
-        ]);
-      } catch (error) {
-        if (!cancelled) {
-          setFetchError(errorText(error));
-        }
-      }
-      if (!cancelled && pollSeconds > 0) {
-        timer = window.setTimeout(() => void tick(), pollSeconds * 1000);
-      }
-    };
-    void tick();
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) {
-        window.clearTimeout(timer);
-      }
-    };
-  }, [fallbackAuth, pollSeconds, refreshNonce]);
+        ],
+        rawMetrics: buildRawScrape(directorRaw, cellScrapes),
+      };
+    },
+  });
+
+  useEffect(() => {
+    const nextHealth = healthQuery.data;
+    if (nextHealth) {
+      setHealth({ role: nextHealth.role, version: nextHealth.version });
+    }
+  }, [healthQuery.data]);
+
+  useEffect(() => {
+    const status = statusQuery.data;
+    if (!status) {
+      return;
+    }
+    const now = status.server_time_unix_ms || Date.now();
+    const drafts = diffStatus(prevStatusRef.current, status, now, diffStateRef.current);
+    prevStatusRef.current = status;
+    if (drafts.length > 0) {
+      const stamped = drafts.map((draft) => ({
+        id: eventIdRef.current++,
+        ...draft,
+      }));
+      setEvents((current) => [...stamped.reverse(), ...current].slice(0, EVENT_LIMIT));
+    }
+    setLastSync(Date.now());
+  }, [statusQuery.data, statusQuery.dataUpdatedAt]);
+
+  useEffect(() => {
+    const bundle = metricsQuery.data;
+    if (!bundle) {
+      return;
+    }
+    const now = Date.now();
+    setHistory((previous) => appendMetricSample(previous, bundle.parsed, now));
+    setMetricRows(bundle.rows);
+    setRawMetrics(bundle.rawMetrics);
+    setLastSync(now);
+  }, [metricsQuery.data, metricsQuery.dataUpdatedAt]);
+
+  useEffect(() => {
+    prevStatusRef.current = null;
+    diffStateRef.current = createDiffState();
+    eventIdRef.current = 1;
+  }, [baseUrl, auth]);
+
+  useEffect(() => {
+    if (!desktop) {
+      return;
+    }
+    desktop.onOpenCommandPalette(() => setPaletteOpen(true));
+  }, [desktop]);
+
+  const resetConsoleState = useCallback(() => {
+    setEvents([]);
+    setApiCalls([]);
+    setHistory([]);
+    setSelected(null);
+    setLastSync(null);
+    setMetricRows([]);
+    setRawMetrics("");
+    setFilters({ cells: "", routes: "", leases: "" });
+    setActivePanel("cells");
+    setLowerTab("events");
+    setPollSeconds(2);
+    setPaletteOpen(false);
+    setHealth(null);
+  }, []);
 
   const refreshNow = useCallback(() => {
-    setRefreshNonce((value) => value + 1);
-  }, []);
+    void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+  }, [queryClient, baseUrl]);
 
   const togglePause = useCallback(() => {
     const next = pollSeconds === 0 ? 2 : 0;
     setPollSeconds(next);
-    setToast({
-      id: Date.now(),
-      kind: "ok",
-      text: next === 0 ? "live polling paused" : "live polling resumed · 2s",
-    });
+    toast.info(next === 0 ? "Live polling paused" : "Live polling resumed · 2s");
   }, [pollSeconds]);
 
-  const handleDrain = useCallback(
-    async (cellId: string, deadlineMs?: number): Promise<DrainResponse> => {
-      const client = clientRef.current;
+  const drainMutation = useMutation({
+    mutationFn: async (variables: { cellId: string; deadlineMs?: number }) => {
       if (!client) {
         throw new Error("Director client is not connected");
       }
-      try {
-        const response = await client.drain(
-          cellId,
-          deadlineMs === undefined ? {} : { deadline_ms: deadlineMs },
-        );
-        pushEvent({
-          at: Date.now(),
-          kind: "action",
-          level: "warn",
-          code: "API DRAIN",
-          target: cellId,
-          detail: `POST /v1/admin/cells/${cellId}/drain → draining=${response.draining} · notified_cell=${response.notified_cell}${deadlineMs === undefined ? "" : ` · deadline_ms=${deadlineMs}`}`,
-        });
-        setToast({
-          id: Date.now(),
-          kind: "ok",
-          text: `drain ${cellId} · notified=${response.notified_cell}`,
-        });
-        refreshNow();
-        return response;
-      } catch (error) {
-        const message = errorText(error);
-        pushEvent({
-          at: Date.now(),
-          kind: "action",
-          level: "danger",
-          code: "API ERROR",
-          target: cellId,
-          detail: `drain failed · ${message}`,
-        });
-        setToast({ id: Date.now(), kind: "err", text: `drain failed: ${message}` });
-        throw error;
-      }
+      return client.drain(
+        variables.cellId,
+        variables.deadlineMs === undefined ? {} : { deadline_ms: variables.deadlineMs },
+      );
     },
-    [pushEvent, refreshNow],
+    onSuccess: (response, variables) => {
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "warn",
+        code: "API DRAIN",
+        target: variables.cellId,
+        detail: `POST /v1/admin/cells/${variables.cellId}/drain → draining=${response.draining} · notified_cell=${response.notified_cell}${variables.deadlineMs === undefined ? "" : ` · deadline_ms=${variables.deadlineMs}`}`,
+      });
+      toast.success(`Drain ${variables.cellId} · notified=${response.notified_cell}`);
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+    },
+    onError: (error, variables) => {
+      const message = errorText(error);
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "danger",
+        code: "API ERROR",
+        target: variables.cellId,
+        detail: `drain failed · ${message}`,
+      });
+      toast.error(`Drain ${variables.cellId} failed: ${message}`);
+    },
+  });
+
+  const revokeMutation = useMutation({
+    mutationFn: async (target: { endpointId?: string; leaseId?: string; reason: string }) => {
+      if (!client) {
+        throw new Error("Director client is not connected");
+      }
+      return client.revoke({
+        endpoint_id: target.endpointId,
+        lease_id: target.leaseId,
+        reason: target.reason,
+      });
+    },
+    onSuccess: (response, target) => {
+      const label = target.leaseId ? `lease ${target.leaseId}` : `endpoint ${target.endpointId ?? ""}`;
+      const eventTarget = target.leaseId ?? target.endpointId ?? "director";
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "danger",
+        code: "API REVOKE",
+        target: eventTarget,
+        detail: `POST /v1/admin/revoke ${target.leaseId ? "lease_id" : "endpoint_id"} → revoked=${response.revoked} · leases=${response.revoked_leases} · notified_cells=${response.notified_cells} · kicked_splices=${response.kicked_splices}`,
+      });
+      toast.success(
+        `Revoke ${label} · leases=${response.revoked_leases} kicked=${response.kicked_splices}`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+    },
+    onError: (error, target) => {
+      const message = errorText(error);
+      const eventTarget = target.leaseId ?? target.endpointId ?? "director";
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "danger",
+        code: "API ERROR",
+        target: eventTarget,
+        detail: `revoke failed · ${message}`,
+      });
+      toast.error(`Revoke failed: ${message}`);
+    },
+  });
+
+  const handleDrain = useCallback(
+    async (cellId: string, deadlineMs?: number): Promise<DrainResponse> =>
+      drainMutation.mutateAsync({ cellId, deadlineMs }),
+    [drainMutation],
   );
 
   const handleRevoke = useCallback(
@@ -268,73 +394,37 @@ export default function App() {
       endpointId?: string;
       leaseId?: string;
       reason: string;
-    }): Promise<RevokeResponse> => {
-      const client = clientRef.current;
-      if (!client) {
-        throw new Error("Director client is not connected");
-      }
-      const label = target.leaseId
-        ? `lease ${target.leaseId}`
-        : `endpoint ${target.endpointId ?? ""}`;
-      const eventTarget = target.leaseId ?? target.endpointId ?? "director";
-      try {
-        const response = await client.revoke({
-          endpoint_id: target.endpointId,
-          lease_id: target.leaseId,
-          reason: target.reason,
-        });
-        pushEvent({
-          at: Date.now(),
-          kind: "action",
-          level: "danger",
-          code: "API REVOKE",
-          target: eventTarget,
-          detail: `POST /v1/admin/revoke ${target.leaseId ? "lease_id" : "endpoint_id"} → revoked=${response.revoked} · leases=${response.revoked_leases} · notified_cells=${response.notified_cells} · kicked_splices=${response.kicked_splices}`,
-        });
-        setToast({
-          id: Date.now(),
-          kind: "ok",
-          text: `revoke ${label} · leases=${response.revoked_leases} kicked=${response.kicked_splices}`,
-        });
-        refreshNow();
-        return response;
-      } catch (error) {
-        const message = errorText(error);
-        pushEvent({
-          at: Date.now(),
-          kind: "action",
-          level: "danger",
-          code: "API ERROR",
-          target: eventTarget,
-          detail: `revoke failed · ${message}`,
-        });
-        setToast({ id: Date.now(), kind: "err", text: `revoke failed: ${message}` });
-        throw error;
-      }
-    },
-    [pushEvent, refreshNow],
+    }): Promise<RevokeResponse> => revokeMutation.mutateAsync(target),
+    [revokeMutation],
   );
 
   const quickDrain = useCallback(
     (cellId: string) => {
-      void handleDrain(cellId).catch(() => undefined);
+      void drainMutation.mutateAsync({ cellId }).catch(() => undefined);
     },
-    [handleDrain],
+    [drainMutation],
   );
 
   const quickRevokeLease = useCallback(
     (leaseId: string) => {
-      void handleRevoke({ leaseId, reason: "noc_console_inline" }).catch(() => undefined);
+      void revokeMutation
+        .mutateAsync({ leaseId, reason: "noc_console_inline" })
+        .catch(() => undefined);
     },
-    [handleRevoke],
+    [revokeMutation],
   );
 
   const quickRevokeEndpoint = useCallback(
     (endpointId: string) => {
-      void handleRevoke({ endpointId, reason: "noc_console_inline" }).catch(() => undefined);
+      void revokeMutation
+        .mutateAsync({ endpointId, reason: "noc_console_inline" })
+        .catch(() => undefined);
     },
-    [handleRevoke],
+    [revokeMutation],
   );
+
+  const status = statusData ?? null;
+  const fetchError = statusQuery.error ?? metricsQuery.error ?? healthQuery.error;
 
   const cells = useMemo(
     () =>
@@ -373,7 +463,7 @@ export default function App() {
         id: "cmd-refresh",
         kind: "action",
         label: "refresh",
-        meta: "Fetch /v1/admin/status, /metrics and Cell metrics now",
+        meta: "Invalidate and refetch /v1/admin/status, /metrics, /healthz and Cell metrics",
         keywords: "reload snapshot telemetry",
         action: refreshNow,
       },
@@ -387,6 +477,14 @@ export default function App() {
             : `Pause live polling (currently ${pollSeconds}s cadence)`,
         keywords: "pause resume live stream polling cadence",
         action: togglePause,
+      },
+      {
+        id: "cmd-environments",
+        kind: "action",
+        label: "switch director environment",
+        meta: describeBaseUrl(baseUrl),
+        keywords: "clusters connections saved environments director base url",
+        action: () => setConnectionOpen(true),
       },
     ];
     if (!status) {
@@ -455,6 +553,7 @@ export default function App() {
     quickDrain,
     quickRevokeEndpoint,
     quickRevokeLease,
+    baseUrl,
   ]);
 
   useEffect(() => {
@@ -569,36 +668,32 @@ export default function App() {
       setAuthError("Enter an admin secret or admin JWT before authenticating.");
       return;
     }
+    let normalized: string;
+    try {
+      normalized = normalizeBaseUrl(baseUrl);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : String(error));
+      return;
+    }
     setAuthenticating(true);
     setAuthError(null);
-    setApiCalls([]);
-    const candidate: AuthCredential = { kind: authKind, value };
-    const client = new DirectorClient(candidate, (call) => {
+    const credential: AuthCredential = { kind: authKind, value };
+    const candidate = new DirectorClient(normalized, credential, (call) => {
       setApiCalls((current) => [call, ...current].slice(0, API_LOG_LIMIT));
     });
     try {
-      await client.status(true);
-      prevStatusRef.current = null;
-      diffStateRef.current = createDiffState();
-      eventIdRef.current = 1;
-      clientRef.current = client;
-      setEvents([]);
-      setStatus(null);
-      setHealth(null);
-      setHistory([]);
-      setSelected(null);
-      setLastSync(null);
-      setFetchError(null);
-      setMetricRows([]);
-      setRawMetrics("");
-      setFilters({ cells: "", routes: "", leases: "" });
-      setActivePanel("cells");
-      setLowerTab("events");
-      setPollSeconds(2);
-      setPaletteOpen(false);
-      setAuth(candidate);
-      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(candidate));
+      await candidate.status();
+      const upserted = upsertEnvironment(environments, normalized);
+      setEnvironments(upserted.environments);
+      saveEnvironments(upserted.environments);
+      saveSelectedBaseUrl(normalized);
+      queryClient.removeQueries({ queryKey: ["director"] });
+      resetConsoleState();
+      setBaseUrl(normalized);
+      setAuth(credential);
+      saveSession({ baseUrl: normalized, kind: authKind, value });
       setAuthInput("");
+      toast.success(`Connected to ${describeBaseUrl(normalized)}`);
     } catch (error) {
       setAuthError(errorText(error));
     } finally {
@@ -607,28 +702,51 @@ export default function App() {
   }
 
   function handleLogout(): void {
-    window.sessionStorage.removeItem(STORAGE_KEY);
-    clientRef.current = null;
-    prevStatusRef.current = null;
-    diffStateRef.current = createDiffState();
+    clearSession();
+    queryClient.removeQueries({ queryKey: ["director"] });
     setAuth(null);
-    setStatus(null);
-    setHealth(null);
-    setHistory([]);
-    setEvents([]);
-    setApiCalls([]);
-    setMetricRows([]);
-    setRawMetrics("");
-    setSelected(null);
-    setLastSync(null);
-    setFetchError(null);
-    setPaletteOpen(false);
-    setToast(null);
+    resetConsoleState();
+  }
+
+  function handleSelectBaseUrl(nextBaseUrl: string): void {
+    if (nextBaseUrl !== baseUrl) {
+      setBaseUrl(nextBaseUrl);
+      setAuthError(null);
+      saveSelectedBaseUrl(nextBaseUrl);
+    }
+  }
+
+  function handleConnectEnvironment(nextBaseUrl: string): void {
+    if (nextBaseUrl === baseUrl && auth) {
+      setConnectionOpen(false);
+      return;
+    }
+    clearSession();
+    queryClient.removeQueries({ queryKey: ["director"] });
+    setBaseUrl(nextBaseUrl);
+    saveSelectedBaseUrl(nextBaseUrl);
+    setAuth(null);
+    resetConsoleState();
+    toast.info(`Switched to ${describeBaseUrl(nextBaseUrl)} · authenticate to continue`);
+  }
+
+  function handleSaveEnvironment(name: string, nextBaseUrl: string): void {
+    const upserted = upsertEnvironment(environments, nextBaseUrl, name);
+    setEnvironments(upserted.environments);
+    saveEnvironments(upserted.environments);
+    toast.success(`Saved environment ${upserted.saved.name}`);
+  }
+
+  function handleDeleteEnvironment(id: string): void {
+    const next = environments.filter((entry) => entry.id !== id);
+    setEnvironments(next);
+    saveEnvironments(next);
   }
 
   if (!auth) {
     return (
       <div className="login-shell">
+        {desktop && <div className="desktop-drag-strip" />}
         <div className="login-grid" />
         <div className="login-card">
           <div className="login-brand">
@@ -645,10 +763,44 @@ export default function App() {
             </div>
           </div>
           <p className="login-copy">
-            Director operator authentication. Credentials stay in this browser session and are
-            sent only to the Director admin API.
+            Connect this console to any fast-relay Director. Credentials stay in this session and
+            are sent only to the selected Director admin API.
           </p>
           <form onSubmit={(event) => void handleLogin(event)} className="login-form">
+            <div>
+              <label className="field-label flex items-center gap-1.5" htmlFor="director-base-url">
+                <Server className="h-3 w-3 text-[#38bdf8]" /> DIRECTOR BASE URL
+              </label>
+              <input
+                id="director-base-url"
+                className="text-input"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="same-origin · or http://127.0.0.1:19480"
+                value={baseUrl}
+                onChange={(event) => setBaseUrl(event.target.value)}
+                disabled={authenticating}
+              />
+              {environments.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {environments.map((environment) => (
+                    <button
+                      key={environment.id}
+                      type="button"
+                      onClick={() => handleSelectBaseUrl(environment.baseUrl)}
+                      className={`rounded-md border px-2 py-1 font-mono text-[8px] tracking-[0.06em] transition-colors ${
+                        environment.baseUrl === baseUrl
+                          ? "border-[#2c5d82] bg-[#10243a] text-[#7dd3fc]"
+                          : "border-[#1e3148] bg-[#0a1320] text-[#7d8da6] hover:border-[#2a4664] hover:text-[#bfe0ff]"
+                      }`}
+                    >
+                      {environment.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="auth-tabs">
               <button
                 type="button"
@@ -685,9 +837,30 @@ export default function App() {
             </button>
           </form>
           <div className="login-footer">
-            <span><i className="status-dot healthy" /> ES256 capability plane</span>
-            <span>DIRECTOR CONSOLE · OPS ROOM</span>
+            <span className="inline-flex items-center gap-1.5">
+              <i className="status-dot healthy" /> ES256 capability plane
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              {desktop ? (
+                <>
+                  <Layers className="h-3 w-3" /> DESKTOP v{desktop.appVersion} · {desktop.platform}
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="h-3 w-3" /> DIRECTOR CONSOLE · OPS ROOM
+                </>
+              )}
+            </span>
           </div>
+          <ConnectionDialog
+            open={connectionOpen}
+            onOpenChange={setConnectionOpen}
+            currentBaseUrl={baseUrl}
+            environments={environments}
+            onConnect={handleConnectEnvironment}
+            onSaveEnvironment={handleSaveEnvironment}
+            onDeleteEnvironment={handleDeleteEnvironment}
+          />
         </div>
       </div>
     );
@@ -696,9 +869,7 @@ export default function App() {
   const sample = history.length > 0 ? history[history.length - 1] : undefined;
   const healthyCells = status ? status.cells.filter((cell) => cell.healthy).length : 0;
   const totalCells = status ? status.cells.length : 0;
-  const totalCapacity = status
-    ? status.cells.reduce((sum, cell) => sum + cell.capacity, 0)
-    : 0;
+  const totalCapacity = status ? status.cells.reduce((sum, cell) => sum + cell.capacity, 0) : 0;
   const activeSplices = sample?.splices ?? 0;
   const throughput = sample?.throughputBps ?? 0;
   const nowUnixMs = status?.server_time_unix_ms ?? Date.now();
@@ -721,11 +892,27 @@ export default function App() {
         </div>
         <div className="topbar-center">
           <span className="link-pill">
-            <i className="status-dot healthy" />
+            <i className={`status-dot ${fetchError ? "unhealthy" : "healthy"}`} />
             DIRECTOR LINK
           </span>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                className="connection-pill"
+                onClick={() => setConnectionOpen(true)}
+                aria-label="Director connection environments"
+              >
+                <Server className="h-3 w-3 shrink-0 text-[#38bdf8]" />
+                <span className="max-w-[190px] truncate">{describeBaseUrl(baseUrl)}</span>
+                <ChevronDown className="h-3 w-3 shrink-0 text-[#5f7692]" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">
+              Switch clusters, save Director Base URLs, or connect to a remote control plane.
+            </TooltipContent>
+          </Tooltip>
           <span className="mono-meta">
-            {health?.role ?? status?.role ?? "director"} · v{health?.version ?? status?.version ?? "—"} · {window.location.host}
+            {health?.role ?? status?.role ?? "director"} · v{health?.version ?? status?.version ?? "—"}
           </span>
         </div>
         <div className="topbar-actions">
@@ -734,6 +921,7 @@ export default function App() {
             onClick={() => setPaletteOpen(true)}
             aria-label="Open command palette"
           >
+            <Command className="h-3 w-3" />
             <kbd>⌘K</kbd>
             <span>COMMANDS</span>
           </button>
@@ -754,29 +942,35 @@ export default function App() {
               PAUSE
             </button>
           </div>
-          <button
-            className="refresh-button"
-            onClick={refreshNow}
-            aria-label="Refresh now"
-          >
-            ⟳
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button className="refresh-button" onClick={refreshNow} aria-label="Refresh now">
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">Invalidate cached queries and refetch all telemetry now</TooltipContent>
+          </Tooltip>
           <div className="operator-pill">
-            <span className="operator-kind">{auth.kind === "secret" ? "ADMIN SECRET" : "ADMIN JWT"}</span>
-            <span className="operator-role"><i className="status-dot healthy" /> OPERATOR</span>
+            <span className="operator-kind">
+              {auth.kind === "secret" ? "ADMIN SECRET" : "ADMIN JWT"}
+            </span>
+            <span className="operator-role">
+              <i className="status-dot healthy" /> OPERATOR
+            </span>
           </div>
           <button className="logout-button" onClick={handleLogout}>
+            <LogOut className="h-3 w-3" />
             EXIT
           </button>
         </div>
       </header>
 
-      <div className={`workspace ${selected ? "inspector-open" : ""}`}>
+      <div className="workspace">
         <main className="main-column">
           {fetchError && (
             <div className="error-banner">
               <span className="error-tag">TELEMETRY DEGRADED</span>
-              <span>{fetchError}</span>
+              <span>{errorText(fetchError)}</span>
             </div>
           )}
 
@@ -784,7 +978,7 @@ export default function App() {
             <div className="kpi-card accent-emerald">
               <div className="kpi-top">
                 <span className="micro-label">ACTIVE SPLICES</span>
-                <span className="kpi-glyph">⇄</span>
+                <ArrowDownUp className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(activeSplices)}</div>
               <div className="kpi-sub">
@@ -794,7 +988,7 @@ export default function App() {
             <div className="kpi-card accent-cyan">
               <div className="kpi-top">
                 <span className="micro-label">RELAY THROUGHPUT</span>
-                <span className="kpi-glyph">↯</span>
+                <Gauge className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatBytesRate(throughput)}</div>
               <div className="kpi-sub">total {formatCompact(sample?.bytesTotal ?? 0)} B relayed</div>
@@ -802,7 +996,7 @@ export default function App() {
             <div className="kpi-card accent-indigo">
               <div className="kpi-top">
                 <span className="micro-label">ACTIVE LEASES</span>
-                <span className="kpi-glyph">◇</span>
+                <KeyRound className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(status?.active_leases ?? 0)}</div>
               <div className="kpi-sub">short-TTL ES256 grants</div>
@@ -810,7 +1004,7 @@ export default function App() {
             <div className="kpi-card accent-emerald">
               <div className="kpi-top">
                 <span className="micro-label">CELLS ONLINE</span>
-                <span className="kpi-glyph">▣</span>
+                <Boxes className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">
                 {healthyCells}
@@ -821,7 +1015,7 @@ export default function App() {
             <div className="kpi-card accent-sky">
               <div className="kpi-top">
                 <span className="micro-label">ROUTES / CONTROLS</span>
-                <span className="kpi-glyph">◎</span>
+                <Network className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(status?.routes.length ?? 0)}</div>
               <div className="kpi-sub">{formatCount(sample?.controls ?? 0)} host control links</div>
@@ -829,7 +1023,7 @@ export default function App() {
             <div className="kpi-card accent-rose">
               <div className="kpi-top">
                 <span className="micro-label">REVOCATIONS</span>
-                <span className="kpi-glyph">⊘</span>
+                <Ban className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(status?.revocations_total ?? 0)}</div>
               <div className="kpi-sub">
@@ -901,13 +1095,24 @@ export default function App() {
         </main>
 
         {selected && status && (
-          <Inspector
-            status={status}
-            selection={selected}
-            onClose={() => setSelected(null)}
-            onDrain={handleDrain}
-            onRevoke={handleRevoke}
-          />
+          <Sheet
+            open={selected !== null}
+            onOpenChange={(open) => {
+              if (!open) {
+                setSelected(null);
+              }
+            }}
+          >
+            <SheetContent side="right" title="Node Inspector" className="inspector-sheet-content">
+              <Inspector
+                status={status}
+                selection={selected}
+                onClose={() => setSelected(null)}
+                onDrain={handleDrain}
+                onRevoke={handleRevoke}
+              />
+            </SheetContent>
+          </Sheet>
         )}
       </div>
 
@@ -936,12 +1141,15 @@ export default function App() {
         />
       )}
 
-      {toast && (
-        <div className={`toast ${toast.kind}`} role="status">
-          <span className="toast-dot" />
-          <span>{toast.text}</span>
-        </div>
-      )}
+      <ConnectionDialog
+        open={connectionOpen}
+        onOpenChange={setConnectionOpen}
+        currentBaseUrl={baseUrl}
+        environments={environments}
+        onConnect={handleConnectEnvironment}
+        onSaveEnvironment={handleSaveEnvironment}
+        onDeleteEnvironment={handleDeleteEnvironment}
+      />
     </div>
   );
 }

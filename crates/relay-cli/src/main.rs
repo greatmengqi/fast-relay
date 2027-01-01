@@ -154,6 +154,17 @@ struct ServeArgs {
     /// Per-IP burst limit.
     #[arg(long)]
     rate_limit_per_ip_burst: Option<u32>,
+    /// Explicit CORS origin allowed to call the Director API from a browser.
+    /// May be repeated or comma-separated; wildcard '*' is rejected.
+    #[arg(
+        long = "cors-origin",
+        env = "FAST_RELAY_CORS_ORIGIN",
+        value_delimiter = ','
+    )]
+    cors_origin: Vec<String>,
+    /// Serve a prebuilt console-web `dist` directory at `/ui` (and redirect `/` to `/ui`).
+    #[arg(long = "ui-dir", env = "FAST_RELAY_UI_DIR")]
+    ui_dir: Option<PathBuf>,
     /// Optional TOML config file (CLI flags override file values).
     #[arg(long)]
     config: Option<PathBuf>,
@@ -189,6 +200,8 @@ struct FileConfig {
     max_request_body_bytes: Option<usize>,
     request_timeout_ms: Option<u64>,
     control_idle_timeout_ms: Option<u64>,
+    cors_origin: Option<String>,
+    ui_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -460,6 +473,17 @@ fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Res
     if let Some(value) = args.rate_limit_per_ip_burst {
         config.rate_limit_per_ip_burst = value;
     }
+    if !args.cors_origin.is_empty() {
+        config.cors_origins = args
+            .cors_origin
+            .into_iter()
+            .map(|origin| origin.trim().to_owned())
+            .filter(|origin| !origin.is_empty())
+            .collect();
+    }
+    if let Some(ui_dir) = args.ui_dir {
+        config.ui_dir = Some(ui_dir);
+    }
     Ok(config)
 }
 
@@ -538,6 +562,16 @@ fn apply_file_config(config: &mut ServerConfig, file: FileConfig) -> Result<()> 
     }
     if let Some(control_idle_timeout_ms) = file.control_idle_timeout_ms {
         config.control_idle_timeout_ms = control_idle_timeout_ms;
+    }
+    if let Some(cors_origin) = file.cors_origin {
+        config.cors_origins = cors_origin
+            .split(',')
+            .map(|origin| origin.trim().to_owned())
+            .filter(|origin| !origin.is_empty())
+            .collect();
+    }
+    if let Some(ui_dir) = file.ui_dir {
+        config.ui_dir = Some(ui_dir);
     }
     Ok(())
 }

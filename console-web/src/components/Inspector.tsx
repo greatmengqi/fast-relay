@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { X } from "lucide-react";
 import type {
   AdminStatusResponse,
   CellView,
@@ -167,8 +168,8 @@ export function Inspector({
           <div className="micro-label accent-cyan">NODE INSPECTOR</div>
           <div className="inspector-title">{title}</div>
         </div>
-        <button className="icon-button" onClick={onClose} aria-label="Close inspector">
-          ✕
+        <button className="icon-button flex items-center justify-center" onClick={onClose} aria-label="Close inspector">
+          <X className="h-3.5 w-3.5" />
         </button>
       </div>
 
