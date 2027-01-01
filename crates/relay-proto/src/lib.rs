@@ -11,6 +11,7 @@ pub mod hex;
 pub mod ids;
 pub mod mux;
 pub mod protocol;
+pub mod ts_export;
 
 pub use claims::{CapabilityClaims, TOKEN_ISSUER, TokenScope};
 pub use e2ee::{
@@ -22,10 +23,11 @@ pub use mux::{MuxFrame, ResetCode};
 pub use protocol::{
     AdminStatusResponse, CellDrainRequest, CellDrainResponse, CellRevokeRequest,
     CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse, ErrorResponse,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, LeaseGrant, LeaseVerifyRequest,
-    LeaseVerifyResponse, PROTOCOL_VERSION, ResolveRequest, ResolveResponse, RevokeRequest,
-    RevokeResponse, RouteView, close_codes,
+    HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView, LeaseGrant,
+    LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, PROTOCOL_VERSION, ResolveRequest,
+    ResolveResponse, RevokeRequest, RevokeResponse, RouteView, close_codes,
 };
+pub use ts_export::{GENERATED_HEADER, TsExportError, export_typescript};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

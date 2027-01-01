@@ -36,6 +36,7 @@ use crate::error::CoreError;
 use crate::metrics::{Metrics, TrafficObserver, TrafficSnapshot};
 use crate::rate_limit::{RateLimitState, rate_limit_middleware};
 use crate::tls::{ClientAddr, RelayListener, init_crypto_provider, load_tls_acceptor};
+use crate::ui::ui_routes;
 
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -293,6 +294,7 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
 
     let metrics_for_handler = metrics.clone();
     let app = Router::new()
+        .merge(ui_routes())
         .merge(director_api_routes().with_state(director.clone()))
         .merge(cell_api_routes().with_state(cell.clone()))
         .route(
@@ -368,6 +370,7 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
     });
 
     let app = Router::new()
+        .merge(ui_routes())
         .merge(director_api_routes())
         .route("/healthz", get(director_health))
         .route("/metrics", get(director_metrics))

@@ -20,6 +20,15 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
   Cell 对流与多路复用帧仍然完全无感知。
 - **能力安全**：ES256（P-256）JWT 绑定单个 scope 和单个 endpoint；短期 lease 绑定
   单个 Cell；支持实时吊销、drain 与配额限制。
+- **运维级 Director 控制台**：内嵌深色 NOC 控制台（`/` 重定向到 `/ui`），包含实时可
+  交互 SVG 拓扑（`Director → Cells → Endpoints → Active Splices`）、KPI 指标条、
+  高密度 Cells / Routes / Active Leases 表格（支持 `/` 过滤与行内 `DRAIN`/`REVOKE`）、
+  带两步确认与实时结果卡片的右侧 Node Inspector、毫秒级 diff 的 Live Event Feed、
+  Prometheus 趋势/解析指标/原始文本视图、Admin API Playground，以及 `⌘K` 模糊命令
+  面板与键盘快捷键。
+- **类型化协议绑定**：通过 `ts-rs` v11 将 Director/协议 DTO 导出到
+  `web/src/generated/`（`fast-relay generate-ts --out web/src/generated`）；测试套件
+  包含生成绑定漂移检查与内嵌 UI/代理集成测试。
 - **边界加固**：认证前的 `governor` 全局限流与按 IP 限流、HTTP 请求体大小与请求
   超时限制、WebSocket 帧大小上限、host Control 空闲超时自动清理，以及可选的基于
   rustls 的原生 TLS（HTTPS + WSS）。
@@ -43,7 +52,12 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
 | `relay-store` | `crates/relay-store` | `RelayStore` trait 与 SQLite 实现，带迁移（Cell、Cell endpoint、粘性路由、lease、吊销记录）。 |
 | `relay-core` | `crates/relay-core` | Director 控制面、Cell 数据面、ES256 签发与 JWKS 校验、指标，以及 combined/director/cell 启动逻辑。 |
 | `relay-sdk` | `crates/relay-sdk` | `HostAgent`、`ClientDialer`、`MuxSession`/`MuxStream`/`MuxTunnel`、Noise XX（`snow`）记录层与持久 host 身份/公钥固定、自动重连退避、WebSocket TLS/自定义 CA 配置。 |
-| `relay-cli` | `crates/relay-cli` | `fast-relay` 二进制：`serve`、`status`、`revoke`、`cell drain`、`token issue`、`expose`、`dial`。 |
+| `relay-cli` | `crates/relay-cli` | `fast-relay` 二进制：`serve`、`status`、`revoke`、`cell drain`、`token issue`、`expose`、`dial`、`generate-ts`。 |
+
+Director 控制台源码位于 `web/`（React 18 + Vite 5 + TypeScript），构建产物签入
+`web/dist/` 并通过 `include_bytes!` 内嵌进二进制，因此纯 Rust 构建和测试无需
+Node.js；修改前端后请运行 `npm --prefix web run build`（或 `just ui-build`）同步
+产物。
 
 ## 快速开始（单进程 combined 模式）
 
@@ -132,6 +146,42 @@ fast-relay --director http://127.0.0.1:9000 --admin-token "$ADMIN_TOKEN" \
 
 当服务通过 `--admin-secret` / `FAST_RELAY_ADMIN_SECRET` 启动时，管理接口也接受
 `x-fast-relay-admin-secret` 请求头。
+
+### Director 控制台 UI
+
+二进制内嵌 Director 控制台，在 `/ui` 提供服务（访问 `/` 会重定向到 `/ui`）。可使
+用管理密钥（`x-fast-relay-admin-secret`）或管理 JWT 登录；凭据仅保存在当前标签页的
+浏览器 `sessionStorage` 中。
+
+控制台延续深色 obsidian NOC 交互：顶部 KPI 指标条与可交互拓扑下方是三列高密度表格
+（Cells、Routes、Active Leases），每列支持 `/` 过滤与行内 `DRAIN` / `REVOKE`。
+点击任意表格行会同步高亮对应拓扑节点并打开右侧 Node Inspector；Drain / Revoke 采用
+两步确认并展示实时 API 结果卡片。底部工作台可在三个标签间切换：
+
+1. **Live Event Feed**：对比每次 `/v1/admin/status` 快照，流式展示毫秒时间戳的变化
+   （`CELL ONLINE`、`HEARTBEAT`、`ROUTE ADD`、`LEASE ISSUED`、`LEASE REVOKED`、
+   `API DRAIN`、`API REVOKE` 等），支持过滤与清空。
+2. **Prometheus Trends**：保留 6 张滑动趋势图，并新增解析后的指标明细表与原始
+   `/metrics` 文本视图。
+3. **Admin API Playground**：记录最近发出的真实管理请求及 JSON 请求/响应体，便于排查
+   与复制。
+
+`⌘K` / `Ctrl+K` 打开模糊命令面板，可搜索 Cell、Endpoint、Lease 以及操作
+（`drain <cell>`、`revoke <lease|endpoint>`、`refresh`、`toggle pause`）；`j`/`k`
+移动选择，`d` 执行 drain，`r` 执行 revoke，`/` 聚焦过滤，`Esc` 关闭。分离模式下，
+控制台通过仅限管理员的代理 `GET /v1/admin/cells/{cell_id}/metrics` 将 Director
+`/metrics` 与各 Cell 指标聚合展示。
+
+前端源码与生成绑定：
+
+```sh
+# 重新生成 ts-rs v11 TypeScript 绑定（签入在 web/src/generated/）。
+fast-relay generate-ts --out web/src/generated   # 或：just generate-ts
+
+# 重新构建签入的 web/dist/ 内嵌产物。
+npm --prefix web ci
+npm --prefix web run build                       # 或：just ui-build
+```
 
 ## Director + Cell 分离部署
 
@@ -230,6 +280,7 @@ control_idle_timeout_ms = 75000
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>]` | 使用 `<data-dir>/signing-key.pem` 签发 ES256 能力令牌。 |
 | `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>] [--identity-key <path>] [--ca-cert <pem>]` | 运行 `HostAgent`：Control 连接 + E2EE splice host；同时接受 `mux_v1` 与 `raw` 客户端。持久化 host Noise 身份（默认 `<data-dir>/host-identity.key`），并在 stdout 打印 64 位 hex 公钥。 |
 | `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>] [--host-pubkey <hex>] [--ca-cert <pem>]` | 本地 TCP 监听器；默认 `mux` 让本地连接共享一条按需建立的 splice，`raw` 则每条连接单独 resolve 并拨号。`--host-pubkey` 固定 host Noise 身份；`--ca-cert` 信任 HTTPS/WSS 的私有根 CA。 |
+| `fast-relay generate-ts --out <dir>` | 使用 `ts-rs` v11 将所有 Director/协议 TypeScript 类型导出到 `<dir>`（包含生成文件头与 `index.ts`）。 |
 
 所有输出 JSON 的命令都会将格式化 JSON 打印到 stdout；遇到 API 错误时以非零退出码
 和诊断信息失败。
@@ -302,17 +353,28 @@ cargo deny check advisories bans licenses sources
     与 drain 均只按 `role="combined"` 计数一次，`/metrics` 为合法 Prometheus 文本并
     含直方图 bucket/sum/count；`RunningServer::shutdown` 能及时取消活跃 control/splice
     任务且不挂起。
+18. `director_ui`（`crates/relay-core/tests/director_ui.rs`）：内嵌 `/ui` 控制台资源
+    正常返回、`/` 重定向到 `/ui`，正式融合控制台标题与功能存在；仅管理员可访问的
+    跨 Cell 指标代理返回 Prometheus 文本（未认证 `401`、未知 Cell `404`）。
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` 与 `cli_expose_dial_smoke.rs` 还会执行编译
 生成的 `fast-relay` 二进制，覆盖 `serve`、`token issue`、`status`、`revoke`、
 `cell drain`、`expose` 和 `dial`。
 
+`crates/relay-proto/tests/generated_ts_drift.rs` 会校验签入的 `web/src/generated/`
+与 `export_typescript` 输出完全一致。修改前端后应通过 `npm --prefix web run build`，
+CI 的 `web` job 也会重新构建控制台并检查签入的 `web/dist/` 与源码构建结果一致。
+
 ## 协议与 API 接口
 
 - HTTP（Director）：`POST /v1/cells/heartbeat`、`POST /v1/resolve`、
   `GET /v1/admin/status`、`POST /v1/admin/revoke`、
-  `POST /v1/admin/cells/{cell_id}/drain`、`GET /v1/jwks.json`、`GET /healthz`、
-  `GET /metrics`、`POST /v1/internal/leases/verify`（内部密钥）。
+  `POST /v1/admin/cells/{cell_id}/drain`、
+  `GET /v1/admin/cells/{cell_id}/metrics`（仅管理员可用的跨 Cell 指标代理）、
+  `GET /v1/jwks.json`、`GET /healthz`、`GET /metrics`、
+  `POST /v1/internal/leases/verify`（内部密钥）。
+- 内嵌 Director 控制台：`GET /` 重定向到 `/ui`；`GET /ui`、
+  `GET /ui/assets/app.js`、`GET /ui/assets/app.css` 提供构建后的控制台资源。
 - WebSocket（Cell）：`GET /v1/control?endpoint=...`（host 控制连接）、
   `GET /v1/splice?splice_id=...`（拨号方）、`GET /v1/splice/host?splice_id=...&endpoint=...`
   （host 加入）、`POST /v1/internal/revoke`、`POST /v1/internal/drain`。

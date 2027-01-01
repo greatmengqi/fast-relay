@@ -7,6 +7,7 @@
 
 use crate::{ProtoError, hex};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Version of the E2EE handshake and record format.
 pub const E2EE_VERSION: u8 = 1;
@@ -16,7 +17,7 @@ pub const X25519_PUBLIC_KEY_BYTES: usize = 32;
 pub const NOISE_CIPHERSUITE: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 
 /// Data-plane framing mode negotiated during the E2EE handshake.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HandshakeMode {
     /// Single-stream secure stream.
@@ -79,7 +80,7 @@ fn append_len_prefixed(out: &mut Vec<u8>, value: &str) {
 }
 
 /// Plaintext handshake frames exchanged over a splice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HandshakeFrame {
     /// Dialer → host: Noise XX message 1.

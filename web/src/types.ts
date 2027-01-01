@@ -1,0 +1,8 @@
+export type Selection =
+  | { kind: "cell"; id: string }
+  | { kind: "endpoint"; id: string }
+  | { kind: "lease"; id: string };
+
+export type TablePanel = "cells" | "routes" | "leases";
+export type LowerTab = "events" | "metrics" | "api";
+export type MetricsView = "trends" | "parsed" | "raw";

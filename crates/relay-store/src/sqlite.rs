@@ -724,6 +724,20 @@ impl RelayStore for SqliteStore {
         }))
     }
 
+    fn list_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, Vec<LeaseRecord>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT * FROM leases
+                 WHERE revoked_at_ms IS NULL AND expires_at_ms > ?
+                 ORDER BY issued_at_ms ASC",
+            )
+            .bind(to_i64(now_ms))
+            .fetch_all(&self.pool)
+            .await?;
+            rows.iter().map(row_to_lease).collect()
+        })
+    }
+
     fn count_revocations(&self) -> StoreFuture<'_, u64> {
         Box::pin(async move {
             let row = sqlx::query("SELECT COUNT(*) AS count FROM revocations")

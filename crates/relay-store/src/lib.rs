@@ -134,6 +134,9 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Runs a WAL checkpoint in the requested mode.
     fn checkpoint_wal(&self, mode: WalCheckpointMode) -> StoreFuture<'_, ()>;
 
+    /// Lists leases that are neither revoked nor expired, oldest first.
+    fn list_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, Vec<LeaseRecord>>;
+
     /// Counts revocation log entries.
     fn count_revocations(&self) -> StoreFuture<'_, u64>;
 }

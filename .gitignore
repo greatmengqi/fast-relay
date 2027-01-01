@@ -6,3 +6,6 @@
 *.sqlite-shm
 *.sqlite-wal
 .env
+
+# Frontend dependency tree
+web/node_modules/

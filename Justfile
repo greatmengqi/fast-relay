@@ -28,6 +28,18 @@ check-everything: fmt-check check test-no-run clippy
 
 ci: check-everything test
 
+generate-ts:
+    cargo run -p relay-cli --bin fast-relay -- generate-ts --out web/src/generated
+
+ui-install:
+    npm --prefix web install
+
+ui-build:
+    npm --prefix web run build
+
+ui-dev:
+    npm --prefix web run dev
+
 pre-pr-check BASE="origin/main":
     bash scripts/git/pre-pr-check.sh {{BASE}}
 
