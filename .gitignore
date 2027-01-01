@@ -1,0 +1,8 @@
+/target
+/.fast-relay
+**/*.rs.bk
+.DS_Store
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env

@@ -1,0 +1,23 @@
+//! fast-relay SDK: host and dialer building blocks for zero-inbound, E2EE blind
+//! relay splices.
+//!
+//! * [`HostAgent`] maintains an outbound Control WebSocket to a Cell and bridges
+//!   `OpenSplice` leases to a local TCP target.
+//! * [`ClientDialer`] resolves an endpoint through the Director, connects to the
+//!   assigned Cell and returns a [`SecureStream`] carrying E2EE records.
+//! * The [`e2ee`] module holds the X25519 + HKDF-SHA256 + ChaCha20-Poly1305
+//!   record layer; the Cell never holds any of these keys.
+
+pub mod client;
+pub mod e2ee;
+pub mod error;
+pub mod host;
+pub mod transport;
+
+pub use client::{ClientConfig, ClientDialer};
+pub use e2ee::{E2eeRole, E2eeSession, EphemeralKey};
+pub use error::SdkError;
+pub use host::{HostAgent, HostConfig, HostHandle, HostRegistration};
+pub use transport::{
+    SecureReceiver, SecureSender, SecureStream, bridge_secure_tcp, init_crypto_provider,
+};

@@ -1,0 +1,348 @@
+[English](./architecture.md) | 简体中文
+
+# fast-relay 架构
+
+本文档描述 V1 MVP 设计：组件、线协议流程、数据模型、状态机与安全边界。代码是唯一
+事实来源；文件引用均指向具体实现。
+
+## 1. 角色与拓扑
+
+`fast-relay` 有两个逻辑角色：
+
+- **Director**（控制面）：持有 ES256 签名密钥，签发短期 lease 令牌，通过心跳跟踪
+  Cell，计算粘性的 endpoint -> Cell 路由，暴露管理 API（`status`、`revoke`、`drain`）
+  与 JWKS，并向 Cell 推送 revoke/drain 通知。
+- **Cell**（数据面）：终止 host Control WebSocket，接收 dialer WebSocket splice，
+  向 Director 校验 lease，执行配额，并在 dialer 与 host 之间盲转发加密帧。它还实时
+  应用 revoke/drain 取消信号。
+
+单个进程可以同时运行两个角色（`--role combined`），也可以分开部署（`--role director`、
+`--role cell`）。分离模式下，Cell 使用共享 `internal_secret` 向 Director 认证，并使用
+Director 的 JWKS 校验能力令牌。
+
+### combined 模式
+
+```mermaid
+flowchart LR
+    subgraph Host network (zero inbound)
+        Host[HostAgent] -->|出站 TCP 目标| Target[(本地 TCP 服务)]
+    end
+    Client[Clients / ClientDialer] -->|HTTP resolve| Director
+    Client -->|WS splice + E2EE 记录| Cell
+    Host -->|出站 WS Control| Cell
+    subgraph fast-relay combined process
+        Director[Director API<br/>jwks, resolve, admin]
+        Cell[Cell<br/>control, splice relay, quota]
+        Store[(SQLite<br/>cells, routes, leases, revocations)]
+        Director <--> Store
+        Director -->|内部 HTTP 推送<br/>revoke / drain| Cell
+        Cell -->|内部 lease 校验| Director
+    end
+```
+
+### 分离模式
+
+```mermaid
+flowchart LR
+    Host[HostAgent] -->|WS Control + host splice| C1[Cell 1]
+    Host -.->|同时注册在| C2[Cell 2]
+    Client[ClientDialer] -->|POST /v1/resolve| D[Director]
+    Client -->|WS splice| C2
+    D -->|内部 HTTP revoke/drain| C1
+    D -->|内部 HTTP revoke/drain| C2
+    C1 -->|HTTP 心跳| D
+    C2 -->|HTTP 心跳| D
+    C1 -->|POST /v1/internal/leases/verify| D
+    C2 -->|POST /v1/internal/leases/verify| D
+    D --- Store[(SQLite)]
+```
+
+## 2. Crate 映射
+
+| Crate | 关键模块 | 说明 |
+| --- | --- | --- |
+| `relay-proto` | `protocol.rs`、`claims.rs`、`e2ee.rs`、`ids.rs`、`hex.rs` | 纯数据类型、校验与常量；不依赖异步运行时或存储。 |
+| `relay-store` | `lib.rs`（`RelayStore` trait）、`sqlite.rs`、`models.rs`、`migrations/0001_init.sql` | 使用 boxed future 的 object-safe 异步 trait；SQLite 通过 `sqlx` 实现。 |
+| `relay-core` | `config.rs`、`auth.rs`、`director.rs`、`cell.rs`、`server.rs`、`metrics.rs`、`tls.rs`、`error.rs` | `start_combined`/`start_director`/`start_cell` 返回 `RunningServer`，包含绑定地址、状态句柄、流量快照与优雅关闭能力。 |
+| `relay-sdk` | `e2ee.rs`、`transport.rs`、`host.rs`、`client.rs` | Host 代理、客户端拨号器、E2EE 会话/记录层、WebSocket TLS 配置。不依赖 `relay-core`。 |
+| `relay-cli` | `src/main.rs` | `clap` CLI、TOML 配置加载、管理 HTTP 辅助函数、`expose`/`dial` 进程。 |
+
+依赖方向：`relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`；
+`relay-sdk` 仅依赖 `relay-proto`，`relay-core` 在测试中使用 `relay-sdk`
+（dev-dependency），从而保持核心服务端与 SDK 客户端解耦。
+
+## 3. 能力与权限模型
+
+令牌是由 Director authority 签名的 ES256 JWT（`iss = "fast-relay"`）。claims 包含
+`sub`、`iat`、`exp`（秒）、`jti`、`scope`、可选的 `endpoint` 与可选的 `cell_id`。
+
+| Scope | 签发对象 | 接受方 | 约束 |
+| --- | --- | --- | --- |
+| `client_connect` | 客户端 / dialer | `POST /v1/resolve` | 必须绑定所请求的 endpoint。 |
+| `host_control` | Host 代理 | Control WS、`/v1/splice/host` | 必须绑定 Control/splice 对应的 endpoint。 |
+| `lease_splice` | 仅由 Director `/v1/resolve` 签发 | Cell `/v1/splice` | 短期 TTL（默认 30 秒），`jti = lease_id`，绑定 endpoint 与 cell。不被 resolve/control/admin 接受。 |
+| `admin` | 运维人员 | `/v1/admin/status`、`/v1/admin/revoke`、`/v1/admin/cells/{id}/drain` | 配置后也可使用 `x-fast-relay-admin-secret` 请求头。 |
+
+每个令牌都会校验算法（ES256）、issuer、过期时间与签名。combined 模式下的 Cell 使用
+进程内 authority 本地校验；独立 Cell 从 Director 拉取并缓存 `/v1/jwks.json`
+（`JwksVerifier`）。scope 错误返回 `403`，过期/签名无效返回 `401`，endpoint/cell
+不匹配返回 `403`。
+
+Lease 持久化在 `leases` 表（`lease_id`、endpoint、cell、subject、路由 epoch、签发/
+过期时间戳、可选吊销时间戳）。Cell 创建 splice 前会向 Director 调用
+`POST /v1/internal/leases/verify`，拒绝已吊销、已过期、endpoint 不匹配或 cell 不匹配的
+lease。这样即使 Cell 重启，吊销仍然持久有效；同步推送则负责实时踢出在途 splice。
+
+## 4. 控制面流程
+
+### 4.1 Host 注册（Control WebSocket）
+
+```mermaid
+sequenceDiagram
+    participant H as HostAgent
+    participant C as Cell
+    H->>C: GET /v1/control?endpoint=echo@dev (Bearer host_control token)
+    C->>C: 校验令牌、scope、endpoint；draining 时拒绝
+    H->>C: Text JSON ControlMessage::Hello{protocol_version, endpoint_id}
+    C->>C: 注册 endpoint（新连接取代旧连接）
+    C-->>H: Text JSON ControlMessage::HelloAck{cell_id, endpoint_id, heartbeat_interval_ms}
+    loop 保活
+        H->>C: WebSocket Ping
+    end
+    C-->>H: Text JSON ControlMessage::OpenSplice{splice_id, endpoint_id, lease_id, expires_at_unix_ms}
+    C-->>H: Text JSON ControlMessage::Revoke{...} (管理端 revoke 时)
+```
+
+在 combined 模式下，endpoint 注册会通过 `sync_routes_if_shared` 立即同步路由；一个
+`tokio::sync::Mutex`（`CellState::route_sync`）将 endpoint 快照与路由同步串行化，
+确保陈旧心跳永远不会移除刚注册的路由。在分离模式下，Cell 在周期性 HTTP 心跳中上报
+当前 endpoint 列表，Director 的 `upsert_cell_heartbeat` 在事务中更新 `cell_endpoints`
+与路由。
+
+### 4.2 心跳与不健康 Cell
+
+- combined 模式：进程内循环调用 `store.upsert_cell_heartbeat`，上报本地 Cell 的
+  endpoint、活跃 splice 数量与 draining 标志。
+- 分离模式：每个 Cell 携带内部密钥调用 `POST /v1/cells/heartbeat`；Director 保存
+  心跳并返回 `HeartbeatResponse{draining}`，使存储在服务端请求的 drain 能被 Cell 循环
+  感知并执行。
+- Director 的 reaper 循环会定期调用 `reap_unhealthy_cells`；当
+  `last_heartbeat_ms < now - cell_timeout_ms` 时，Cell 被标记为不健康并移除其路由。
+  `resolve` 也会检查 `last_heartbeat_ms >= now - timeout`。
+- 路由是粘性的：只要现有主 Cell 健康且未 draining，`sync_cell_routes` 就保持该主
+  Cell；当主 Cell 不再合格时切换（并递增路由 `epoch`）。`resolve_route` 会在所有
+  声明了该 endpoint 的健康非 draining Cell 中选择活跃 splice 最少的一个（数量相同
+  时按 cell id 排序）。
+
+### 4.3 Resolve 与 lease 签发
+
+```mermaid
+sequenceDiagram
+    participant D as ClientDialer
+    participant Dir as Director
+    participant C as Cell
+    participant H as HostAgent
+    D->>Dir: POST /v1/resolve {endpoint_id} (Bearer client_connect)
+    Dir->>Dir: 校验令牌/scope/endpoint；选择路由/Cell；插入 lease
+    Dir-->>D: ResolveResponse{cell_id, cell_url, lease_id, lease_token, expires_at, epoch}
+    D->>C: WS /v1/splice?splice_id=<client-chosen> (Bearer lease_token)
+    C->>Dir: POST /v1/internal/leases/verify {lease_id, endpoint_id, cell_id}
+    Dir-->>C: {valid: true}
+    C->>C: 检查 draining、endpoint 在线、配额与容量；创建 pending splice
+    C-->>H: Control OpenSplice{splice_id, endpoint_id, lease_id, expires_at}
+    H->>C: WS /v1/splice/host?splice_id=...&endpoint=... (Bearer host_control)
+    C->>C: 加入 pending splice -> active；代理帧
+```
+
+拨号方选择 `splice_id`（`splice_<random>`）并作为查询参数传递，从而双方都能将 E2EE
+握手绑定到同一个 splice，而无需 Cell 向加密流中注入任何内容。如果自定义客户端省略了
+`splice_id`，Cell 会生成一个；SDK 始终会携带它。重复的活跃 splice id 会以
+`409 splice_exists` 拒绝。
+
+当当前没有任何健康且非 draining 的 Cell 声明该 endpoint 时，`/v1/resolve` 返回
+`404 endpoint_offline`。配额/容量限制在 Cell 创建 splice 时执行：每 endpoint 的
+`max_splices_per_endpoint` 与 Cell 级 `capacity` 都会在向 host 发出任何 `OpenSplice`
+之前返回 `429`（`quota_exceeded` / `capacity_exceeded`）。Pending 状态的 splice 也计入
+这两项配额。
+
+## 5. 数据面与 E2EE
+
+### 5.1 Splice 生命周期
+
+Cell 上的状态：
+
+1. **Pending（待加入）**：通过 lease 校验、配额检查并已向 host Control 通道下发
+   `OpenSplice` 后，被插入 `pending` 与 `active` 映射。
+2. **Active（活跃）**：host 加入 `/v1/splice/host`；Cell 将两条 WebSocket 配对并启动
+   两个转发方向。Cell 将每个转发的二进制帧记录到 `TrafficObserver`，并递增字节/
+   splice 指标。
+3. **Closed（已关闭）**：任一侧关闭、转发出错、host 加入超时（`4408 host_timeout`）、
+   host 始终未加入/endpoint 离线（`4404`），或应用了取消信号。
+
+取消信号使用每个 splice 一个 `watch::channel<SpliceCancel>`：
+
+| 取消类型 | 触发条件 | 发送给双方的关闭码 |
+| --- | --- | --- |
+| `Revoked` | 管理端 revoke 经 `/v1/internal/revoke` 推送到 Cell，或由 `cancel_matching` 匹配 | `4001` |
+| `Drained` | Cell 上 drain deadline 到期，或心跳响应中的 draining 按需取消 splice | `4002` |
+| `HostGone` | host Control 连接注销 endpoint | `4404` |
+
+两个转发方向都会同时监听取消 watch、对端停止信号与入站帧。退出时，每个方向都会发送
+携带选定关闭码的 WebSocket Close 帧并关闭其 sink；另一半通过 `stop_tx` 收到信号，从而
+让双向连接都能及时终止。清理阶段会从 `active` 与 `pending` 中移除该 splice，释放配额。
+
+只有二进制帧会被转发。splice WebSocket 上的文本帧属于协议错误（`4400`）。Cell 从不
+解析或解密 splice 二进制帧。
+
+### 5.2 E2EE 握手与记录层
+
+实现位于 `crates/relay-sdk/src/e2ee.rs` 与 `transport.rs`。
+
+1. 客户端生成临时 X25519 密钥对，并发送一个二进制帧，内容为 JSON
+   `HandshakeFrame::ClientHello{version: 1, splice_id, public_key}`（32 字节公钥的
+   hex 编码）。
+2. Host 收到后校验版本以及 `splice_id` 是否与 `OpenSplice` 匹配，生成自己的临时
+   X25519 密钥对，派生会话，然后以 `HandshakeFrame::ServerHello` 回复。
+3. 双方计算：
+   - `shared = X25519(ephemeral_secret, peer_public)`；拒绝非贡献性（低阶）共享密钥。
+   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id)`
+   - `prk = HMAC-SHA256(salt, shared)`
+   - `c2h_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 client-to-host key")`
+   - `h2c_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 host-to-client key")`
+4. 每个方向使用 ChaCha20-Poly1305，12 字节 nonce
+   （`4 zero bytes || 8-byte little-endian counter`，从 0 开始），AAD 为
+   `"fast-relay-v1 c2h " || splice_id`（或 `h2c`）。握手之后，每个 WebSocket 二进制帧
+   恰好对应一条密文记录（明文 + 16 字节 tag）。记录计数器按方向独立，不得重复或乱序；
+   认证失败不会推进接收计数器。
+5. `SecureStream::send` 将明文切分为不超过 `MAX_PLAINTEXT_CHUNK_BYTES`（32 KiB）的
+   分块，每块发送一条记录；`recv` 持续返回解密后的分块，直到正常关闭（`Ok(None)`）
+   或异常关闭（`Err(Closed{code, reason})`）。
+
+密钥在 drop 时清零（`zeroize`）。`EphemeralKey`、`RecordSender`、`RecordReceiver` 不
+实现 `Clone`；会话拆分为独立的发送/接收两半，使 host 桥接和 CLI dial 桥接都能并发
+运行两个任务。
+
+### 5.3 Host 与 dialer 桥接
+
+- `HostAgent::start` 连接 `/v1/control`，发送 `Hello`，等待 `HelloAck`（使调用方
+  知道 endpoint 已注册），随后启动循环：对 Control socket 发送 ping 并处理
+  `OpenSplice` 消息。对每个 `OpenSplice`，它启动一个任务：连接
+  `/v1/splice/host`，执行服务端 E2EE 握手，连接本地 TCP 目标，然后调用
+  `bridge_secure_tcp`。
+- `ClientDialer` 先 POST `/v1/resolve`，再携带 lease 令牌连接
+  `/v1/splice?splice_id=...`，执行客户端握手，并返回 `SecureStream`。
+  `ClientDialer::connect` 将这两步合并。
+- `bridge_secure_tcp` 将流与 TCP socket 都拆分为各自拥有的两半，并发运行两个泵
+  （`tcp -> encrypt -> WS`、`WS -> decrypt -> tcp`）；任一方向结束时，另一个任务被
+  abort，TCP 写半边被 shutdown。
+
+## 6. 吊销、drain 与管理 API
+
+### 6.1 吊销（Revoke）
+
+`POST /v1/admin/revoke` 接受 `{endpoint_id?, lease_id?, reason}`（endpoint/lease 至少
+提供一个；需管理 JWT 或管理密钥）。Director 会：
+
+1. 在 store 中将匹配的未吊销 lease 标记为已吊销（`revoke_lease` 或
+   `revoke_endpoint_leases`），并记录带原因的吊销条目。
+2. 选择目标 Cell：按 lease 吊销时选择该 lease 所属的 Cell（如果 lease 未知则选择所有
+   已知 Cell）；按 endpoint 吊销时选择所有已知 Cell。
+3. 携带内部密钥同步向每个目标 Cell 的 `/v1/internal/revoke` 推送
+   `CellRevokeRequest`。每个 Cell 取消匹配的活跃 splice（`4001`），向受影响的
+   endpoint Control 连接发送 `ControlMessage::Revoke`，递增吊销/踢出指标，并返回
+   `kicked_splices`。
+4. 汇总返回 `RevokeResponse{revoked, revoked_leases, notified_cells,
+   kicked_splices}`。推送失败会被记录日志并反映在 `notified_cells` 中；持久化的
+   lease 吊销仍会通过 lease 校验拒绝未来 splice。
+
+### 6.2 Drain
+
+`POST /v1/admin/cells/{cell_id}/drain`，可选请求体 `{deadline_ms}`：
+
+1. 在 store 中将该 Cell 标记为 draining（`set_cell_draining`），使路由解析排除它，
+   并在下一次心跳 ack/上报中传播 draining 状态。
+2. 向该 Cell 的 `/v1/internal/drain` 推送 `CellDrainRequest`。Cell 设置内存中的
+   `draining` 标志（以 `503 cell_draining` 拒绝新的 Control 注册与新 splice），
+   若存在 `deadline_ms`，则等待该时长后以 `Drained`（`4002`）取消所有仍活跃的 splice。
+3. 返回 `DrainResponse{cell_id, draining, notified_cell}`。
+
+新的 resolve 会路由到另一个健康、非 draining 且声明该 endpoint 的 Cell；已有 splice
+会继续运行，直到其中一侧关闭或 deadline 到期。
+
+### 6.3 可观测性
+
+`GET /healthz` 返回 `{status, role, version}`；`GET /metrics` 渲染 Prometheus 文本
+计数器：
+
+`fast_relay_controls`、`fast_relay_controls_total`、`fast_relay_splices`、
+`fast_relay_splices_total`、`fast_relay_splice_bytes_relayed_total`、
+`fast_relay_revocations_total`、`fast_relay_kicked_splices_total`、
+`fast_relay_resolve_total`、`fast_relay_heartbeats_total`、
+`fast_relay_drains_total`、`fast_relay_host_timeouts_total`。
+
+`TrafficObserver` 保留最近 64 个被转发的密文帧以及总字节计数，通过
+`RunningServer::traffic_snapshot()` 暴露给测试，用于证明盲中继性质。它不会暴露明文
+或密钥。
+
+## 7. 存储 schema（SQLite）
+
+迁移文件 `crates/relay-store/migrations/0001_init.sql`：
+
+| 表 | 用途 |
+| --- | --- |
+| `cells` | Cell id、advertise URL、internal URL、容量、活跃 splice 数、epoch、draining/healthy 标志、最后心跳时间、时间戳。 |
+| `cell_endpoints` | 当前哪个 Cell 声明了哪个 endpoint（通过心跳/注册上报）。 |
+| `routes` | 粘性主 endpoint -> Cell 映射，包含路由 `epoch` 与更新时间。 |
+| `leases` | Lease id（主键）、endpoint、cell、subject、epoch、签发/过期/吊销时间戳。 |
+| `revocations` | 仅追加的吊销日志：endpoint、lease、reason、timestamp。 |
+
+`RelayStore` 是 object-safe trait（`Box<dyn Future + Send>`），因此可包装在
+`Arc<dyn RelayStore>` 中；SQLite 实现通过 `SqliteStore::open(path)` 打开数据库，
+使用 `include_str!` 与 `sqlx::raw_sql` 嵌入迁移，并在适用时启用外键/WAL。PostgreSQL
+实现可以满足同一 trait，而无需修改 `relay-core`。
+
+## 8. 配置与运维说明
+
+- `Role` 与 `ServerConfig` 位于 `relay-core::config`；为测试提供了 builder 方法，CLI
+  先映射 TOML 文件值，再应用显式参数（参数优先）。
+- combined 模式在未设置时会生成随机 `internal_secret` 并使用 `cell_id = cell-local`；
+  分离的 Director 与 Cell 角色**必须**提供非空 `internal_secret`，Cell 角色还必须
+  提供 `director_url` 与 `cell_id`。
+- `TokenAuthority::load_or_generate` 创建 `<data_dir>/signing-key.pem`（PKCS#8 PEM，
+  Unix 上仅属主可访问）并派生 `kid = fr-<sha256(pubkey)[..8]>`。私钥不会离开
+  Director/combined 进程，除非通过运维工具读取（`token issue` 读取同一文件）。
+- `tls::init_crypto_provider`（以及 SDK 中的等价实现）在创建 HTTPS/WSS 客户端前将
+  `aws_lc_rs` 一次性安装为 rustls provider；SDK 同时支持 `ws://` 与 `wss://`
+  （webpki roots）。
+- 优雅关闭（`RunningServer::shutdown`）通过 watch channel 通知后台循环，并在 abort
+  前最多等待 2 秒让 serve/reaper/heartbeat 任务退出。
+
+## 9. 测试矩阵
+
+| 测试（文件） | 覆盖路径 | 关键断言 |
+| --- | --- | --- |
+| `combined_e2ee_blind_relay`（`crates/relay-core/tests/combined_blind_relay.rs`） | combined 服务端、真实 TCP echo 目标、HostAgent、ClientDialer resolve/splice、分片、流量观察器 | E2EE 往返、100 KB 负载重组、转发帧不包含明文标记、总转发字节数 > 标记大小。 |
+| `in_flight_revoke_kicks_splice_and_rejects_old_lease`（`crates/relay-core/tests/revoke_in_flight.rs`） | 管理端 revoke HTTP、Cell 取消 watch、关闭码、lease 校验 | Revoke 响应满足 `revoked_leases >= 1`、`notified_cells >= 1`、`kicked_splices >= 1`；dialer 在 2 秒内收到关闭码 `4001`；旧 lease 重连收到 HTTP `401`；新 lease 仍可用。 |
+| `separated_director_cells_drain_reroute`（`crates/relay-core/tests/separated_drain_reroute.rs`） | Director + 2 个 Cell、HTTP 心跳、JWKS 校验、粘性路由、drain deadline、重新路由 | 状态中两个 Cell 均健康、路由初始为 cell-1、drain cell-1 以 `4002` 踢出 splice、下一次 resolve 返回 cell-2 并完成往返、draining Cell 以 `503` 拒绝旧 lease、状态显示 draining。 |
+| `unidirectional_permissions_and_quota`（`crates/relay-core/tests/permissions_and_quota.rs`） | 令牌 scope/endpoint/过期、过期 lease 令牌、每 endpoint 配额 | Host 令牌 resolve `403`、client 令牌注册 host `403`、错误 endpoint 令牌 `403`、过期 client `401`、过期 lease `401`、第二个并发 splice `429 quota_exceeded`、第一个 splice 不受影响、关闭后释放槽位。 |
+| `cli_serve_token_status_revoke_drain`（`crates/relay-cli/tests/cli_admin_smoke.rs`）、`cli_expose_and_dial_roundtrip`（`crates/relay-cli/tests/cli_expose_dial_smoke.rs`） | 编译生成的 `fast-relay` 二进制 | 令牌签发、`serve` 健康检查、`status`、`revoke`、`cell drain`、`expose`、`dial` 真实 TCP echo 往返。 |
+| 单元测试 | `relay-proto`、`relay-store`、`relay-core`、`relay-sdk` | 帧序列化、标识符校验、SQLite 迁移/粘性路由/reaper/吊销、认证/JWKS 缓存、指标渲染、E2EE 往返/篡改/重放/低阶点/不匹配/超长。 |
+
+CI 运行 `cargo fmt --all -- --check`、
+`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace` 以及
+`cargo deny check advisories bans licenses sources`。
+
+## 10. 已知限制与路线图
+
+- **Endpoint 身份认证**：增加 host 长期 Ed25519/ECDSA 身份密钥或配对码，并将其绑定
+  到 E2EE 握手（transcript 签名）中，使被攻陷的 Cell 无法实施中间人攻击；当前 V1 的
+  E2EE 未做身份认证。
+- **PostgreSQL store**：在 PostgreSQL 上实现 `RelayStore`，以支持多区域 Director
+  高可用；SQLite 目前是单节点。
+- **令牌签发 API**：运维令牌目前基于签名密钥离线签发（`token issue`）；在线
+  OIDC/团队集成的签发服务不在 MVP 范围内。
+- **高级路由**：健康状态基于心跳超时；主动探测、加权/地域路由以及按令牌限流属于未来
+  工作。
+- **负载分帧**：记录层目前会暴露不超过 32 KiB 的分块边界；对于需要独立于 TCP 分块
+  的精确消息边界的协议，需要增加内层流式分帧协议。

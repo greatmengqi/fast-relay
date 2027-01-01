@@ -1,0 +1,18 @@
+//! fast-relay core: Director control plane, Cell data plane and ES256 capability auth.
+
+pub mod auth;
+pub mod cell;
+pub mod config;
+pub mod director;
+pub mod error;
+pub mod metrics;
+pub mod server;
+pub mod tls;
+
+pub use auth::{AuthError, TokenAuthority, TokenVerifier};
+pub use cell::{CellConfig, CellState};
+pub use config::{Role, ServerConfig};
+pub use director::{DirectorConfig, DirectorState};
+pub use error::{ApiError, CoreError};
+pub use metrics::{Metrics, TrafficObserver, TrafficSnapshot};
+pub use server::{RunningServer, start_cell, start_combined, start_director, start_server};
