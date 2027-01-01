@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use relay_proto::HandshakeFrame;
 use relay_proto::protocol::MAX_PLAINTEXT_CHUNK_BYTES;
+use relay_proto::{HandshakeFrame, HandshakeMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -119,6 +119,7 @@ async fn recv_binary_frame(
 pub struct SecureStream {
     sender: SecureSender,
     receiver: SecureReceiver,
+    mode: HandshakeMode,
 }
 
 impl std::fmt::Debug for SecureStream {
@@ -129,6 +130,7 @@ impl std::fmt::Debug for SecureStream {
 
 impl SecureStream {
     fn new(ws: WsStream, session: E2eeSession) -> Self {
+        let mode = session.mode();
         let (sink, stream) = ws.split();
         let (send, recv) = session.into_halves();
         Self {
@@ -140,7 +142,14 @@ impl SecureStream {
                 stream,
                 records: recv,
             },
+            mode,
         }
+    }
+
+    /// Returns the data-plane framing mode negotiated by the handshake.
+    #[must_use]
+    pub fn mode(&self) -> HandshakeMode {
+        self.mode
     }
 
     /// Sends plaintext, splitting it into max-size encrypted records if needed.
@@ -258,19 +267,29 @@ pub(crate) async fn client_handshake(
     mut ws: WsStream,
     splice_id: &str,
     timeout: Duration,
+    mode: HandshakeMode,
 ) -> Result<SecureStream, SdkError> {
     let key = EphemeralKey::generate();
-    let hello = key.client_hello(splice_id);
+    let hello = key.client_hello_with_mode(splice_id, mode);
     ws.send(Message::binary(hello.encode()?))
         .await
         .map_err(map_ws_error)?;
     let bytes = recv_binary_frame(&mut ws, timeout, "server_hello").await?;
     let frame = HandshakeFrame::decode(&bytes)?;
+    let selected = frame.mode();
+    if selected != mode {
+        return Err(SdkError::Handshake(format!(
+            "host selected framing mode {selected:?}, but dialer requested {mode:?}"
+        )));
+    }
     let session = key.derive_dialer(&frame, splice_id)?;
     Ok(SecureStream::new(ws, session))
 }
 
 /// Performs the host side of the E2EE handshake over a fresh splice socket.
+///
+/// The host supports both `raw` and `mux_v1`; the selected mode echoes the
+/// dialer's `ClientHello` mode so it is bound into the transcript salt.
 pub(crate) async fn host_handshake(
     mut ws: WsStream,
     splice_id: &str,
@@ -278,6 +297,7 @@ pub(crate) async fn host_handshake(
 ) -> Result<SecureStream, SdkError> {
     let bytes = recv_binary_frame(&mut ws, timeout, "client_hello").await?;
     let frame = HandshakeFrame::decode(&bytes)?;
+    let selected = frame.mode();
     let key = EphemeralKey::generate();
     let public_key = key.public_hex();
     let session = key.derive_host(&frame, splice_id)?;
@@ -285,6 +305,7 @@ pub(crate) async fn host_handshake(
         version: relay_proto::E2EE_VERSION,
         splice_id: splice_id.to_owned(),
         public_key,
+        mode: selected,
     };
     ws.send(Message::binary(reply.encode()?))
         .await

@@ -59,6 +59,15 @@ pub enum SdkError {
     /// A background task failed or was cancelled.
     #[error("background task failed: {0}")]
     Join(String),
+    /// Multiplexing protocol or session error.
+    #[error("mux error: {0}")]
+    Mux(String),
+    /// The configured concurrent stream limit was reached.
+    #[error("stream limit exceeded: max {limit} concurrent streams")]
+    StreamLimitExceeded {
+        /// Configured maximum number of concurrent streams.
+        limit: usize,
+    },
 }
 
 impl SdkError {
@@ -78,7 +87,9 @@ impl SdkError {
             | Self::Timeout(_)
             | Self::UnexpectedFrame(_)
             | Self::Remote { .. }
-            | Self::Join(_) => None,
+            | Self::Join(_)
+            | Self::Mux(_)
+            | Self::StreamLimitExceeded { .. } => None,
         }
     }
 }

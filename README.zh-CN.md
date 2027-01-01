@@ -12,6 +12,9 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
 - **host 零入站**：host 只建立出站 WebSocket 连接。
 - **盲中继**：完成一小段 JSON 握手后，Cell 只转发 ChaCha20-Poly1305 密文记录，
   从不持有数据面密钥或明文。
+- **单 Splice 多路复用（`mux_v1`）**：一条 E2EE splice 可承载多条并发逻辑 TCP 流，
+  每条流拥有独立流控、半关闭与按流 Reset。旧的 raw 单流客户端会自动协商回 `raw`，
+  Cell 对流与多路复用帧仍然完全无感知。
 - **能力安全**：ES256（P-256）JWT 绑定单个 scope 和单个 endpoint；短期 lease 绑定
   单个 Cell；支持实时吊销、drain 与配额限制。
 - **Rust 工作区**：5 个 crate，edition 2024，Rust 1.96；SQLite 持久化封装在 store
@@ -26,10 +29,10 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
 
 | Crate | 路径 | 职责 |
 | --- | --- | --- |
-| `relay-proto` | `crates/relay-proto` | 线协议类型、能力声明（claims）、握手帧、ID、共享常量与校验。 |
+| `relay-proto` | `crates/relay-proto` | 线协议类型、能力声明（claims）、握手帧、二进制 mux 帧、ID、共享常量与校验。 |
 | `relay-store` | `crates/relay-store` | `RelayStore` trait 与 SQLite 实现，带迁移（Cell、Cell endpoint、粘性路由、lease、吊销记录）。 |
 | `relay-core` | `crates/relay-core` | Director 控制面、Cell 数据面、ES256 签发与 JWKS 校验、指标，以及 combined/director/cell 启动逻辑。 |
-| `relay-sdk` | `crates/relay-sdk` | `HostAgent`（出站 Control + E2EE splice host）、`ClientDialer`（resolve + E2EE splice 拨号器）、X25519/HKDF/ChaCha20-Poly1305 记录层。 |
+| `relay-sdk` | `crates/relay-sdk` | `HostAgent`、`ClientDialer`、`MuxSession`/`MuxStream`/`MuxTunnel`、X25519/HKDF/ChaCha20-Poly1305 记录层与 WebSocket TLS 配置。 |
 | `relay-cli` | `crates/relay-cli` | `fast-relay` 二进制：`serve`、`status`、`revoke`、`cell drain`、`token issue`、`expose`、`dial`。 |
 
 ## 快速开始（单进程 combined 模式）
@@ -53,19 +56,24 @@ CLIENT_TOKEN=$(fast-relay --data-dir .fast-relay token issue \
   --scope client --endpoint echo@dev --subject client-a --ttl 3600 | jq -r .token)
 
 # 将本地 TCP 服务（任意 echo/TCP 服务）暴露为 endpoint echo@dev。
-# 该进程只发起出站连接。
+# 该进程只发起出站连接，并自动同时支持 mux 与 raw 客户端
+# （--max-streams 限制单条 mux splice 上的并发逻辑流数量）。
 fast-relay expose \
   --endpoint echo@dev \
   --target 127.0.0.1:8080 \
   --cell ws://127.0.0.1:9000 \
-  --token "$HOST_TOKEN"
+  --token "$HOST_TOKEN" \
+  --max-streams 128
 
-# 在另一个终端：本地监听 127.0.0.1:7000，并将每条 TCP 连接依次通过
-# resolve -> Cell splice -> E2EE 握手 -> host 目标转发。
+# 在另一个终端：本地监听 127.0.0.1:7000，并将所有本地 TCP 连接共享到同一条
+# 按需建立的 mux_v1 E2EE splice（默认模式）。需要旧版每条连接一条 raw splice 时
+# 可使用 --mode raw。
 fast-relay --director http://127.0.0.1:9000 dial \
   --endpoint echo@dev \
   --listen 127.0.0.1:7000 \
-  --token "$CLIENT_TOKEN"
+  --token "$CLIENT_TOKEN" \
+  --mode mux \
+  --max-streams 128
 
 # 本地使用：写入 127.0.0.1:7000 的所有内容都会由目标回显。
 printf 'hello fast-relay\n' | nc 127.0.0.1 7000
@@ -132,7 +140,7 @@ Cell；客户端通过 `http://127.0.0.1:9000` 向 Director 做 resolve。只要
 | `--lease-ttl <secs>` | `30` | 租约令牌 TTL。 |
 | `--cell-timeout-ms <ms>` | `5000` | 心跳间隔超过该值时 Director 将 Cell 标记为不健康。 |
 | `--heartbeat-interval-ms <ms>` | `500` | Cell 心跳周期。 |
-| `--max-splices-per-endpoint <n>` | `4` | 每个 Cell 上每个 endpoint 的并发入站 splice 配额。 |
+| `--max-splices-per-endpoint <n>` | `4` | 每个 Cell 上每个 endpoint 的并发入站 splice 配额。使用 `mux_v1` 时一条 splice 可承载多条逻辑流，配额设为 `1` 往往已足够。 |
 | `--host-timeout-ms <ms>` | `5000` | Cell 等待 host 加入 `OpenSplice` 的时长。 |
 | `--cell-capacity <n>` | `1024` | 每个 Cell 的并发 splice 硬上限（同时会对外通告）。 |
 | `--config <file.toml>` | - | 从 TOML 加载默认值；显式 CLI 参数会覆盖文件值。 |
@@ -166,8 +174,8 @@ host_timeout_ms = 5000
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | 吊销 lease 并实时踢出在途 splice。 |
 | `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | 将 Cell 标记为 draining；可选 deadline 关闭剩余 splice。 |
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>]` | 使用 `<data-dir>/signing-key.pem` 签发 ES256 能力令牌。 |
-| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token>` | 运行 `HostAgent`：Control 连接 + E2EE splice host。 |
-| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token>` | 本地 TCP 监听器，按连接执行 resolve 与拨号。 |
+| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>]` | 运行 `HostAgent`：Control 连接 + E2EE splice host；同时接受 `mux_v1` 与 `raw` 客户端。 |
+| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>]` | 本地 TCP 监听器；默认 `mux` 让本地连接共享一条按需建立的 splice，`raw` 则每条连接单独 resolve 并拨号。 |
 
 所有输出 JSON 的命令都会将格式化 JSON 打印到 stdout；遇到 API 错误时以非零退出码
 和诊断信息失败。
@@ -203,6 +211,27 @@ cargo deny check advisories bans licenses sources
    注册为 host，绑定 endpoint 的令牌会拒绝其他 endpoint，过期的能力令牌/lease 令牌
    会被拒绝（401），每 endpoint 配额会拒绝第二个并发 splice（429）且不影响第一个，
    关闭 splice 后会释放配额槽位。
+5. `mux_quota_blind_relay`（`crates/relay-core/tests/mux_quota_blind_relay.rs`）：
+   `max_splices_per_endpoint = 1` 时，20 条并发逻辑流在一条 mux splice 上交换各自
+   负载；Cell 指标 `fast_relay_splices == 1`，且 `TrafficObserver` 中既无明文标记，
+   也无任何可解码的 mux 帧。
+6. `mux_stream_isolation`（`mux_stream_isolation.rs`）：一条流半关闭
+   （`shutdown` -> `Fin`）后仍可读回完整响应，另一条流被主动 `Reset`，其余流继续
+   正常往返。
+7. `mux_large_transfer`（`mux_large_transfer.rs`）：4 条并发 768 KiB 传输保持逐字节
+   一致；一条 3 MiB 慢消费者流被流控背压阻塞后仍能完整排空，无死锁或截断。
+8. `mux_revoke_cascade`（`mux_revoke_cascade.rs`）：在途 `revoke` 以关闭码 4001 关闭
+   mux splice，并把明确的 4001/revoked 错误迅速传播到所有活跃流；旧 lease 重连被拒
+   （401），新签发的 mux lease 仍可正常工作。
+9. `mux_stream_limit`（`mux_stream_limit.rs`）：超过配置的流数量限制时会被干净拒绝
+   （host 返回 `Reset(StreamLimitExceeded)`，或 client 返回
+   `SdkError::StreamLimitExceeded`），会话与已有流不受影响；释放槽位后可建立新流。
+10. `mux_tunnel_and_raw_compat`（`mux_tunnel_and_raw_compat.rs`）：raw
+    `ClientDialer::connect` 仍可与 mux 并存；`MuxTunnel` 懒共享一条 splice，在 host
+    断开（4404 级联）后的下一次开流时自动重建，并正常返回认证错误。
+11. `cli_expose_dial_mux`（`crates/relay-cli/tests/cli_expose_dial_mux.rs`）：编译生成
+    的 `expose` 与默认 mux 的 `dial` 在 `max_splices_per_endpoint = 1` 下，通过单条
+    splice 承载 16 条并发约 50 KiB 本地 TCP 连接（`fast_relay_splices 1`）。
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` 与 `cli_expose_dial_smoke.rs` 还会执行编译
 生成的 `fast-relay` 二进制，覆盖 `serve`、`token issue`、`status`、`revoke`、
@@ -224,8 +253,16 @@ cargo deny check advisories bans licenses sources
   `4009` 已被取代、`4401` 未认证、`4403` 禁止、`4404` endpoint 离线/host 已断开、
   `4408` host 超时、`4400` 协议错误。
 - E2EE 记录层：在 JSON 握手帧中交换 X25519 临时密钥，使用 HKDF-SHA256 派生双向密钥，
-  salt 同时包含双方公钥与 splice id，采用 ChaCha20-Poly1305、96 位确定性计数器 nonce
-  以及绑定 splice 的 AAD。单块明文最大 32 KiB。
+  salt 同时包含双方公钥、splice id 与协商得到的帧模式标签，采用 ChaCha20-Poly1305、
+  96 位确定性计数器 nonce 以及绑定 splice 的 AAD。单块明文最大 32 KiB。
+- 帧模式协商：`ClientHello`/`ServerHello` 携带 `mode`（`raw` 或 `mux_v1`；旧对端缺省
+  字段解码为 `raw`）。host 回显请求的模式，dialer 遇到不匹配会直接拒绝而不会静默
+  降级，模式标签也会绑定进 HKDF transcript salt。
+- Mux 层（`mux_v1`）：13 字节二进制头部（类型、stream id、arg、payload 长度），支持
+  `Open`、`Data`、`Fin`、`Reset`、`WindowUpdate` 与 `GoAway` 帧，全部加密在 E2EE
+  记录内部；每个编码帧不超过 32 KiB 并自动切片。客户端 stream id 从 1 开始按 2 单调
+  递增。每条流有独立的 256 KiB 初始收发窗口，接收方消费过半后发送 `WindowUpdate`，
+  从而限制内存并避免队头阻塞。默认 `max_concurrent_streams` 为 128。
 
 ## 安全边界（V1 MVP）
 
@@ -255,8 +292,10 @@ cargo deny check advisories bans licenses sources
   其绑定的 Cell 上用于多次 splice，但仍受配额/容量限制。可使用
   `/v1/admin/revoke --lease <id>` 或 `--endpoint <id>` 使其失效。
 - **配额**：每个 endpoint 的并发入站 splice 配额以及 Cell 级容量在各自 Cell 内存中
-  强制执行，重启后重置；容量也会通过心跳对外通告。V1 不包含分布式限流器或按令牌
-  限流。
+  强制执行，重启后重置；容量也会通过心跳对外通告。一条 `mux_v1` splice 可承载多条
+  逻辑流，因此每个 splice 实际可承载的 TCP 连接数由协商的 `max_concurrent_streams`
+  而非 splice 配额决定；请根据负载同时配置 `max_splices_per_endpoint` 与
+  `--max-streams`。V1 不包含分布式限流器或按令牌限流。
 - **可观测性**：`/healthz`、`/metrics` 与 `/v1/jwks.json` 无需认证（Prometheus 指标
   仅包含计数器，不含负载或令牌）。请据此限制网络访问。
 - **存储**：SQLite 存储 Cell 记录、路由、lease 元数据（ID、endpoint、Cell、subject、

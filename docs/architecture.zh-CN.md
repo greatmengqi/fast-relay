@@ -61,10 +61,10 @@ flowchart LR
 
 | Crate | 关键模块 | 说明 |
 | --- | --- | --- |
-| `relay-proto` | `protocol.rs`、`claims.rs`、`e2ee.rs`、`ids.rs`、`hex.rs` | 纯数据类型、校验与常量；不依赖异步运行时或存储。 |
+| `relay-proto` | `protocol.rs`、`claims.rs`、`e2ee.rs`、`mux.rs`、`ids.rs`、`hex.rs` | 纯数据类型、校验、常量、握手模式与二进制 mux 帧编解码；不依赖异步运行时或存储。 |
 | `relay-store` | `lib.rs`（`RelayStore` trait）、`sqlite.rs`、`models.rs`、`migrations/0001_init.sql` | 使用 boxed future 的 object-safe 异步 trait；SQLite 通过 `sqlx` 实现。 |
 | `relay-core` | `config.rs`、`auth.rs`、`director.rs`、`cell.rs`、`server.rs`、`metrics.rs`、`tls.rs`、`error.rs` | `start_combined`/`start_director`/`start_cell` 返回 `RunningServer`，包含绑定地址、状态句柄、流量快照与优雅关闭能力。 |
-| `relay-sdk` | `e2ee.rs`、`transport.rs`、`host.rs`、`client.rs` | Host 代理、客户端拨号器、E2EE 会话/记录层、WebSocket TLS 配置。不依赖 `relay-core`。 |
+| `relay-sdk` | `e2ee.rs`、`transport.rs`、`mux.rs`、`mux_tunnel.rs`、`host.rs`、`client.rs` | Host 代理、客户端拨号器、mux 会话/流/隧道、E2EE 会话/记录层、WebSocket TLS 配置。不依赖 `relay-core`。 |
 | `relay-cli` | `src/main.rs` | `clap` CLI、TOML 配置加载、管理 HTTP 辅助函数、`expose`/`dial` 进程。 |
 
 依赖方向：`relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`；
@@ -199,13 +199,17 @@ Cell 上的状态：
 实现位于 `crates/relay-sdk/src/e2ee.rs` 与 `transport.rs`。
 
 1. 客户端生成临时 X25519 密钥对，并发送一个二进制帧，内容为 JSON
-   `HandshakeFrame::ClientHello{version: 1, splice_id, public_key}`（32 字节公钥的
-   hex 编码）。
+   `HandshakeFrame::ClientHello{version: 1, splice_id, public_key, mode}`（32 字节
+   公钥的 hex 编码；`mode` 为 `raw` 或 `mux_v1`，旧客户端缺少该字段时默认 `raw`）。
 2. Host 收到后校验版本以及 `splice_id` 是否与 `OpenSplice` 匹配，生成自己的临时
-   X25519 密钥对，派生会话，然后以 `HandshakeFrame::ServerHello` 回复。
+   X25519 密钥对，派生会话，然后以 `HandshakeFrame::ServerHello` 回复并回显选定的
+   `mode`。dialer 若发现 `ServerHello` 模式与请求不一致会直接拒绝，从而避免静默降级
+   到 `raw`。
 3. 双方计算：
    - `shared = X25519(ephemeral_secret, peer_public)`；拒绝非贡献性（低阶）共享密钥。
-   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id)`
+   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id || mode_tag)`
+     其中 `raw` 的 `mode_tag` 为 `0x00`，`mux_v1` 为 `0x01`，将协商出的帧模式绑定
+     进密钥 transcript。
    - `prk = HMAC-SHA256(salt, shared)`
    - `c2h_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 client-to-host key")`
    - `h2c_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 host-to-client key")`
@@ -216,7 +220,8 @@ Cell 上的状态：
    认证失败不会推进接收计数器。
 5. `SecureStream::send` 将明文切分为不超过 `MAX_PLAINTEXT_CHUNK_BYTES`（32 KiB）的
    分块，每块发送一条记录；`recv` 持续返回解密后的分块，直到正常关闭（`Ok(None)`）
-   或异常关闭（`Err(Closed{code, reason})`）。
+   或异常关闭（`Err(Closed{code, reason})`）。`SecureStream::mode()` 向 SDK 暴露
+   协商得到的帧模式。
 
 密钥在 drop 时清零（`zeroize`）。`EphemeralKey`、`RecordSender`、`RecordReceiver` 不
 实现 `Clone`；会话拆分为独立的发送/接收两半，使 host 桥接和 CLI dial 桥接都能并发
@@ -227,14 +232,62 @@ Cell 上的状态：
 - `HostAgent::start` 连接 `/v1/control`，发送 `Hello`，等待 `HelloAck`（使调用方
   知道 endpoint 已注册），随后启动循环：对 Control socket 发送 ping 并处理
   `OpenSplice` 消息。对每个 `OpenSplice`，它启动一个任务：连接
-  `/v1/splice/host`，执行服务端 E2EE 握手，连接本地 TCP 目标，然后调用
-  `bridge_secure_tcp`。
+  `/v1/splice/host`，执行服务端 E2EE 握手，然后按协商模式分发：
+  - `raw`：连接本地 TCP 目标并运行 `bridge_secure_tcp`。
+  - `mux_v1`：创建 host 侧 `MuxSession`（`max_concurrent_streams` 默认 128），
+    持续 accept 客户端打开的每条逻辑流，为每条流独立连接本地 TCP 目标并运行
+    `bridge_mux_stream_tcp`。一条物理 Cell splice 承载全部逻辑流。
 - `ClientDialer` 先 POST `/v1/resolve`，再携带 lease 令牌连接
   `/v1/splice?splice_id=...`，执行客户端握手，并返回 `SecureStream`。
-  `ClientDialer::connect` 将这两步合并。
+  `ClientDialer::connect`/`connect_resolved` 保持旧版 `raw` 行为；
+  `connect_mux`、`connect_mux_with_config` 与 `connect_mux_resolved` 协商
+  `mux_v1` 并返回 `MuxSession`。
 - `bridge_secure_tcp` 将流与 TCP socket 都拆分为各自拥有的两半，并发运行两个泵
   （`tcp -> encrypt -> WS`、`WS -> decrypt -> tcp`）；任一方向结束时，另一个任务被
-  abort，TCP 写半边被 shutdown。
+  abort，TCP 写半边被 shutdown。`bridge_mux_stream_tcp` 对单条 `MuxStream` 做同样
+  桥接，但保留半关闭语义：一侧干净 EOF 会发送 `Fin`，另一侧仍继续读取直至其自身
+  EOF。
+
+### 5.4 单 Splice 多路复用（`mux_v1`）
+
+多路复用层完全运行在 `ClientDialer` 与 `HostAgent` 之间的 E2EE `SecureStream` 内部；
+Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id、控制帧或明文。
+
+- **帧格式**（`relay-proto/src/mux.rs`）：固定 13 字节头部
+  （`kind: u8`、`stream_id: u32`、`arg: u32`、`payload_len: u32`）后跟可选负载。
+  类型包括 `Open`、`Data`、`Fin`、`Reset`、`WindowUpdate` 与 `GoAway`。每个编码帧
+  不超过 `MAX_MUX_FRAME_BYTES`（32 KiB，等于 `MAX_PLAINTEXT_CHUNK_BYTES`），
+  `MuxStream` 写操作会自动切分到 `MAX_MUX_DATA_PAYLOAD_BYTES`（32755），保证一帧
+  总是放入一条 E2EE 记录。截断、超长、长度不匹配、stream id 为 0、窗口增量为 0、
+  未知类型/reset code 或多余负载等畸形帧都会被拒绝。
+- **流**（`relay-sdk/src/mux.rs`）：客户端发起的 stream id 为奇数且每次递增 2；host
+  只接受来自客户端、严格递增的奇数 id。`max_concurrent_streams` 默认 128，可通过
+  `MuxConfig`/`HostConfig` 配置。超出限制时 host 以 `Reset(StreamLimitExceeded)`
+  拒绝新流；client 在发送 `Open` 前返回 `SdkError::StreamLimitExceeded`。拒绝单个流
+  不会关闭会话，也不会影响已有流。
+- **生命周期**：`Open` 注册流；`Data` 承载负载；`Fin` 半关闭发送方写方向（对端仍可
+  读到 EOF）；`Reset` 以 `ResetCode`（`Cancelled`、`ProtocolError`、
+  `FlowControlError`、`StreamLimitExceeded`、`SessionClosed`、`InternalError`）
+  中止单条流，并向本地读写两半传播明确 IO 错误；`WindowUpdate` 增加流控额度；
+  `GoAway` 表示会话正在 drain，并阻止客户端再开新流。
+- **流控**：每条流初始拥有独立的 256 KiB 发送与接收窗口。发送窗口耗尽时写端阻塞；
+  接收端将缓冲限制在窗口内，并在消费至少一半（128 KiB）后发送 `WindowUpdate`。
+  因此慢消费者只会阻塞自身流，内存有界且不会造成其他流的队头阻塞。窗口溢出的流
+  会收到 `FlowControlError` 并被 Reset。
+- **会话级级联**：底层 splice 关闭时（例如吊销 `4001`、drain `4002`、host 离线
+  `4404` 或网络断开），mux 读写任务退出，会话记录关闭码、清空流注册表，并向所有
+  活跃流广播明确错误，使流迅速失败且后台任务无泄漏退出。
+- **SDK 易用性**：`MuxSession::client`/`host`、`open_stream`、`accept_stream`、
+  `is_alive`、`closed_code` 与 `close`（发送 `GoAway` 并关闭 splice）；`MuxStream`
+  实现 `tokio::io::AsyncRead + AsyncWrite`，支持 `shutdown()` -> `Fin`、
+  `reset(ResetCode)` 与 `into_split()`（`MuxStreamReader`/`MuxStreamWriter`）；
+  `MuxTunnel` 懒解析并让本地 TCP 连接共享一条 mux splice，缓存的会话失效时在下次
+  `open_stream` 重建，并正常返回认证错误。
+- **CLI 与配额**：`fast-relay expose` 同时服务 `raw` 与 `mux_v1` 客户端并支持
+  `--max-streams`；`fast-relay dial` 默认 `--mode mux`（共享懒连接 splice，
+  `--max-streams`），同时保留 `--mode raw`。使用单条 mux splice 时，
+  `max_splices_per_endpoint = 1` 即可承载最多 `max_concurrent_streams` 条并发 TCP
+  连接，而 Cell 的 splice 指标仍为 1。
 
 ## 6. 吊销、drain 与管理 API
 
@@ -280,6 +333,9 @@ Cell 上的状态：
 `fast_relay_resolve_total`、`fast_relay_heartbeats_total`、
 `fast_relay_drains_total`、`fast_relay_host_timeouts_total`。
 
+`fast_relay_splices` 统计的是物理 WebSocket splice 数量而非逻辑 mux 流数量，因此
+一条承载多条流的 mux splice 仍然报告 `1`。
+
 `TrafficObserver` 保留最近 64 个被转发的密文帧以及总字节计数，通过
 `RunningServer::traffic_snapshot()` 暴露给测试，用于证明盲中继性质。它不会暴露明文
 或密钥。
@@ -316,6 +372,10 @@ Cell 上的状态：
   （webpki roots）。
 - 优雅关闭（`RunningServer::shutdown`）通过 watch channel 通知后台循环，并在 abort
   前最多等待 2 秒让 serve/reaper/heartbeat 任务退出。
+- Mux 流数量限制默认为 128（`MuxConfig::max_concurrent_streams`、
+  `HostConfig::max_concurrent_streams`；CLI 的 `expose` 与 `dial` 均支持
+  `--max-streams`）。`max_splices_per_endpoint` 仍限制每 endpoint 的物理 splice
+  数量，而 `--max-streams` 限制每条 splice 的逻辑连接数。
 
 ## 9. 测试矩阵
 
@@ -325,8 +385,14 @@ Cell 上的状态：
 | `in_flight_revoke_kicks_splice_and_rejects_old_lease`（`crates/relay-core/tests/revoke_in_flight.rs`） | 管理端 revoke HTTP、Cell 取消 watch、关闭码、lease 校验 | Revoke 响应满足 `revoked_leases >= 1`、`notified_cells >= 1`、`kicked_splices >= 1`；dialer 在 2 秒内收到关闭码 `4001`；旧 lease 重连收到 HTTP `401`；新 lease 仍可用。 |
 | `separated_director_cells_drain_reroute`（`crates/relay-core/tests/separated_drain_reroute.rs`） | Director + 2 个 Cell、HTTP 心跳、JWKS 校验、粘性路由、drain deadline、重新路由 | 状态中两个 Cell 均健康、路由初始为 cell-1、drain cell-1 以 `4002` 踢出 splice、下一次 resolve 返回 cell-2 并完成往返、draining Cell 以 `503` 拒绝旧 lease、状态显示 draining。 |
 | `unidirectional_permissions_and_quota`（`crates/relay-core/tests/permissions_and_quota.rs`） | 令牌 scope/endpoint/过期、过期 lease 令牌、每 endpoint 配额 | Host 令牌 resolve `403`、client 令牌注册 host `403`、错误 endpoint 令牌 `403`、过期 client `401`、过期 lease `401`、第二个并发 splice `429 quota_exceeded`、第一个 splice 不受影响、关闭后释放槽位。 |
-| `cli_serve_token_status_revoke_drain`（`crates/relay-cli/tests/cli_admin_smoke.rs`）、`cli_expose_and_dial_roundtrip`（`crates/relay-cli/tests/cli_expose_dial_smoke.rs`） | 编译生成的 `fast-relay` 二进制 | 令牌签发、`serve` 健康检查、`status`、`revoke`、`cell drain`、`expose`、`dial` 真实 TCP echo 往返。 |
-| 单元测试 | `relay-proto`、`relay-store`、`relay-core`、`relay-sdk` | 帧序列化、标识符校验、SQLite 迁移/粘性路由/reaper/吊销、认证/JWKS 缓存、指标渲染、E2EE 往返/篡改/重放/低阶点/不匹配/超长。 |
+| `mux_quota_blind_relay`（`crates/relay-core/tests/mux_quota_blind_relay.rs`） | `max_splices_per_endpoint = 1`、20 条并发 mux 流、Cell 指标、流量观察器 | 全部流回显各自负载；`fast_relay_splices == 1`；Cell 观察不到明文标记，也观察不到可解码的 `MuxFrame`。 |
+| `mux_stream_isolation`（`mux_stream_isolation.rs`） | 半关闭（`shutdown`/`Fin`）、`Reset`、丢弃流、无关流量 | 半关闭流读回完整响应与 EOF；reset 流报 `Cancelled`；其余流继续往返；stream id 保持单调。 |
+| `mux_large_transfer`（`mux_large_transfer.rs`） | 4 条并发 768 KiB 传输、3 MiB 慢消费者流、每条流窗口 | 逐字节一致重组，慢写端被背压阻塞而其他流继续推进，随后完整排空且无死锁/截断。 |
+| `mux_revoke_cascade`（`mux_revoke_cascade.rs`） | mux 在途吊销、会话级联、lease 拒绝 | 会话以 `4001` 关闭；所有活跃流读写错误在 2 秒内包含 `code=4001` 与 `reason=revoked`；旧 lease 收到 HTTP `401`；新 mux lease 可用。 |
+| `mux_stream_limit`（`mux_stream_limit.rs`） | Host 与 client 的 `max_concurrent_streams`、超限拒绝、槽位复用 | host 以 `Reset(StreamLimitExceeded)` 拒绝第 4 条流而会话与 3 条流存活；client 返回 `SdkError::StreamLimitExceeded`；释放流后槽位可复用。 |
+| `mux_tunnel_and_raw_compat`（`mux_tunnel_and_raw_compat.rs`） | raw `ClientDialer::connect`、mux 并存、`MuxTunnel` 复用与重建、host 离线级联 | raw 与 mux splice 可并发；隧道懒建立并在多条流间共享一条 splice；host 关闭后流收到 `4404` 错误；下一次 `open_stream` 自动重建；无效令牌正常返回认证错误。 |
+| `cli_serve_token_status_revoke_drain`（`crates/relay-cli/tests/cli_admin_smoke.rs`）、`cli_expose_and_dial_roundtrip`（`crates/relay-cli/tests/cli_expose_dial_smoke.rs`）、`cli_expose_dial_mux_carries_many_connections_over_one_splice`（`crates/relay-cli/tests/cli_expose_dial_mux.rs`） | 编译生成的 `fast-relay` 二进制 | 令牌签发、`serve` 健康检查、`status`、`revoke`、`cell drain`、`expose`、`dial` 真实 TCP echo 往返；配额为 1 时 16 条并发约 50 KiB 本地 TCP 连接通过默认 mux 单 splice 成功（`fast_relay_splices 1`）。 |
+| 单元测试 | `relay-proto`、`relay-store`、`relay-core`、`relay-sdk` | 帧序列化、标识符校验、SQLite 迁移/粘性路由/reaper/吊销、认证/JWKS 缓存、指标渲染、E2EE 往返/篡改/重放/低阶点/不匹配/超长，mux 帧边界/畸形帧拒绝、窗口流控、半关闭、Reset/会话错误、流数量限制、模式 transcript 绑定。 |
 
 CI 运行 `cargo fmt --all -- --check`、
 `cargo clippy --workspace --all-targets -- -D warnings`、
@@ -344,5 +410,5 @@ CI 运行 `cargo fmt --all -- --check`、
   OIDC/团队集成的签发服务不在 MVP 范围内。
 - **高级路由**：健康状态基于心跳超时；主动探测、加权/地域路由以及按令牌限流属于未来
   工作。
-- **负载分帧**：记录层目前会暴露不超过 32 KiB 的分块边界；对于需要独立于 TCP 分块
-  的精确消息边界的协议，需要增加内层流式分帧协议。
+- **负载分帧**：`mux_v1` 已提供带 32 KiB 分帧与每流流控的多路复用字节流，但流读取
+  仍是字节流语义；需要精确消息边界的协议仍需在应用层自行编码消息帧。

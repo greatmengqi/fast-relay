@@ -19,6 +19,7 @@ fn handshake_frames_roundtrip() {
         version: E2EE_VERSION,
         splice_id: "splice_1".into(),
         public_key: key_hex(),
+        mode: HandshakeMode::Raw,
     };
     let bytes = client.encode().unwrap();
     let decoded = HandshakeFrame::decode(&bytes).unwrap();
@@ -33,6 +34,7 @@ fn handshake_frames_roundtrip() {
         version: E2EE_VERSION,
         splice_id: "splice_1".into(),
         public_key: key_hex(),
+        mode: HandshakeMode::Raw,
     };
     let roundtrip = HandshakeFrame::decode(&server.encode().unwrap()).unwrap();
     assert_eq!(roundtrip, server);
@@ -45,6 +47,7 @@ fn rejects_bad_handshake_frames() {
         version: 2,
         splice_id: "splice_1".into(),
         public_key: key_hex(),
+        mode: HandshakeMode::Raw,
     };
     assert!(wrong_version.validate("splice_1").is_err());
 
@@ -52,6 +55,7 @@ fn rejects_bad_handshake_frames() {
         version: E2EE_VERSION,
         splice_id: "other".into(),
         public_key: key_hex(),
+        mode: HandshakeMode::Raw,
     };
     assert!(wrong_splice.validate("splice_1").is_err());
 
@@ -59,6 +63,7 @@ fn rejects_bad_handshake_frames() {
         version: E2EE_VERSION,
         splice_id: "splice_1".into(),
         public_key: "abcd".into(),
+        mode: HandshakeMode::Raw,
     };
     assert!(short_key.validate("splice_1").is_err());
 
@@ -66,6 +71,7 @@ fn rejects_bad_handshake_frames() {
         version: E2EE_VERSION,
         splice_id: "splice_1".into(),
         public_key: "zzzz".into(),
+        mode: HandshakeMode::Raw,
     };
     assert!(bad_hex.validate("splice_1").is_err());
 
@@ -79,8 +85,28 @@ fn json_tags_are_stable() {
         version: E2EE_VERSION,
         splice_id: "s".into(),
         public_key: key_hex(),
+        mode: HandshakeMode::MuxV1,
     })
     .unwrap();
     assert_eq!(value["type"], "client_hello");
     assert_eq!(value["version"], 1);
+    assert_eq!(value["mode"], "mux_v1");
+}
+
+#[test]
+fn legacy_handshake_without_mode_defaults_to_raw() {
+    let legacy = br#"{"type":"client_hello","version":1,"splice_id":"splice_old","public_key":"0707070707070707070707070707070707070707070707070707070707070707"}"#;
+    let decoded = HandshakeFrame::decode(legacy).unwrap();
+    assert_eq!(decoded.mode(), HandshakeMode::Raw);
+    assert_eq!(decoded.splice_id(), "splice_old");
+    decoded.validate("splice_old").unwrap();
+
+    let mux = HandshakeFrame::ServerHello {
+        version: E2EE_VERSION,
+        splice_id: "splice_old".into(),
+        public_key: key_hex(),
+        mode: HandshakeMode::MuxV1,
+    };
+    assert_eq!(mux.mode(), HandshakeMode::MuxV1);
+    assert_ne!(HandshakeMode::Raw.tag(), HandshakeMode::MuxV1.tag());
 }

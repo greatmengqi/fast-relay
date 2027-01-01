@@ -4,6 +4,8 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use relay_proto::HandshakeMode;
+use relay_proto::mux::{DEFAULT_MAX_CONCURRENT_STREAMS, ResetCode};
 use relay_proto::protocol::{ControlMessage, PROTOCOL_VERSION, validate_ws_url};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -12,6 +14,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::error::SdkError;
+use crate::mux::{MuxConfig, MuxSession, bridge_mux_stream_tcp};
 use crate::transport::{
     bridge_secure_tcp, connect_ws, host_handshake, init_crypto_provider, map_ws_error,
 };
@@ -40,6 +43,8 @@ pub struct HostConfig {
     pub handshake_timeout: Duration,
     /// Interval between keepalive pings on the Control WebSocket.
     pub ping_interval: Duration,
+    /// Maximum concurrent logical streams accepted on one mux splice.
+    pub max_concurrent_streams: usize,
 }
 
 impl HostConfig {
@@ -59,6 +64,7 @@ impl HostConfig {
             control_timeout: DEFAULT_CONTROL_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             ping_interval: DEFAULT_PING_INTERVAL,
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
         }
     }
 
@@ -80,6 +86,13 @@ impl HostConfig {
     #[must_use]
     pub const fn with_ping_interval(mut self, interval: Duration) -> Self {
         self.ping_interval = interval;
+        self
+    }
+
+    /// Sets the maximum concurrent logical streams per mux splice.
+    #[must_use]
+    pub const fn with_max_concurrent_streams(mut self, max: usize) -> Self {
+        self.max_concurrent_streams = max;
         self
     }
 }
@@ -162,6 +175,11 @@ impl HostAgent {
     /// handshake error when `HelloAck` is invalid, or a transport error.
     pub async fn start(config: HostConfig) -> Result<HostHandle, SdkError> {
         init_crypto_provider();
+        if config.max_concurrent_streams == 0 {
+            return Err(SdkError::Mux(
+                "max_concurrent_streams must be greater than zero".to_owned(),
+            ));
+        }
         let base = config.cell_ws_url.trim_end_matches('/');
         validate_ws_url(base)?;
         let control_url = format!("{base}/v1/control?endpoint={}", config.endpoint_id);
@@ -354,7 +372,56 @@ async fn run_host_splice(
     );
     let ws = connect_ws(&url, &config.token).await?;
     let secure = host_handshake(ws, splice_id, config.handshake_timeout).await?;
-    let tcp = TcpStream::connect(&config.target_addr).await?;
-    tracing::debug!(splice_id = %splice_id, lease_id = %lease_id, "host splice established");
-    bridge_secure_tcp(secure, tcp).await
+    match secure.mode() {
+        HandshakeMode::Raw => {
+            let tcp = TcpStream::connect(&config.target_addr).await?;
+            tracing::debug!(splice_id = %splice_id, lease_id = %lease_id, "host raw splice established");
+            bridge_secure_tcp(secure, tcp).await
+        }
+        HandshakeMode::MuxV1 => {
+            tracing::debug!(splice_id = %splice_id, lease_id = %lease_id, "host mux splice established");
+            run_host_mux(config, secure, splice_id, lease_id).await
+        }
+    }
+}
+
+async fn run_host_mux(
+    config: HostConfig,
+    secure: crate::transport::SecureStream,
+    splice_id: &str,
+    lease_id: &str,
+) -> Result<(), SdkError> {
+    let mux_config =
+        MuxConfig::default().with_max_concurrent_streams(config.max_concurrent_streams);
+    let mut session = MuxSession::host(secure, mux_config)?;
+    while let Some(mut stream) = session.accept_stream().await {
+        let target = config.target_addr.clone();
+        let stream_id = stream.id();
+        let splice = splice_id.to_owned();
+        tokio::spawn(async move {
+            match TcpStream::connect(&target).await {
+                Ok(tcp) => {
+                    if let Err(err) = bridge_mux_stream_tcp(stream, tcp).await {
+                        tracing::debug!(
+                            stream_id,
+                            splice_id = %splice,
+                            error = %err,
+                            "host mux stream bridge ended"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        stream_id,
+                        splice_id = %splice,
+                        error = %err,
+                        "host mux target connect failed"
+                    );
+                    stream.reset(ResetCode::InternalError);
+                }
+            }
+        });
+    }
+    tracing::debug!(splice_id = %splice_id, lease_id = %lease_id, "host mux session ended");
+    Ok(())
 }

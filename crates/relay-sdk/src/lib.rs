@@ -12,12 +12,19 @@ pub mod client;
 pub mod e2ee;
 pub mod error;
 pub mod host;
+pub mod mux;
+pub mod mux_tunnel;
 pub mod transport;
 
 pub use client::{ClientConfig, ClientDialer};
 pub use e2ee::{E2eeRole, E2eeSession, EphemeralKey};
 pub use error::SdkError;
 pub use host::{HostAgent, HostConfig, HostHandle, HostRegistration};
+pub use mux::{
+    MuxConfig, MuxSession, MuxStream, MuxStreamReader, MuxStreamWriter, bridge_mux_stream_tcp,
+};
+pub use mux_tunnel::MuxTunnel;
+pub use relay_proto::mux::ResetCode;
 pub use transport::{
     SecureReceiver, SecureSender, SecureStream, bridge_secure_tcp, init_crypto_provider,
 };

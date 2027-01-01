@@ -65,10 +65,10 @@ flowchart LR
 
 | Crate | Key modules | Notes |
 | --- | --- | --- |
-| `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `ids.rs`, `hex.rs` | Pure data types, validation, constants; no async runtime or storage. |
+| `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `mux.rs`, `ids.rs`, `hex.rs` | Pure data types, validation, constants, handshake mode and binary mux frame codec; no async runtime or storage. |
 | `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `models.rs`, `migrations/0001_init.sql` | Object-safe async trait using boxed futures; SQLite via `sqlx`. |
 | `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `tls.rs`, `error.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful shutdown. |
-| `relay-sdk` | `e2ee.rs`, `transport.rs`, `host.rs`, `client.rs` | Host agent, client dialer, E2EE session/record layer, WebSocket TLS setup. Does not depend on `relay-core`. |
+| `relay-sdk` | `e2ee.rs`, `transport.rs`, `mux.rs`, `mux_tunnel.rs`, `host.rs`, `client.rs` | Host agent, client dialer, mux session/streams/tunnel, E2EE session/record layer, WebSocket TLS setup. Does not depend on `relay-core`. |
 | `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, `expose`/`dial` processes. |
 
 Dependency direction: `relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`;
@@ -212,15 +212,20 @@ error (`4400`). The Cell never parses or decrypts binary splice frames.
 Implemented in `crates/relay-sdk/src/e2ee.rs` and `transport.rs`.
 
 1. Client generates an ephemeral X25519 key pair and sends a binary frame
-   containing JSON `HandshakeFrame::ClientHello{version: 1, splice_id, public_key}`
-   (hex-encoded 32-byte public key).
+   containing JSON `HandshakeFrame::ClientHello{version: 1, splice_id, public_key, mode}`
+   (hex-encoded 32-byte public key; `mode` is `raw` or `mux_v1` and a missing
+   field defaults to `raw` for legacy clients).
 2. Host receives it, validates version and `splice_id` match the `OpenSplice`,
    generates its own ephemeral X25519 key pair, derives the session, and replies
-   with `HandshakeFrame::ServerHello`.
+   with `HandshakeFrame::ServerHello` echoing the selected `mode`. The dialer
+   rejects a `ServerHello` whose mode differs from the requested mode, so a
+   silent downgrade fails the handshake instead of falling back to `raw`.
 3. Both sides compute:
    - `shared = X25519(ephemeral_secret, peer_public)`; reject non-contributory
      (low-order) shared secrets.
-   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id)`
+   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id || mode_tag)`
+     where `mode_tag` is `0x00` for `raw` and `0x01` for `mux_v1`, binding the
+     negotiated framing mode into the key transcript.
    - `prk = HMAC-SHA256(salt, shared)`
    - `c2h_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 client-to-host key")`
    - `h2c_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 host-to-client key")`
@@ -233,7 +238,8 @@ Implemented in `crates/relay-sdk/src/e2ee.rs` and `transport.rs`.
 5. `SecureStream::send` splits plaintext into chunks of at most
    `MAX_PLAINTEXT_CHUNK_BYTES` (32 KiB) and sends one record per chunk; `recv`
    returns decrypted chunks until a clean close (`Ok(None)`) or an abnormal close
-   (`Err(Closed{code, reason})`).
+   (`Err(Closed{code, reason})`). `SecureStream::mode()` exposes the negotiated
+   framing mode to the SDK.
 
 Keys are zeroized on drop (`zeroize`). `EphemeralKey`, `RecordSender`,
 `RecordReceiver`  do not implement `Clone`; the session splits into independent
@@ -245,14 +251,78 @@ send/receive halves so host bridging and CLI dial bridging can run two tasks.
   `HelloAck` (so callers know the endpoint is registered), then spawns a loop
   that pings the Control socket and handles `OpenSplice` messages. For each
   `OpenSplice` it spawns a task: connect `/v1/splice/host`, perform server-side
-  E2EE handshake, connect the local TCP target, then `bridge_secure_tcp`.
+  E2EE handshake, then dispatch on the negotiated mode:
+  - `raw`: connect the local TCP target and run `bridge_secure_tcp`.
+  - `mux_v1`: build a host `MuxSession` with `max_concurrent_streams` (default
+    128), accept each client-opened logical stream, connect an independent local
+    TCP target connection per stream, and run `bridge_mux_stream_tcp`. One
+    physical Cell splice serves all logical streams.
 - `ClientDialer` posts `/v1/resolve`, then connects `/v1/splice?splice_id=...`
   with the lease token, performs the client-side handshake, and returns a
-  `SecureStream`. `ClientDialer::connect` combines both steps.
+  `SecureStream`. `ClientDialer::connect`/`connect_resolved` keep the legacy
+  `raw` behavior; `connect_mux`, `connect_mux_with_config`, and
+  `connect_mux_resolved` negotiate `mux_v1` and return a `MuxSession`.
 - `bridge_secure_tcp` splits both the stream and TCP socket into owned halves
   and runs two pumps concurrently (`tcp -> encrypt -> WS`, `WS -> decrypt -> tcp`);
   when either direction finishes, the other task is aborted and the TCP write
-  half is shut down.
+  half is shut down. `bridge_mux_stream_tcp` does the same for one `MuxStream`
+  but preserves half-close: a clean EOF on one direction sends `Fin` and lets
+  the opposite direction drain until its own EOF.
+
+### 5.4 Single-splice multiplexing (`mux_v1`)
+
+The mux layer lives entirely inside the E2EE `SecureStream` between
+`ClientDialer` and `HostAgent`; the Cell still only relays opaque ciphertext
+records and never sees stream counts, stream ids, control frames or plaintext.
+
+- **Frames** (`relay-proto/src/mux.rs`): a fixed 13-byte header
+  (`kind: u8`, `stream_id: u32`, `arg: u32`, `payload_len: u32`) followed by an
+  optional payload. Kinds are `Open`, `Data`, `Fin`, `Reset`, `WindowUpdate`,
+  and `GoAway`. Every encoded frame is at most `MAX_MUX_FRAME_BYTES` (32 KiB,
+  equal to `MAX_PLAINTEXT_CHUNK_BYTES`) and `MuxStream` automatically slices
+  writes to `MAX_MUX_DATA_PAYLOAD_BYTES` (32755) so one mux frame always fits
+  in one E2EE record. Malformed frames (truncated, oversized, wrong length,
+  zero stream id, zero window increment, unknown kind/reset code, unexpected
+  payload) are rejected.
+- **Streams** (`relay-sdk/src/mux.rs`): client-initiated stream ids are odd and
+  monotonically increasing by 2; host accepts only strictly increasing odd ids
+  from the client. Default `max_concurrent_streams` is 128 and configurable via
+  `MuxConfig`/`HostConfig`. The host rejects excess opens with
+  `Reset(StreamLimitExceeded)`; the client returns
+  `SdkError::StreamLimitExceeded` before sending an open. Rejecting a stream
+  never closes the session or affects existing streams.
+- **Lifecycle**: `Open` registers a stream; `Data` carries payload; `Fin`
+  half-closes the sender's write direction (the peer still reads until EOF);
+  `Reset` aborts one stream with a `ResetCode` (`Cancelled`, `ProtocolError`,
+  `FlowControlError`, `StreamLimitExceeded`, `SessionClosed`,
+  `InternalError`) and propagates an explicit IO error to both local halves;
+  `WindowUpdate` grants flow-control credit; `GoAway` marks the session
+  draining and prevents new client streams.
+- **Flow control**: each stream starts with an independent 256 KiB send and
+  receive window. Writers block when their send window reaches zero; receivers
+  cap buffered bytes to the window and emit `WindowUpdate` once they have
+  consumed at least half of it (128 KiB). A slow consumer therefore stalls only
+  its own stream with bounded memory and does not cause head-of-line blocking
+  for other streams. Window overflow is a per-stream `FlowControlError`.
+- **Session cascade**: when the underlying splice closes (for example revoke
+  `4001`, drain `4002`, host gone `4404`, or network disconnect), the mux
+  reader/writer tasks stop, the session records the close code, drains the
+  stream registry, and wakes every active stream with an explicit error, so
+  streams fail promptly and background tasks exit without leaking.
+- **SDK ergonomics**: `MuxSession::client`/`host`, `open_stream`,
+  `accept_stream`, `is_alive`, `closed_code`, and `close` (sends `GoAway` and
+  closes the splice); `MuxStream` implements `tokio::io::AsyncRead +
+  AsyncWrite`, supports `shutdown()` -> `Fin`, `reset(ResetCode)`, and
+  `into_split()` (`MuxStreamReader`/`MuxStreamWriter`); `MuxTunnel` lazily
+  resolves and shares one mux splice across local TCP connections, rebuilds on
+  the next `open_stream` if the cached session died, and returns auth failures
+  normally.
+- **CLI and quotas**: `fast-relay expose` serves both `raw` and `mux_v1` clients
+  and accepts `--max-streams`; `fast-relay dial` defaults to `--mode mux`
+  (shared lazy splice, `--max-streams`) and still supports `--mode raw`. With a
+  single mux splice, `max_splices_per_endpoint = 1` can carry up to
+  `max_concurrent_streams` concurrent TCP connections while the Cell splice
+  gauge stays at 1.
 
 ## 6. Revocation, drain, and admin APIs
 
@@ -303,6 +373,9 @@ Prometheus text counters:
 `fast_relay_resolve_total`, `fast_relay_heartbeats_total`,
 `fast_relay_drains_total`, `fast_relay_host_timeouts_total`.
 
+`fast_relay_splices` counts physical WebSocket splices, not logical mux streams,
+so one mux splice serving many streams still reports `1`.
+
 `TrafficObserver` keeps the last 64 relayed ciphertext frames plus a total byte
 counter, exposed to tests through `RunningServer::traffic_snapshot()` and used to
 prove the blind-relay property. It does not expose plaintext or keys.
@@ -342,6 +415,10 @@ implementation can satisfy the same trait without changing `relay-core`.
 - Graceful shutdown (`RunningServer::shutdown`) signals background loops via a
   watch channel and waits up to 2 seconds for serve/reaper/heartbeat tasks
   before aborting.
+- Mux stream limits default to 128 (`MuxConfig::max_concurrent_streams`,
+  `HostConfig::max_concurrent_streams`; CLI `--max-streams` on both `expose`
+  and `dial`). `max_splices_per_endpoint` still limits physical splices per
+  endpoint, while `--max-streams` limits logical connections per splice.
 
 ## 9. Test matrix
 
@@ -351,8 +428,14 @@ implementation can satisfy the same trait without changing `relay-core`.
 | `in_flight_revoke_kicks_splice_and_rejects_old_lease` (`crates/relay-core/tests/revoke_in_flight.rs`) | Admin revoke HTTP, cell cancellation watch, close code, lease verification | Revoke response has `revoked_leases >= 1`, `notified_cells >= 1`, `kicked_splices >= 1`; dialer receives close `4001` within 2 s; old lease reconnect gets HTTP `401`; fresh lease still works. |
 | `separated_director_cells_drain_reroute` (`crates/relay-core/tests/separated_drain_reroute.rs`) | Director + 2 Cells, HTTP heartbeats, JWKS verification, sticky routes, drain deadline, re-route | Both cells healthy in status, route initially cell-1, drain cell-1 kicks splice `4002`, next resolve returns cell-2 and round-trips, draining cell rejects old lease with `503`, status reports draining. |
 | `unidirectional_permissions_and_quota` (`crates/relay-core/tests/permissions_and_quota.rs`) | Token scope/endpoint/expiry, expired lease token, per-endpoint quota | Host token resolve `403`, client token host registration `403`, wrong endpoint token `403`, expired client `401`, expired lease `401`, second concurrent splice `429 quota_exceeded`, first splice unaffected, slot released after close. |
-| `cli_serve_token_status_revoke_drain` (`crates/relay-cli/tests/cli_admin_smoke.rs`), `cli_expose_and_dial_roundtrip` (`crates/relay-cli/tests/cli_expose_dial_smoke.rs`) | Compiled `fast-relay` binary | Token issuance, `serve` health, `status`, `revoke`, `cell drain`, `expose`, `dial` real TCP echo round-trip. |
-| Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite migrations/sticky routes/reaper/revocation, auth/JWKS cache, metrics rendering, E2EE round-trip/tamper/replay/low-order/mismatch/oversize. |
+| `mux_quota_blind_relay` (`crates/relay-core/tests/mux_quota_blind_relay.rs`) | `max_splices_per_endpoint = 1`, 20 concurrent mux streams, Cell metrics, traffic observer | All streams echo distinct payloads; `fast_relay_splices == 1`; no plaintext marker and no decodable `MuxFrame` observed by the Cell. |
+| `mux_stream_isolation` (`mux_stream_isolation.rs`) | Half-close (`shutdown`/`Fin`), `Reset`, dropped stream, unrelated traffic | Half-closed stream reads full response plus EOF; reset stream errors with `Cancelled`; other streams keep round-tripping; stream ids stay monotonic. |
+| `mux_large_transfer` (`mux_large_transfer.rs`) | 4 concurrent 768 KiB transfers, 3 MiB slow-consumer stream, per-stream windows | Byte-identical reassembly, slow writer blocks on backpressure while other streams progress, later drain completes without deadlock/truncation. |
+| `mux_revoke_cascade` (`mux_revoke_cascade.rs`) | In-flight revoke over mux, session cascade, lease rejection | Session closes with `4001`; all active streams read/write errors contain `code=4001` and `reason=revoked` within 2 s; old lease gets HTTP `401`; fresh mux lease works. |
+| `mux_stream_limit` (`mux_stream_limit.rs`) | Host and client `max_concurrent_streams`, excess rejection, slot reuse | Host rejects fourth stream with `Reset(StreamLimitExceeded)` while session and three streams survive; client returns `SdkError::StreamLimitExceeded`; dropped stream frees slot. |
+| `mux_tunnel_and_raw_compat` (`mux_tunnel_and_raw_compat.rs`) | Raw `ClientDialer::connect`, mux coexistence, `MuxTunnel` reuse and rebuild, host-gone cascade | Raw and mux splices work concurrently; tunnel lazily opens and shares one splice across streams; host shutdown yields `4404` stream errors; next `open_stream` rebuilds; invalid token returns auth error. |
+| `cli_serve_token_status_revoke_drain` (`crates/relay-cli/tests/cli_admin_smoke.rs`), `cli_expose_and_dial_roundtrip` (`crates/relay-cli/tests/cli_expose_dial_smoke.rs`), `cli_expose_dial_mux_carries_many_connections_over_one_splice` (`crates/relay-cli/tests/cli_expose_dial_mux.rs`) | Compiled `fast-relay` binary | Token issuance, `serve` health, `status`, `revoke`, `cell drain`, `expose`, `dial` real TCP echo round-trip; under quota 1, 16 concurrent ~50 KiB local TCP connections succeed over one default-mux splice (`fast_relay_splices 1`). |
+| Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite migrations/sticky routes/reaper/revocation, auth/JWKS cache, metrics rendering, E2EE round-trip/tamper/replay/low-order/mismatch/oversize, mux frame boundaries/malformed rejection, window flow control, half-close, reset/session errors, stream limits, mode transcript binding. |
 
 CI runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
@@ -371,6 +454,7 @@ CI runs `cargo fmt --all -- --check`,
   scope for the MVP.
 - **Advanced routing**: health is heartbeat-timeout based; active probes,
   weighted/region routing, and per-token rate limits are future work.
-- **Payload framing**: record layer currently exposes chunk boundaries of at
-  most 32 KiB; adding an inner stream framing protocol would be needed for
-  protocols that require exact message boundaries independent of TCP chunking.
+- **Payload framing**: `mux_v1` provides multiplexed byte streams with 32 KiB
+  frame slicing and per-stream flow control, but stream reads remain byte
+  streams; applications that require exact message boundaries must encode their
+  own message framing on top.
