@@ -5,6 +5,7 @@
 
 use crate::{ProtoError, validate_cell_id, validate_endpoint_id, validate_resource_id};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Protocol version advertised by clients, hosts and cells.
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -42,7 +43,7 @@ pub mod close_codes {
 }
 
 /// Strict request body for `POST /v1/resolve`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResolveRequest {
     /// Endpoint the dialer wants to reach.
     pub endpoint_id: String,
@@ -59,7 +60,7 @@ impl ResolveRequest {
 }
 
 /// Successful response of `POST /v1/resolve`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ResolveResponse {
     /// Endpoint that was resolved.
     pub endpoint_id: String,
@@ -72,13 +73,15 @@ pub struct ResolveResponse {
     /// Short-TTL ES256 lease token accepted by the Cell's splice endpoint.
     pub lease_token: String,
     /// Lease expiry in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
     pub expires_at_unix_ms: u64,
     /// Routing epoch for the endpoint (increments when the route moves).
+    #[ts(type = "number")]
     pub epoch: u64,
 }
 
 /// A lease grant created by the Director.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LeaseGrant {
     /// Unique lease id (also the token `jti`).
     pub lease_id: String,
@@ -89,15 +92,18 @@ pub struct LeaseGrant {
     /// Original client subject from the capability token.
     pub subject: String,
     /// Routing epoch at issue time.
+    #[ts(type = "number")]
     pub epoch: u64,
     /// Issue time in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
     pub issued_at_unix_ms: u64,
     /// Expiry time in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
     pub expires_at_unix_ms: u64,
 }
 
 /// Cell → Director heartbeat payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct HeartbeatRequest {
     /// Protocol version.
     pub protocol_version: u8,
@@ -138,18 +144,19 @@ impl HeartbeatRequest {
 }
 
 /// Director → Cell heartbeat acknowledgement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct HeartbeatResponse {
     /// Always `true` on success.
     pub ok: bool,
     /// Director's authoritative draining flag for the Cell.
     pub draining: bool,
     /// Director wall clock in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
     pub server_time_unix_ms: u64,
 }
 
 /// Cell view exposed by `/v1/admin/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CellView {
     /// Cell identifier.
     pub cell_id: String,
@@ -162,49 +169,80 @@ pub struct CellView {
     /// Last reported active splice count.
     pub active_splices: u32,
     /// Cell epoch (increments on every registration/heartbeat cycle restart).
+    #[ts(type = "number")]
     pub epoch: u64,
     /// Whether admin requested a drain.
     pub draining: bool,
     /// Whether the last heartbeat is within the configured timeout window.
     pub healthy: bool,
     /// Last heartbeat time in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
     pub last_heartbeat_unix_ms: u64,
     /// Endpoints registered on this Cell.
     pub endpoints: Vec<String>,
 }
 
 /// Endpoint → Cell route exposed by `/v1/admin/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RouteView {
     /// Endpoint identifier.
     pub endpoint_id: String,
     /// Current primary Cell.
     pub cell_id: String,
     /// Routing epoch; increments when the primary Cell changes.
+    #[ts(type = "number")]
     pub epoch: u64,
 }
 
+/// Active lease summary exposed by `/v1/admin/status` for operator consoles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LeaseView {
+    /// Unique lease id (token `jti`).
+    pub lease_id: String,
+    /// Endpoint authorized by the lease.
+    pub endpoint_id: String,
+    /// Cell that must receive the splice.
+    pub cell_id: String,
+    /// Original client subject.
+    pub subject: String,
+    /// Routing epoch at issue time.
+    #[ts(type = "number")]
+    pub epoch: u64,
+    /// Issue time in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub issued_at_unix_ms: u64,
+    /// Expiry time in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub expires_at_unix_ms: u64,
+}
+
 /// Response body of `GET /v1/admin/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AdminStatusResponse {
     /// Server role (`combined`, `director`, `cell`).
     pub role: String,
     /// Server version.
     pub version: String,
     /// Server wall clock in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
     pub server_time_unix_ms: u64,
     /// Known Cells.
     pub cells: Vec<CellView>,
     /// Endpoint routes.
     pub routes: Vec<RouteView>,
     /// Active leases known to the Director.
+    #[ts(type = "number")]
     pub active_leases: u64,
     /// Total revocations recorded.
+    #[ts(type = "number")]
     pub revocations_total: u64,
+    /// Active lease details for operator consoles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leases: Vec<LeaseView>,
 }
 
 /// Admin revoke request (`POST /v1/admin/revoke`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RevokeRequest {
     /// Revoke every lease and in-flight splice belonging to this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,28 +281,31 @@ impl RevokeRequest {
 }
 
 /// Response body of `POST /v1/admin/revoke`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RevokeResponse {
     /// Whether any lease was unambiguously affected or pushed.
     pub revoked: bool,
     /// Number of leases marked revoked in the store.
+    #[ts(type = "number")]
     pub revoked_leases: u64,
     /// Number of Cells successfully notified.
     pub notified_cells: u32,
     /// Number of in-flight splices kicked by Cells.
+    #[ts(type = "number")]
     pub kicked_splices: u64,
 }
 
 /// Admin drain request (`POST /v1/admin/cells/{id}/drain`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DrainRequest {
     /// Optional grace deadline in milliseconds after which remaining splices are closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number")]
     pub deadline_ms: Option<u64>,
 }
 
 /// Response body of `POST /v1/admin/cells/{id}/drain`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DrainResponse {
     /// Cell identifier.
     pub cell_id: String,
@@ -275,7 +316,7 @@ pub struct DrainResponse {
 }
 
 /// Director-internal lease verification request (`POST /v1/internal/leases/verify`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LeaseVerifyRequest {
     /// Lease id to verify.
     pub lease_id: String,
@@ -286,7 +327,7 @@ pub struct LeaseVerifyRequest {
 }
 
 /// Director-internal lease verification response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct LeaseVerifyResponse {
     /// `true` only when the lease exists, is unrevoked, unexpired and matches.
     pub valid: bool,
@@ -296,7 +337,7 @@ pub struct LeaseVerifyResponse {
 }
 
 /// Director → Cell revoke push (`POST /v1/internal/revoke`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CellRevokeRequest {
     /// Revoke/kick everything for this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,29 +365,31 @@ impl CellRevokeRequest {
 }
 
 /// Cell response to an internal revoke push.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CellRevokeResponse {
     /// Number of in-flight splices torn down by this Cell.
+    #[ts(type = "number")]
     pub kicked_splices: u64,
 }
 
 /// Director → Cell drain push (`POST /v1/internal/drain`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CellDrainRequest {
     /// Optional deadline in milliseconds after which active splices are closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number")]
     pub deadline_ms: Option<u64>,
 }
 
 /// Cell response to an internal drain push.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CellDrainResponse {
     /// Whether the Cell is now draining.
     pub draining: bool,
 }
 
 /// Common JSON error body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ErrorResponse {
     /// Stable machine-readable error code.
     pub error: String,
@@ -355,7 +398,7 @@ pub struct ErrorResponse {
 }
 
 /// Response body of `GET /healthz`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct HealthResponse {
     /// Always `"ok"` when the process is serving.
     pub status: String,
@@ -365,8 +408,35 @@ pub struct HealthResponse {
     pub version: String,
 }
 
+/// JSON Web Key describing the Director's public ES256 signing key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct JwkView {
+    /// Key type (`EC`).
+    pub kty: String,
+    /// Named curve (`P-256`).
+    pub crv: String,
+    /// Base64url-encoded X coordinate.
+    pub x: String,
+    /// Base64url-encoded Y coordinate.
+    pub y: String,
+    /// Public key use (`sig`).
+    #[serde(rename = "use")]
+    pub public_key_use: String,
+    /// Signing algorithm (`ES256`).
+    pub alg: String,
+    /// Key identifier referenced by JWT headers.
+    pub kid: String,
+}
+
+/// Response body of `GET /v1/jwks.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct JwksView {
+    /// Published public keys.
+    pub keys: Vec<JwkView>,
+}
+
 /// Messages exchanged over the host → Cell Control WebSocket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
     /// First message sent by a host after the WebSocket upgrade.
@@ -385,6 +455,7 @@ pub enum ControlMessage {
         /// Registered endpoint.
         endpoint_id: String,
         /// Suggested keepalive ping interval.
+        #[ts(type = "number")]
         heartbeat_interval_ms: u64,
     },
     /// Cell instructs the host to dial back and splice this lease.
@@ -396,6 +467,7 @@ pub enum ControlMessage {
         /// Lease authorizing the splice.
         lease_id: String,
         /// Lease expiry in milliseconds since the Unix epoch.
+        #[ts(type = "number")]
         expires_at_unix_ms: u64,
     },
     /// Cell informs the host that a lease / endpoint was revoked.

@@ -75,6 +75,15 @@ enum Command {
     Expose(ExposeArgs),
     /// Listen locally and forward each TCP connection to a remote endpoint.
     Dial(DialArgs),
+    /// Export TypeScript bindings for all Director protocol types.
+    GenerateTs(GenerateTsArgs),
+}
+
+#[derive(Debug, Args)]
+struct GenerateTsArgs {
+    /// Directory that receives the generated `.ts` files and `index.ts`.
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -885,5 +894,11 @@ async fn main() -> Result<()> {
             run_expose(args, data_dir).await
         }
         Command::Dial(args) => run_dial(require_director(director)?, args).await,
+        Command::GenerateTs(args) => {
+            relay_proto::export_typescript(&args.out)
+                .with_context(|| format!("export TypeScript bindings to {}", args.out.display()))?;
+            println!("generated TypeScript bindings in {}", args.out.display());
+            Ok(())
+        }
     }
 }

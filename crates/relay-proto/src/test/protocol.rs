@@ -180,6 +180,15 @@ fn lease_verify_and_status_roundtrip() {
         }],
         active_leases: 1,
         revocations_total: 0,
+        leases: vec![LeaseView {
+            lease_id: "lease-1".into(),
+            endpoint_id: "echo@dev".into(),
+            cell_id: "cell-1".into(),
+            subject: "client@test".into(),
+            epoch: 1,
+            issued_at_unix_ms: 1,
+            expires_at_unix_ms: 2,
+        }],
     };
     let decoded: AdminStatusResponse =
         serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();

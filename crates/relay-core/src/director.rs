@@ -13,9 +13,9 @@ use axum::{Json, Router};
 use relay_proto::{
     AdminStatusResponse, CapabilityClaims, CellDrainRequest, CellRevokeRequest, CellRevokeResponse,
     CellView, DrainRequest, DrainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse,
-    LeaseGrant, LeaseVerifyRequest, LeaseVerifyResponse, ResolveRequest, ResolveResponse,
-    RevokeRequest, RevokeResponse, RouteView, TOKEN_ISSUER, TokenScope, ids::random_id,
-    now_unix_ms, validate_cell_id,
+    JwksView, LeaseGrant, LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, ResolveRequest,
+    ResolveResponse, RevokeRequest, RevokeResponse, RouteView, TOKEN_ISSUER, TokenScope,
+    ids::random_id, now_unix_ms, validate_cell_id,
 };
 use relay_store::{CellHeartbeat, CellRecord, RelayStore, WalCheckpointMode};
 
@@ -161,6 +161,7 @@ pub fn director_api_routes() -> Router<Arc<DirectorState>> {
         .route("/v1/admin/status", get(admin_status))
         .route("/v1/admin/revoke", post(admin_revoke))
         .route("/v1/admin/cells/{cell_id}/drain", post(admin_drain))
+        .route("/v1/admin/cells/{cell_id}/metrics", get(admin_cell_metrics))
         .route("/v1/internal/leases/verify", post(internal_verify_lease))
 }
 
@@ -191,8 +192,8 @@ pub async fn director_metrics(State(state): State<Arc<DirectorState>>) -> Respon
     metrics_response(&state.metrics)
 }
 
-async fn jwks(State(state): State<Arc<DirectorState>>) -> Json<jsonwebtoken::jwk::JwkSet> {
-    Json(state.authority.jwks().clone())
+async fn jwks(State(state): State<Arc<DirectorState>>) -> Json<JwksView> {
+    Json(state.authority.public_jwks().clone())
 }
 
 async fn cell_heartbeat(
@@ -317,6 +318,21 @@ async fn admin_status(
     let routes = state.store.list_routes().await?;
     let active_leases = state.store.count_active_leases(now).await?;
     let revocations_total = state.store.count_revocations().await?;
+    let lease_views = state
+        .store
+        .list_active_leases(now)
+        .await?
+        .into_iter()
+        .map(|lease| LeaseView {
+            lease_id: lease.lease_id,
+            endpoint_id: lease.endpoint_id,
+            cell_id: lease.cell_id,
+            subject: lease.subject,
+            epoch: lease.epoch,
+            issued_at_unix_ms: lease.issued_at_unix_ms,
+            expires_at_unix_ms: lease.expires_at_unix_ms,
+        })
+        .collect();
 
     let cell_views = cells
         .into_iter()
@@ -349,6 +365,7 @@ async fn admin_status(
         routes: route_views,
         active_leases,
         revocations_total,
+        leases: lease_views,
     }))
 }
 
@@ -427,6 +444,48 @@ async fn admin_revoke(
         notified_cells,
         kicked_splices,
     }))
+}
+
+async fn admin_cell_metrics(
+    State(state): State<Arc<DirectorState>>,
+    Path(cell_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state.require_admin(&headers).await?;
+    validate_cell_id(&cell_id).map_err(ApiError::from)?;
+    let Some(cell) = state.store.get_cell(&cell_id).await? else {
+        return Err(ApiError::not_found(
+            "cell_not_found",
+            format!("cell {cell_id} is unknown"),
+        ));
+    };
+    let url = format!("{}/metrics", cell.internal_url.trim_end_matches('/'));
+    let response = state.http.get(&url).send().await.map_err(|err| {
+        ApiError::service_unavailable(
+            "cell_metrics_unavailable",
+            format!("failed to fetch {url}: {err}"),
+        )
+    })?;
+    if !response.status().is_success() {
+        return Err(ApiError::service_unavailable(
+            "cell_metrics_unavailable",
+            format!("cell {cell_id} metrics returned HTTP {}", response.status()),
+        ));
+    }
+    let body = response.text().await.map_err(|err| {
+        ApiError::service_unavailable(
+            "cell_metrics_unavailable",
+            format!("failed to read cell metrics: {err}"),
+        )
+    })?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response())
 }
 
 async fn admin_drain(

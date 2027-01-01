@@ -9,6 +9,7 @@ pub mod metrics;
 mod rate_limit;
 pub mod server;
 pub mod tls;
+pub mod ui;
 
 pub use auth::{AuthError, TokenAuthority, TokenVerifier};
 pub use cell::{CellConfig, CellState};

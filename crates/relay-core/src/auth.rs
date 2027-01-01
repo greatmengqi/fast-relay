@@ -19,7 +19,9 @@ use jsonwebtoken::jwk::{
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
 };
-use relay_proto::{CapabilityClaims, TOKEN_ISSUER, TokenScope, hex, ids::random_id, now_unix_ms};
+use relay_proto::{
+    CapabilityClaims, JwkView, JwksView, TOKEN_ISSUER, TokenScope, hex, ids::random_id, now_unix_ms,
+};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use sha2::{Digest, Sha256};
@@ -79,6 +81,7 @@ pub struct TokenAuthority {
     encoding: EncodingKey,
     decoding: DecodingKey,
     jwks: JwkSet,
+    public_jwks: JwksView,
 }
 
 impl TokenAuthority {
@@ -136,6 +139,17 @@ impl TokenAuthority {
         let kid = format!("fr-{}", hex::encode(&kid_bytes));
         let decoding = DecodingKey::from_ec_components(&x, &y)
             .map_err(|err| AuthError::Crypto(err.to_string()))?;
+        let public_jwks = JwksView {
+            keys: vec![JwkView {
+                kty: "EC".to_owned(),
+                crv: "P-256".to_owned(),
+                x: x.clone(),
+                y: y.clone(),
+                public_key_use: "sig".to_owned(),
+                alg: "ES256".to_owned(),
+                kid: kid.clone(),
+            }],
+        };
         let jwk = Jwk {
             common: CommonParameters {
                 public_key_use: Some(PublicKeyUse::Signature),
@@ -159,6 +173,7 @@ impl TokenAuthority {
             encoding: EncodingKey::from_ec_der(der),
             decoding,
             jwks: JwkSet { keys: vec![jwk] },
+            public_jwks,
         })
     }
 
@@ -166,6 +181,12 @@ impl TokenAuthority {
     #[must_use]
     pub fn jwks(&self) -> &JwkSet {
         &self.jwks
+    }
+
+    /// Returns the TypeScript-exported public JWK document for `/v1/jwks.json`.
+    #[must_use]
+    pub fn public_jwks(&self) -> &JwksView {
+        &self.public_jwks
     }
 
     /// Key id embedded in token headers and JWKs.

@@ -6,12 +6,13 @@
 //! another (unidirectional permission model).
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Issuer claim value embedded in every token minted by fast-relay.
 pub const TOKEN_ISSUER: &str = "fast-relay";
 
 /// The capability granted by a token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenScope {
     /// Dialer/access side: may ask the Director to resolve an endpoint and obtain a lease.
@@ -38,15 +39,17 @@ impl TokenScope {
 }
 
 /// Claims embedded in every fast-relay capability token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CapabilityClaims {
     /// Token issuer (always [`TOKEN_ISSUER`]).
     pub iss: String,
     /// Subject: client id, host id, original subject for leases, or operator id.
     pub sub: String,
     /// Issued-at timestamp (seconds since Unix epoch).
+    #[ts(type = "number")]
     pub iat: u64,
     /// Expiry timestamp (seconds since Unix epoch).
+    #[ts(type = "number")]
     pub exp: u64,
     /// Unique token / lease identifier.
     pub jti: String,
