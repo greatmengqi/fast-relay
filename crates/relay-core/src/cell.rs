@@ -79,6 +79,17 @@ enum SpliceCancel {
     Shutdown,
 }
 
+impl SpliceCancel {
+    const fn drains_after_close(self) -> bool {
+        match self {
+            Self::Revoked | Self::Drained | Self::HostGone => true,
+            Self::Active | Self::Shutdown => false,
+        }
+    }
+}
+
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
 fn close_info(signal: SpliceCancel) -> (u16, &'static str) {
     match signal {
         SpliceCancel::Active => (1000, "normal"),
@@ -751,7 +762,6 @@ async fn run_dialer_splice(
             } else {
                 state.metrics.record_splice_opened(&state.config.role_label);
                 proxy_splice(state.clone(), dialer, host, &endpoint_id, &lease_id, signal).await;
-                state.metrics.record_splice_closed();
             }
         }
         WaitOutcome::TimedOut => {
@@ -785,9 +795,17 @@ async fn proxy_splice(
         stop.clone(),
         state.clone(),
     );
-    let forward_host_to_dialer = run_half(host_rx, dialer_tx, signal, stop, state);
-    tokio::join!(forward_dialer_to_host, forward_host_to_dialer);
+    let forward_host_to_dialer = run_half(host_rx, dialer_tx, signal, stop, state.clone());
+    let (dialer_half, host_half) = tokio::join!(forward_dialer_to_host, forward_host_to_dialer);
+    state.metrics.record_splice_closed();
+    tokio::join!(close_half(dialer_half), close_half(host_half));
     tracing::debug!(endpoint_id = %endpoint_id, lease_id = %lease_id, "splice closed");
+}
+
+struct HalfExit {
+    rx: SplitStream<WebSocket>,
+    tx: SplitSink<WebSocket, Message>,
+    drain_after_close: bool,
 }
 
 async fn run_half(
@@ -796,29 +814,36 @@ async fn run_half(
     cancel: Arc<SpliceSignal>,
     stop: CancellationToken,
     state: Arc<CellState>,
-) {
+) -> HalfExit {
     let mut code: u16 = 1000;
     let mut reason: &'static str = "normal";
+    let mut drain_after_close = false;
     loop {
         if cancel.token.is_cancelled() {
-            let (cancel_code, cancel_reason) = close_info(cancel.reason());
+            let signal = cancel.reason();
+            let (cancel_code, cancel_reason) = close_info(signal);
             code = cancel_code;
             reason = cancel_reason;
+            drain_after_close = signal.drains_after_close();
             break;
         }
         tokio::select! {
             biased;
             () = cancel.token.cancelled() => {
-                let (cancel_code, cancel_reason) = close_info(cancel.reason());
+                let signal = cancel.reason();
+                let (cancel_code, cancel_reason) = close_info(signal);
                 code = cancel_code;
                 reason = cancel_reason;
+                drain_after_close = signal.drains_after_close();
                 break;
             }
             () = stop.cancelled() => {
                 if cancel.token.is_cancelled() {
-                    let (cancel_code, cancel_reason) = close_info(cancel.reason());
+                    let signal = cancel.reason();
+                    let (cancel_code, cancel_reason) = close_info(signal);
                     code = cancel_code;
                     reason = cancel_reason;
+                    drain_after_close = signal.drains_after_close();
                 }
                 break;
             }
@@ -859,10 +884,42 @@ async fn run_half(
     {
         tracing::debug!(error = ?err, code, "failed to send splice close frame");
     }
-    if let Err(err) = tx.close().await {
-        tracing::debug!(error = ?err, "failed to close splice sink");
+    if let Err(err) = tx.flush().await {
+        tracing::debug!(error = ?err, code, "failed to flush splice close frame");
     }
     stop.cancel();
+    HalfExit {
+        rx,
+        tx,
+        drain_after_close,
+    }
+}
+
+async fn close_half(mut half: HalfExit) {
+    if half.drain_after_close {
+        drain_inbound_after_close(&mut half.rx).await;
+    }
+    if let Err(err) = half.tx.close().await {
+        tracing::debug!(error = ?err, "failed to close splice sink");
+    }
+}
+
+async fn drain_inbound_after_close(rx: &mut SplitStream<WebSocket>) {
+    let drain = async {
+        while let Some(incoming) = rx.next().await {
+            match incoming {
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Binary(_) | Message::Text(_) | Message::Ping(_) | Message::Pong(_)) => {
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, drain)
+        .await
+        .is_err()
+    {
+        tracing::debug!("timed out draining peer frames after splice close");
+    }
 }
 
 async fn splice_host(

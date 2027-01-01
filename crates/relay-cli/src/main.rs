@@ -327,11 +327,15 @@ fn parse_addr(value: &str) -> Result<SocketAddr> {
 }
 
 fn init_tracing(format: &str) -> Result<()> {
-    let filter = match EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(err) => {
-            eprintln!("warning: invalid RUST_LOG filter ({err}); defaulting to info");
-            EnvFilter::new("info")
+    let filter = if std::env::var_os("RUST_LOG").is_none() {
+        EnvFilter::new("info")
+    } else {
+        match EnvFilter::try_from_default_env() {
+            Ok(filter) => filter,
+            Err(err) => {
+                eprintln!("warning: invalid RUST_LOG filter ({err}); defaulting to info");
+                EnvFilter::new("info")
+            }
         }
     };
     if format.eq_ignore_ascii_case("json") {

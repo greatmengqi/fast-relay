@@ -64,6 +64,12 @@ fn client_ip(request: &axum::extract::Request) -> IpAddr {
         .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |info| (info.0).0.ip())
 }
 
+fn is_internal_or_observability_path(path: &str) -> bool {
+    matches!(path, "/healthz" | "/metrics" | "/v1/cells/heartbeat")
+        || path == "/v1/internal"
+        || path.starts_with("/v1/internal/")
+}
+
 fn rate_limited_response() -> Response {
     let body = ErrorResponse {
         error: "rate_limited".to_owned(),
@@ -78,7 +84,7 @@ pub(crate) async fn rate_limit_middleware(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if !state.enabled {
+    if !state.enabled || is_internal_or_observability_path(request.uri().path()) {
         return next.run(request).await;
     }
     if state.global.check().is_err() {

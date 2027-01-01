@@ -17,7 +17,7 @@ use relay_proto::{
     RevokeRequest, RevokeResponse, RouteView, TOKEN_ISSUER, TokenScope, ids::random_id,
     now_unix_ms, validate_cell_id,
 };
-use relay_store::{CellHeartbeat, CellRecord, RelayStore};
+use relay_store::{CellHeartbeat, CellRecord, RelayStore, WalCheckpointMode};
 
 use crate::auth::{
     ADMIN_SECRET_HEADER, INTERNAL_SECRET_HEADER, TokenAuthority, constant_time_eq,
@@ -496,12 +496,16 @@ async fn internal_verify_lease(
     Ok(Json(LeaseVerifyResponse { valid, reason }))
 }
 
-/// Background reaper that removes Cells whose heartbeat timed out.
+const REVOKED_LEASE_RETENTION_MS: u64 = 60_000;
+const WAL_TRUNCATE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Background reaper that removes stale Cells and prunes expired lease and WAL state.
 pub async fn director_reaper_loop(
     state: Arc<DirectorState>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     let interval = Duration::from_millis((state.config.cell_timeout_ms / 3).max(50));
+    let mut last_wal_truncate = Instant::now();
     loop {
         if shutdown.is_cancelled() {
             break;
@@ -514,6 +518,26 @@ pub async fn director_reaper_loop(
             }
             Ok(_) => {}
             Err(err) => tracing::error!(error = %err, "cell reaper failed"),
+        }
+        match state
+            .store
+            .cleanup_expired_leases(now, REVOKED_LEASE_RETENTION_MS)
+            .await
+        {
+            Ok(deleted) if deleted > 0 => {
+                tracing::debug!(deleted, "pruned expired leases");
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "lease cleanup failed"),
+        }
+        let checkpoint_mode = if last_wal_truncate.elapsed() >= WAL_TRUNCATE_INTERVAL {
+            last_wal_truncate = Instant::now();
+            WalCheckpointMode::Truncate
+        } else {
+            WalCheckpointMode::Passive
+        };
+        if let Err(err) = state.store.checkpoint_wal(checkpoint_mode).await {
+            tracing::warn!(error = %err, mode = ?checkpoint_mode, "wal checkpoint failed");
         }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}

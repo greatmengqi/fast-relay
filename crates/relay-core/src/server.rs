@@ -118,7 +118,10 @@ fn base_host(addr: SocketAddr) -> String {
 }
 
 fn build_http_client(trust_cert_path: Option<&Path>) -> Result<reqwest::Client, CoreError> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(32)
+        .pool_idle_timeout(Duration::from_secs(15));
     if let Some(path) = trust_cert_path {
         let pem = std::fs::read(path).map_err(|err| {
             CoreError::Config(format!(

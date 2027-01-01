@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use relay_core::{ServerConfig, start_combined};
-use relay_proto::{ErrorResponse, RevokeRequest, TokenScope};
+use relay_proto::{ErrorResponse, ResolveRequest, RevokeRequest, TokenScope};
 use support::{ENDPOINT, fetch_metrics, loopback_ephemeral, temp_dir};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -27,12 +27,25 @@ async fn per_ip_rate_limit_rejects_with_429_json_and_metric() {
     .await
     .expect("start combined");
     let client = reqwest::Client::new();
-    let health = format!("{}/healthz", server.http_url);
+    let resolve_url = format!("{}/v1/resolve", server.http_url);
+    let resolve_body = ResolveRequest {
+        endpoint_id: ENDPOINT.to_owned(),
+    };
 
-    let first = client.get(&health).send().await.expect("first health");
-    assert_eq!(first.status().as_u16(), 200);
+    let first = client
+        .post(&resolve_url)
+        .json(&resolve_body)
+        .send()
+        .await
+        .expect("first resolve");
+    assert_ne!(first.status().as_u16(), 429);
 
-    let limited = client.get(&health).send().await.expect("second health");
+    let limited = client
+        .post(&resolve_url)
+        .json(&resolve_body)
+        .send()
+        .await
+        .expect("second resolve");
     assert_eq!(limited.status().as_u16(), 429);
     let body: ErrorResponse = limited.json().await.expect("429 json");
     assert_eq!(body.error, "rate_limited");
@@ -55,19 +68,24 @@ async fn global_rate_limit_rejects_with_429_json_and_metric() {
     .await
     .expect("start combined");
     let client = reqwest::Client::new();
-    let health = format!("{}/healthz", server.http_url);
+    let resolve_url = format!("{}/v1/resolve", server.http_url);
+    let resolve_body = ResolveRequest {
+        endpoint_id: ENDPOINT.to_owned(),
+    };
 
-    assert_eq!(
-        client
-            .get(&health)
-            .send()
-            .await
-            .expect("first health")
-            .status()
-            .as_u16(),
-        200
-    );
-    let limited = client.get(&health).send().await.expect("second health");
+    let first = client
+        .post(&resolve_url)
+        .json(&resolve_body)
+        .send()
+        .await
+        .expect("first resolve");
+    assert_ne!(first.status().as_u16(), 429);
+    let limited = client
+        .post(&resolve_url)
+        .json(&resolve_body)
+        .send()
+        .await
+        .expect("second resolve");
     assert_eq!(limited.status().as_u16(), 429);
     let body: ErrorResponse = limited.json().await.expect("429 json");
     assert_eq!(body.error, "rate_limited");
