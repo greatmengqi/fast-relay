@@ -13,6 +13,10 @@ E2EE keys are negotiated directly between host and client.
 - **Zero inbound on the host**: hosts only make outbound WebSocket connections.
 - **Blind relay**: after a small JSON handshake, Cells forward ChaCha20-Poly1305
   ciphertext records and never hold data-plane keys or plaintext.
+- **Single-splice multiplexing (`mux_v1`)**: one E2EE splice can carry many
+  concurrent logical TCP streams with independent flow control, half-close,
+  and per-stream reset. Legacy raw single-stream clients still negotiate `raw`
+  automatically, and the Cell remains completely blind to streams and frames.
 - **Capability security**: ES256 (P-256) JWTs bound to one scope and one endpoint,
   short-TTL leases bound to one Cell, real-time revocation, drain, and quotas.
 - **Rust workspace**: 5 crates, edition 2024, Rust 1.96, SQLite persistence behind
@@ -28,10 +32,10 @@ state machines and the threat model.
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `relay-proto` | `crates/relay-proto` | Wire types, capability claims, handshake frames, ids, shared constants & validation. |
+| `relay-proto` | `crates/relay-proto` | Wire types, capability claims, handshake frames, binary mux frames, ids, shared constants & validation. |
 | `relay-store` | `crates/relay-store` | `RelayStore` trait + SQLite implementation with migrations (Cells, Cell endpoints, sticky routes, leases, revocations). |
 | `relay-core` | `crates/relay-core` | Director control plane, Cell data plane, ES256 authority/JWKS verification, metrics, combined/director/cell startup. |
-| `relay-sdk` | `crates/relay-sdk` | `HostAgent` (outbound Control + E2EE splice host), `ClientDialer` (resolve + E2EE splice dialer), X25519/HKDF/ChaCha20-Poly1305 record layer. |
+| `relay-sdk` | `crates/relay-sdk` | `HostAgent`, `ClientDialer`, `MuxSession`/`MuxStream`/`MuxTunnel`, X25519/HKDF/ChaCha20-Poly1305 record layer, WebSocket TLS setup. |
 | `relay-cli` | `crates/relay-cli` | `fast-relay` binary: `serve`, `status`, `revoke`, `cell drain`, `token issue`, `expose`, `dial`. |
 
 ## Quick start (single-process combined mode)
@@ -55,19 +59,24 @@ CLIENT_TOKEN=$(fast-relay --data-dir .fast-relay token issue \
   --scope client --endpoint echo@dev --subject client-a --ttl 3600 | jq -r .token)
 
 # Expose a local TCP service (any echo/TCP server) as endpoint echo@dev.
-# This process makes only outbound connections.
+# This process makes only outbound connections and accepts both mux and raw
+# clients automatically (--max-streams caps concurrent logical streams).
 fast-relay expose \
   --endpoint echo@dev \
   --target 127.0.0.1:8080 \
   --cell ws://127.0.0.1:9000 \
-  --token "$HOST_TOKEN"
+  --token "$HOST_TOKEN" \
+  --max-streams 128
 
-# In another terminal: listen locally on 127.0.0.1:7000 and forward each TCP
-# connection through resolve -> Cell splice -> E2EE handshake -> host target.
+# In another terminal: listen locally on 127.0.0.1:7000 and forward all TCP
+# connections over one shared mux_v1 E2EE splice (the default mode).
+# Use --mode raw for a legacy raw splice per connection.
 fast-relay --director http://127.0.0.1:9000 dial \
   --endpoint echo@dev \
   --listen 127.0.0.1:7000 \
-  --token "$CLIENT_TOKEN"
+  --token "$CLIENT_TOKEN" \
+  --mode mux \
+  --max-streams 128
 
 # Local usage: everything written to 127.0.0.1:7000 is echoed by the target.
 printf 'hello fast-relay\n' | nc 127.0.0.1 7000
@@ -135,7 +144,7 @@ Useful server flags (all have TOML-file equivalents):
 | `--lease-ttl <secs>` | `30` | Lease token TTL. |
 | `--cell-timeout-ms <ms>` | `5000` | Director marks a Cell unhealthy after this heartbeat gap. |
 | `--heartbeat-interval-ms <ms>` | `500` | Cell heartbeat cadence. |
-| `--max-splices-per-endpoint <n>` | `4` | Concurrent inbound splice quota per endpoint per Cell. |
+| `--max-splices-per-endpoint <n>` | `4` | Concurrent inbound splice quota per endpoint per Cell. With `mux_v1`, one splice carries many logical streams, so a quota of `1` is often enough. |
 | `--host-timeout-ms <ms>` | `5000` | How long the Cell waits for the host to join an `OpenSplice`. |
 | `--cell-capacity <n>` | `1024` | Hard cap on concurrent splices per Cell (also advertised). |
 | `--config <file.toml>` | - | Load defaults from TOML; explicit CLI flags override file values. |
@@ -169,8 +178,8 @@ Environment variables: `FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`,
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | Revoke leases and kick in-flight splices in real time. |
 | `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | Mark a Cell draining; optional deadline closes remaining splices. |
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>]` | Mint an ES256 capability token from `<data-dir>/signing-key.pem`. |
-| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token>` | Run a `HostAgent`: Control connection + E2EE splice host. |
-| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token>` | Local TCP listener that resolves and dials per connection. |
+| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>]` | Run a `HostAgent`: Control connection + E2EE splice host; serves both `mux_v1` and `raw` clients. |
+| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>]` | Local TCP listener; default `mux` shares one lazily connected splice across local connections, `raw` resolves and dials one splice per connection. |
 
 All JSON-producing commands print pretty-printed JSON to stdout and fail with a
 non-zero exit code and diagnostic on API errors.
@@ -208,6 +217,34 @@ The integration suite runs real loopback TCP and WebSocket servers with no mocks
    expired capability/lease tokens are rejected (401), the per-endpoint quota
    rejects a second concurrent splice (429) without affecting the first, and
    closing the splice releases the slot.
+5. `mux_quota_blind_relay` (`crates/relay-core/tests/mux_quota_blind_relay.rs`):
+   with `max_splices_per_endpoint = 1`, 20 concurrent logical streams exchange
+   distinct payloads over one mux splice; the Cell gauge
+   `fast_relay_splices == 1`, and `TrafficObserver` sees no plaintext markers
+   and no decodable mux frames.
+6. `mux_stream_isolation` (`mux_stream_isolation.rs`): one stream half-closes
+   (`shutdown` -> `Fin`) and still reads the complete echoed response, another
+   is actively `Reset`, and unrelated streams continue round-tripping.
+7. `mux_large_transfer` (`mux_large_transfer.rs`): four concurrent 768 KiB
+   transfers stay byte-identical while a 3 MiB slow-consumer stream is stalled
+   by flow-control backpressure, then drains completely with no deadlock or
+   truncation.
+8. `mux_revoke_cascade` (`mux_revoke_cascade.rs`): in-flight `revoke` closes the
+   mux splice with 4001 and propagates explicit 4001/revoked errors to all
+   active streams promptly; the old lease is rejected (401) and a fresh mux
+   lease still works.
+9. `mux_stream_limit` (`mux_stream_limit.rs`): exceeding a configured stream
+   limit is rejected cleanly (host `Reset(StreamLimitExceeded)` or client
+   `SdkError::StreamLimitExceeded`) without affecting the session or active
+   streams, and freeing a slot allows a replacement stream.
+10. `mux_tunnel_and_raw_compat` (`mux_tunnel_and_raw_compat.rs`): raw
+    `ClientDialer::connect` still works alongside mux; `MuxTunnel` lazily shares
+    one splice, rebuilds on the next stream after host disconnection (4404
+    cascade), and propagates auth failures normally.
+11. `cli_expose_dial_mux` (`crates/relay-cli/tests/cli_expose_dial_mux.rs`):
+    compiled `expose` + default-mux `dial` under
+    `max_splices_per_endpoint = 1` carry 16 concurrent ~50 KiB local TCP
+    connections over a single splice (`fast_relay_splices 1`).
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` and `cli_expose_dial_smoke.rs`
 additionally execute the compiled `fast-relay` binary for `serve`,
@@ -230,9 +267,22 @@ additionally execute the compiled `fast-relay` binary for `serve`,
   `4009` superseded, `4401` unauthorized, `4403` forbidden, `4404` endpoint
   offline/host gone, `4408` host timeout, `4400` protocol error.
 - E2EE record layer: X25519 ephemeral exchange in JSON handshake frames, HKDF-SHA256
-  per-direction keys salted with both public keys and the splice id,
-  ChaCha20-Poly1305 with 96-bit deterministic counter nonces and splice-bound AAD.
-  Max plaintext chunk is 32 KiB.
+  per-direction keys salted with both public keys, the splice id and the
+  negotiated framing mode tag, ChaCha20-Poly1305 with 96-bit deterministic
+  counter nonces and splice-bound AAD. Max plaintext chunk is 32 KiB.
+- Framing mode negotiation: `ClientHello`/`ServerHello` carry `mode`
+  (`raw` or `mux_v1`; a missing field decodes as `raw` for legacy peers). The
+  host echoes the requested mode, the dialer rejects a mismatch instead of
+  silently downgrading, and the mode tag is bound into the HKDF transcript
+  salt.
+- Mux layer (`mux_v1`): a 13-byte binary header (kind, stream id, arg, payload
+  length) with `Open`, `Data`, `Fin`, `Reset`, `WindowUpdate`, and `GoAway`
+  frames, all encrypted inside E2EE records; every encoded frame is at most
+  32 KiB and automatically sliced. Client stream ids increase monotonically by
+  2. Each stream has an independent 256 KiB initial receive/send window; a
+  receiver sends `WindowUpdate` after consuming at least half, bounding memory
+  and preventing head-of-line blocking. Default `max_concurrent_streams` is
+  128.
 
 ## Security boundary (V1 MVP)
 
@@ -273,8 +323,11 @@ Read this before exposing anything sensitive.
   `--endpoint <id>` to invalidate them.
 - **Quotas**: per-endpoint concurrent inbound splice quota and Cell-wide capacity
   are enforced in-memory on each Cell and reset on restart; capacity is also
-  advertised in heartbeats. There is no distributed rate limiter or per-token
-  rate limiting in V1.
+  advertised in heartbeats. A single `mux_v1` splice can carry many logical
+  streams, so the effective number of TCP connections per splice is bounded by
+  the negotiated `max_concurrent_streams`, not by the splice quota; configure
+  both `max_splices_per_endpoint` and `--max-streams` for your workload. There
+  is no distributed rate limiter or per-token rate limiting in V1.
 - **Observability**: `/healthz`, `/metrics` and `/v1/jwks.json` are unauthenticated
   (Prometheus metrics contain counters only, no payloads or tokens). Restrict
   network access accordingly.

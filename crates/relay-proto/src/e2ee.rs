@@ -13,6 +13,28 @@ pub const E2EE_VERSION: u8 = 1;
 /// X25519 public key length in bytes.
 pub const X25519_PUBLIC_KEY_BYTES: usize = 32;
 
+/// Data-plane framing mode negotiated during the E2EE handshake.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandshakeMode {
+    /// Legacy single-stream secure stream.
+    #[default]
+    Raw,
+    /// Multiplexed stream layer (`mux_v1`) carried inside E2EE records.
+    MuxV1,
+}
+
+impl HandshakeMode {
+    /// Stable byte mixed into the HKDF transcript salt to bind the mode.
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Raw => 0,
+            Self::MuxV1 => 1,
+        }
+    }
+}
+
 /// First plaintext frames exchanged over a splice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -25,6 +47,9 @@ pub enum HandshakeFrame {
         splice_id: String,
         /// Hex-encoded 32-byte X25519 public key.
         public_key: String,
+        /// Requested data-plane framing mode (missing means legacy `raw`).
+        #[serde(default)]
+        mode: HandshakeMode,
     },
     /// Host → dialer: ephemeral X25519 public key.
     ServerHello {
@@ -34,6 +59,9 @@ pub enum HandshakeFrame {
         splice_id: String,
         /// Hex-encoded 32-byte X25519 public key.
         public_key: String,
+        /// Selected data-plane framing mode (missing means legacy `raw`).
+        #[serde(default)]
+        mode: HandshakeMode,
     },
 }
 
@@ -59,6 +87,14 @@ impl HandshakeFrame {
     pub fn splice_id(&self) -> &str {
         match self {
             Self::ClientHello { splice_id, .. } | Self::ServerHello { splice_id, .. } => splice_id,
+        }
+    }
+
+    /// Returns the framing mode carried by the frame.
+    #[must_use]
+    pub fn mode(&self) -> HandshakeMode {
+        match self {
+            Self::ClientHello { mode, .. } | Self::ServerHello { mode, .. } => *mode,
         }
     }
 

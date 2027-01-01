@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
+use relay_proto::HandshakeMode;
 use relay_proto::ids::random_id;
 use relay_proto::protocol::{ResolveRequest, ResolveResponse, validate_ws_url};
 use serde_json::json;
 
 use crate::error::SdkError;
+use crate::mux::{MuxConfig, MuxSession};
 use crate::transport::{SecureStream, client_handshake, connect_ws, init_crypto_provider};
 
 /// Default timeout for the E2EE handshake over a fresh splice.
@@ -145,6 +147,44 @@ impl ClientDialer {
         &self,
         resolved: &ResolveResponse,
     ) -> Result<SecureStream, SdkError> {
+        self.open_resolved(resolved, HandshakeMode::Raw).await
+    }
+
+    /// Resolves then connects a multiplexed (`mux_v1`) splice session.
+    ///
+    /// # Errors
+    /// Returns resolve errors, splice rejection errors, or handshake errors.
+    pub async fn connect_mux(&self) -> Result<MuxSession, SdkError> {
+        self.connect_mux_with_config(MuxConfig::default()).await
+    }
+
+    /// Resolves then connects a multiplexed (`mux_v1`) splice with `config`.
+    ///
+    /// # Errors
+    /// Returns resolve errors, splice rejection errors, or handshake errors.
+    pub async fn connect_mux_with_config(&self, config: MuxConfig) -> Result<MuxSession, SdkError> {
+        let resolved = self.resolve().await?;
+        self.connect_mux_resolved(&resolved, config).await
+    }
+
+    /// Connects a multiplexed (`mux_v1`) session to an already resolved lease.
+    ///
+    /// # Errors
+    /// Returns splice rejection errors, handshake errors, or mux setup errors.
+    pub async fn connect_mux_resolved(
+        &self,
+        resolved: &ResolveResponse,
+        config: MuxConfig,
+    ) -> Result<MuxSession, SdkError> {
+        let secure = self.open_resolved(resolved, HandshakeMode::MuxV1).await?;
+        MuxSession::client(secure, config)
+    }
+
+    async fn open_resolved(
+        &self,
+        resolved: &ResolveResponse,
+        mode: HandshakeMode,
+    ) -> Result<SecureStream, SdkError> {
         if resolved.endpoint_id != self.config.endpoint_id {
             return Err(SdkError::Handshake(format!(
                 "director resolved endpoint {:?} but dialer requested {:?}",
@@ -156,7 +196,7 @@ impl ClientDialer {
         let splice_id = random_id("splice");
         let url = format!("{cell_base}/v1/splice?splice_id={splice_id}");
         let ws = connect_ws(&url, &resolved.lease_token).await?;
-        client_handshake(ws, &splice_id, self.config.handshake_timeout).await
+        client_handshake(ws, &splice_id, self.config.handshake_timeout, mode).await
     }
 }
 

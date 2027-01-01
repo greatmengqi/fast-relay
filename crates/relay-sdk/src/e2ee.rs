@@ -14,7 +14,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hmac::{Hmac, Mac};
-use relay_proto::e2ee::{E2EE_VERSION, HandshakeFrame, X25519_PUBLIC_KEY_BYTES};
+use relay_proto::e2ee::{E2EE_VERSION, HandshakeFrame, HandshakeMode, X25519_PUBLIC_KEY_BYTES};
 use relay_proto::protocol::{AEAD_TAG_BYTES, MAX_PLAINTEXT_CHUNK_BYTES, MAX_SPLICE_FRAME_BYTES};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -68,13 +68,20 @@ impl EphemeralKey {
         relay_proto::hex::encode(self.public.as_bytes())
     }
 
-    /// Builds the dialer's `ClientHello` frame.
+    /// Builds the dialer's `ClientHello` frame using the legacy raw mode.
     #[must_use]
     pub fn client_hello(&self, splice_id: &str) -> HandshakeFrame {
+        self.client_hello_with_mode(splice_id, HandshakeMode::Raw)
+    }
+
+    /// Builds the dialer's `ClientHello` frame requesting `mode`.
+    #[must_use]
+    pub fn client_hello_with_mode(&self, splice_id: &str, mode: HandshakeMode) -> HandshakeFrame {
         HandshakeFrame::ClientHello {
             version: E2EE_VERSION,
             splice_id: splice_id.to_owned(),
             public_key: self.public_hex(),
+            mode,
         }
     }
 
@@ -93,6 +100,7 @@ impl EphemeralKey {
             version,
             splice_id,
             public_key,
+            mode,
         } = server_hello
         else {
             return Err(SdkError::Handshake(
@@ -109,6 +117,7 @@ impl EphemeralKey {
             client_public,
             host_public_bytes,
             expected_splice_id,
+            *mode,
             E2eeRole::Dialer,
         )
     }
@@ -128,6 +137,7 @@ impl EphemeralKey {
             version,
             splice_id,
             public_key,
+            mode,
         } = client_hello
         else {
             return Err(SdkError::Handshake(
@@ -145,6 +155,7 @@ impl EphemeralKey {
             client_public_bytes,
             host_public_bytes,
             expected_splice_id,
+            *mode,
             E2eeRole::Host,
         )
     }
@@ -202,6 +213,7 @@ fn derive_session(
     client_public: [u8; 32],
     host_public: [u8; 32],
     splice_id: &str,
+    mode: HandshakeMode,
     role: E2eeRole,
 ) -> Result<E2eeSession, SdkError> {
     let shared = secret.diffie_hellman(peer_public);
@@ -210,11 +222,12 @@ fn derive_session(
             "x25519 shared secret is non-contributory (low-order public key)".to_owned(),
         ));
     }
-    let mut salt_input = Vec::with_capacity(SALT_LABEL.len() + 64 + splice_id.len());
+    let mut salt_input = Vec::with_capacity(SALT_LABEL.len() + 65 + splice_id.len());
     salt_input.extend_from_slice(SALT_LABEL);
     salt_input.extend_from_slice(&client_public);
     salt_input.extend_from_slice(&host_public);
     salt_input.extend_from_slice(splice_id.as_bytes());
+    salt_input.push(mode.tag());
     let salt = Sha256::digest(&salt_input);
     let prk = hmac_sha256(&salt, shared.as_bytes())?;
     let client_to_host = hkdf_expand_32(&prk, INFO_CLIENT_TO_HOST)?;
@@ -239,6 +252,7 @@ fn derive_session(
         send,
         recv,
         splice_id: splice_id.to_owned(),
+        mode,
     })
 }
 
@@ -396,6 +410,7 @@ pub struct E2eeSession {
     send: RecordSender,
     recv: RecordReceiver,
     splice_id: String,
+    mode: HandshakeMode,
 }
 
 impl E2eeSession {
@@ -403,6 +418,12 @@ impl E2eeSession {
     #[must_use]
     pub fn splice_id(&self) -> &str {
         &self.splice_id
+    }
+
+    /// Framing mode bound into the handshake transcript.
+    #[must_use]
+    pub fn mode(&self) -> HandshakeMode {
+        self.mode
     }
 
     /// Seals one plaintext chunk into a single record.

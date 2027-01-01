@@ -114,3 +114,24 @@ impl<T, E> ResultExt<T, E> for Result<T, E> {
         }
     }
 }
+
+pub async fn fetch_metrics(http_url: &str) -> String {
+    reqwest::Client::new()
+        .get(format!("{http_url}/metrics"))
+        .send()
+        .await
+        .expect("metrics request")
+        .error_for_status()
+        .expect("metrics 2xx")
+        .text()
+        .await
+        .expect("metrics text")
+}
+
+pub fn parse_metric(metrics: &str, name: &str) -> Option<u64> {
+    let prefix = format!("{name} ");
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}

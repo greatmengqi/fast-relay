@@ -18,6 +18,7 @@ fn handshake(splice_id: &str) -> (E2eeSession, E2eeSession) {
         version: E2EE_VERSION,
         splice_id: splice_id.to_owned(),
         public_key: server_key.public_hex(),
+        mode: HandshakeMode::Raw,
     };
     let client = client_key
         .derive_dialer(&server_hello, splice_id)
@@ -81,6 +82,7 @@ fn splice_id_mismatch_is_rejected() {
         version: E2EE_VERSION,
         splice_id: "splice_b".to_owned(),
         public_key: EphemeralKey::generate().public_hex(),
+        mode: HandshakeMode::Raw,
     };
     let error = client_key
         .derive_dialer(&server_hello, "splice_a")
@@ -95,6 +97,7 @@ fn wrong_frame_kind_is_rejected() {
         version: E2EE_VERSION,
         splice_id: "splice_wrong".to_owned(),
         public_key: client_key.public_hex(),
+        mode: HandshakeMode::Raw,
     };
     let error = client_key
         .derive_dialer(&wrong, "splice_wrong")
@@ -109,6 +112,7 @@ fn low_order_public_key_is_rejected() {
         version: E2EE_VERSION,
         splice_id: "splice_zero".to_owned(),
         public_key: "0".repeat(64),
+        mode: HandshakeMode::Raw,
     };
     let error = client_key
         .derive_dialer(&all_zero, "splice_zero")
@@ -142,4 +146,69 @@ fn handshake_frames_serialize_on_the_wire() {
     } else {
         panic!("expected ClientHello");
     }
+}
+
+fn key_from_seed(seed: u8) -> EphemeralKey {
+    let secret = StaticSecret::from([seed; 32]);
+    let public = PublicKey::from(&secret);
+    EphemeralKey { secret, public }
+}
+
+#[test]
+fn handshake_mode_is_bound_into_transcript() {
+    let splice_id = "splice_mode_binding";
+
+    let raw_client_key = key_from_seed(11);
+    let raw_server_key = key_from_seed(22);
+    let raw_hello = raw_client_key.client_hello_with_mode(splice_id, HandshakeMode::Raw);
+    let raw_reply = HandshakeFrame::ServerHello {
+        version: E2EE_VERSION,
+        splice_id: splice_id.to_owned(),
+        public_key: raw_server_key.public_hex(),
+        mode: HandshakeMode::Raw,
+    };
+    let mut raw_client = raw_client_key
+        .derive_dialer(&raw_reply, splice_id)
+        .expect("raw client session");
+    let mut raw_host = raw_server_key
+        .derive_host(&raw_hello, splice_id)
+        .expect("raw host session");
+    assert_eq!(raw_client.mode(), HandshakeMode::Raw);
+    assert_eq!(raw_host.mode(), HandshakeMode::Raw);
+
+    let mux_client_key = key_from_seed(11);
+    let mux_server_key = key_from_seed(22);
+    let mux_hello = mux_client_key.client_hello_with_mode(splice_id, HandshakeMode::MuxV1);
+    let mux_reply = HandshakeFrame::ServerHello {
+        version: E2EE_VERSION,
+        splice_id: splice_id.to_owned(),
+        public_key: mux_server_key.public_hex(),
+        mode: HandshakeMode::MuxV1,
+    };
+    let mut mux_host = mux_server_key
+        .derive_host(&mux_hello, splice_id)
+        .expect("mux host session");
+    assert_eq!(mux_host.mode(), HandshakeMode::MuxV1);
+    let mut mux_client = mux_client_key
+        .derive_dialer(&mux_reply, splice_id)
+        .expect("mux client session");
+    assert_eq!(mux_client.mode(), HandshakeMode::MuxV1);
+
+    // The negotiated mode is mixed into the transcript salt: records sealed
+    // under the raw transcript must not open under the mux transcript even
+    // though both sides used identical ephemeral keys and splice id.
+    let raw_record = raw_client.seal(b"raw-transcript").expect("seal raw");
+    assert!(matches!(
+        mux_host.open(&raw_record),
+        Err(SdkError::Crypto(_))
+    ));
+    let mux_record = mux_client.seal(b"mux-transcript").expect("seal mux");
+    assert!(matches!(
+        raw_host.open(&mux_record),
+        Err(SdkError::Crypto(_))
+    ));
+    assert_eq!(
+        mux_host.open(&mux_record).expect("open mux record"),
+        b"mux-transcript"
+    );
 }

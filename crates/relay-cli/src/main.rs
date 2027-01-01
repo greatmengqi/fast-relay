@@ -11,7 +11,8 @@ use relay_proto::{
     validate_cell_id, validate_endpoint_id, validate_resource_id,
 };
 use relay_sdk::{
-    ClientConfig, ClientDialer, HostAgent, HostConfig, bridge_secure_tcp, init_crypto_provider,
+    ClientConfig, ClientDialer, HostAgent, HostConfig, MuxConfig, MuxTunnel, bridge_mux_stream_tcp,
+    bridge_secure_tcp, init_crypto_provider,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -232,6 +233,17 @@ struct ExposeArgs {
     /// Host capability token (host_control scope bound to --endpoint).
     #[arg(long, env = "FAST_RELAY_HOST_TOKEN")]
     token: String,
+    /// Maximum concurrent logical streams accepted per mux splice.
+    #[arg(long, default_value_t = 128)]
+    max_streams: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DialMode {
+    /// Multiplex all local connections over one E2EE splice (default).
+    Mux,
+    /// Open one raw E2EE splice per local connection (legacy behavior).
+    Raw,
 }
 
 #[derive(Debug, Args)]
@@ -245,6 +257,12 @@ struct DialArgs {
     /// Client capability token (client_connect scope bound to --endpoint).
     #[arg(long, env = "FAST_RELAY_CLIENT_TOKEN")]
     token: String,
+    /// Framing mode: mux (default) shares one splice; raw dials per connection.
+    #[arg(long, value_enum, default_value_t = DialMode::Mux)]
+    mode: DialMode,
+    /// Maximum concurrent logical streams per mux splice.
+    #[arg(long, default_value_t = 128)]
+    max_streams: usize,
 }
 
 fn parse_role(value: &str) -> Result<Role, String> {
@@ -542,7 +560,11 @@ fn run_token_issue(data_dir: &Path, args: TokenIssueArgs) -> Result<()> {
 
 async fn run_expose(args: ExposeArgs) -> Result<()> {
     validate_endpoint_id(&args.endpoint).context("invalid --endpoint")?;
-    let config = HostConfig::new(args.cell, args.token, args.endpoint, args.target);
+    if args.max_streams == 0 {
+        bail!("--max-streams must be greater than zero");
+    }
+    let config = HostConfig::new(args.cell, args.token, args.endpoint, args.target)
+        .with_max_concurrent_streams(args.max_streams);
     let handle = HostAgent::start(config).await?;
     tracing::info!(
         cell_id = %handle.cell_id(),
@@ -558,12 +580,22 @@ async fn run_expose(args: ExposeArgs) -> Result<()> {
 
 async fn run_dial(director: String, args: DialArgs) -> Result<()> {
     validate_endpoint_id(&args.endpoint).context("invalid --endpoint")?;
+    if args.max_streams == 0 {
+        bail!("--max-streams must be greater than zero");
+    }
     let listen = parse_addr(&args.listen)?;
     let client = ClientDialer::new(ClientConfig::new(
         director,
         args.token,
         args.endpoint.clone(),
     ))?;
+    let tunnel = match args.mode {
+        DialMode::Mux => Some(std::sync::Arc::new(MuxTunnel::new(
+            client.clone(),
+            MuxConfig::default().with_max_concurrent_streams(args.max_streams),
+        ))),
+        DialMode::Raw => None,
+    };
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind {listen}"))?;
@@ -571,6 +603,8 @@ async fn run_dial(director: String, args: DialArgs) -> Result<()> {
     tracing::info!(
         listen = %local_addr,
         endpoint = %args.endpoint,
+        mode = ?args.mode,
+        max_streams = args.max_streams,
         "dialer listening; press Ctrl-C to stop"
     );
     let shutdown = tokio::signal::ctrl_c();
@@ -584,33 +618,55 @@ async fn run_dial(director: String, args: DialArgs) -> Result<()> {
             }
             accepted = listener.accept() => {
                 let (tcp, peer) = accepted.context("accept local TCP connection")?;
-                let client = client.clone();
-                tokio::spawn(async move {
-                    let resolved = match client.resolve().await {
-                        Ok(resolved) => resolved,
-                        Err(err) => {
-                            tracing::warn!(peer = %peer, error = %err, "resolve failed");
-                            return;
-                        }
-                    };
-                    let stream = match client.connect_resolved(&resolved).await {
-                        Ok(stream) => stream,
-                        Err(err) => {
-                            tracing::warn!(
-                                peer = %peer,
-                                cell_id = %resolved.cell_id,
-                                error = %err,
-                                "splice connect failed"
-                            );
-                            return;
-                        }
-                    };
-                    if let Err(err) = bridge_secure_tcp(stream, tcp).await {
-                        tracing::debug!(peer = %peer, error = %err, "dial bridge ended");
+                match &tunnel {
+                    Some(tunnel) => {
+                        let tunnel = std::sync::Arc::clone(tunnel);
+                        tokio::spawn(async move {
+                            let stream = match tunnel.open_stream().await {
+                                Ok(stream) => stream,
+                                Err(err) => {
+                                    tracing::warn!(peer = %peer, error = %err, "mux open stream failed");
+                                    return;
+                                }
+                            };
+                            if let Err(err) = bridge_mux_stream_tcp(stream, tcp).await {
+                                tracing::debug!(peer = %peer, error = %err, "mux dial bridge ended");
+                            }
+                        });
                     }
-                });
+                    None => {
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            let resolved = match client.resolve().await {
+                                Ok(resolved) => resolved,
+                                Err(err) => {
+                                    tracing::warn!(peer = %peer, error = %err, "resolve failed");
+                                    return;
+                                }
+                            };
+                            let stream = match client.connect_resolved(&resolved).await {
+                                Ok(stream) => stream,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        peer = %peer,
+                                        cell_id = %resolved.cell_id,
+                                        error = %err,
+                                        "splice connect failed"
+                                    );
+                                    return;
+                                }
+                            };
+                            if let Err(err) = bridge_secure_tcp(stream, tcp).await {
+                                tracing::debug!(peer = %peer, error = %err, "dial bridge ended");
+                            }
+                        });
+                    }
+                }
             }
         }
+    }
+    if let Some(tunnel) = tunnel {
+        tunnel.close().await;
     }
     Ok(())
 }

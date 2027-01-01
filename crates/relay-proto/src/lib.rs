@@ -9,11 +9,13 @@ pub mod claims;
 pub mod e2ee;
 pub mod hex;
 pub mod ids;
+pub mod mux;
 pub mod protocol;
 
 pub use claims::{CapabilityClaims, TOKEN_ISSUER, TokenScope};
-pub use e2ee::{E2EE_VERSION, HandshakeFrame};
+pub use e2ee::{E2EE_VERSION, HandshakeFrame, HandshakeMode};
 pub use ids::{validate_cell_id, validate_endpoint_id, validate_resource_id};
+pub use mux::{MuxFrame, ResetCode};
 pub use protocol::{
     AdminStatusResponse, CellDrainRequest, CellDrainResponse, CellRevokeRequest,
     CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse, ErrorResponse,
