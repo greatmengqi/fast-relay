@@ -47,7 +47,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install frontend dependencies
-        run: npm ci --prefix web
+        run: npm ci --prefix web --registry=https://registry.npmjs.org/
 
       - name: Build Director console
         run: npm --prefix web run build
