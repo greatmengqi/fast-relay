@@ -82,6 +82,26 @@ pub struct ServerConfig {
     pub cell_capacity: u32,
     /// How long the Cell waits for the host to dial back after `OpenSplice`.
     pub host_timeout_ms: u64,
+    /// Optional PEM certificate chain path enabling native TLS (HTTPS + WSS).
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional PEM private key path enabling native TLS (HTTPS + WSS).
+    pub tls_key_path: Option<PathBuf>,
+    /// Whether pre-auth IP and global rate limiting is enabled.
+    pub rate_limit_enabled: bool,
+    /// Sustained global requests per second allowed across all clients.
+    pub rate_limit_global_per_second: u32,
+    /// Global burst capacity.
+    pub rate_limit_global_burst: u32,
+    /// Sustained requests per second allowed per client IP.
+    pub rate_limit_per_ip_per_second: u32,
+    /// Per-client-IP burst capacity.
+    pub rate_limit_per_ip_burst: u32,
+    /// Maximum accepted HTTP request body size in bytes.
+    pub max_request_body_bytes: usize,
+    /// Per-request HTTP timeout in milliseconds.
+    pub request_timeout_ms: u64,
+    /// Idle timeout for host Control WebSocket sessions in milliseconds.
+    pub control_idle_timeout_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -104,6 +124,16 @@ impl Default for ServerConfig {
             max_splices_per_endpoint: 4,
             cell_capacity: 1024,
             host_timeout_ms: 5_000,
+            tls_cert_path: None,
+            tls_key_path: None,
+            rate_limit_enabled: true,
+            rate_limit_global_per_second: 10_000,
+            rate_limit_global_burst: 20_000,
+            rate_limit_per_ip_per_second: 500,
+            rate_limit_per_ip_burst: 1_000,
+            max_request_body_bytes: 1024 * 1024,
+            request_timeout_ms: 30_000,
+            control_idle_timeout_ms: 75_000,
         }
     }
 }
@@ -169,6 +199,66 @@ impl ServerConfig {
     #[must_use]
     pub const fn with_cell_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.cell_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Enables TLS using the given PEM certificate chain and private key paths.
+    #[must_use]
+    pub fn with_tls(mut self, cert_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>) -> Self {
+        self.tls_cert_path = Some(cert_path.into());
+        self.tls_key_path = Some(key_path.into());
+        self
+    }
+
+    /// Enables or disables pre-auth rate limiting.
+    #[must_use]
+    pub const fn with_rate_limit_enabled(mut self, enabled: bool) -> Self {
+        self.rate_limit_enabled = enabled;
+        self
+    }
+
+    /// Configures global and per-IP token-bucket rate limits.
+    #[must_use]
+    pub const fn with_rate_limits(
+        mut self,
+        global_per_second: u32,
+        global_burst: u32,
+        per_ip_per_second: u32,
+        per_ip_burst: u32,
+    ) -> Self {
+        self.rate_limit_global_per_second = global_per_second;
+        self.rate_limit_global_burst = global_burst;
+        self.rate_limit_per_ip_per_second = per_ip_per_second;
+        self.rate_limit_per_ip_burst = per_ip_burst;
+        self
+    }
+
+    /// Configures only the per-IP rate limit, keeping the global limit.
+    #[must_use]
+    pub const fn with_per_ip_rate_limit(mut self, per_second: u32, burst: u32) -> Self {
+        self.rate_limit_per_ip_per_second = per_second;
+        self.rate_limit_per_ip_burst = burst;
+        self
+    }
+
+    /// Sets the maximum HTTP request body size in bytes.
+    #[must_use]
+    pub const fn with_max_request_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_request_body_bytes = bytes;
+        self
+    }
+
+    /// Sets the per-request HTTP timeout in milliseconds.
+    #[must_use]
+    pub const fn with_request_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.request_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Sets the Control WebSocket idle timeout in milliseconds.
+    #[must_use]
+    pub const fn with_control_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.control_idle_timeout_ms = timeout_ms;
         self
     }
 }

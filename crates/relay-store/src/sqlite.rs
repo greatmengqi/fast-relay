@@ -13,8 +13,6 @@ use sqlx::sqlite::{
 use crate::models::{CellHeartbeat, CellRecord, LeaseRecord, RouteRecord, RouteResolution};
 use crate::{RelayStore, StoreError, StoreFuture};
 
-const MIGRATION_SQL: &str = include_str!("../migrations/0001_init.sql");
-
 /// SQLite-backed [`RelayStore`].
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
@@ -63,8 +61,8 @@ impl SqliteStore {
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(options)
             .await?;
-        sqlx::raw_sql(MIGRATION_SQL)
-            .execute(&pool)
+        sqlx::migrate!("./migrations")
+            .run(&pool)
             .await
             .map_err(|err| StoreError::Migration(err.to_string()))?;
         Ok(Self { pool })

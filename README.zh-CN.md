@@ -10,13 +10,23 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
 加密（E2EE）密钥由 host 与客户端直接协商。
 
 - **host 零入站**：host 只建立出站 WebSocket 连接。
-- **盲中继**：完成一小段 JSON 握手后，Cell 只转发 ChaCha20-Poly1305 密文记录，
-  从不持有数据面密钥或明文。
+- **盲中继**：完成一小段 JSON 握手后，Cell 只转发
+  Noise XX（`Noise_XX_25519_ChaChaPoly_SHA256`）密文记录，从不持有数据面密钥或明文。
+- **带身份固定（pinning）的认证 E2EE**：host 在 Noise XX 握手中使用持久化的
+  X25519 静态身份证明自身；dialer 可通过 `--host-pubkey` 固定期望的 host 公钥，
+  公钥不匹配时以 `HostKeyMismatch` 拒绝被中间人劫持的 Cell。
 - **单 Splice 多路复用（`mux_v1`）**：一条 E2EE splice 可承载多条并发逻辑 TCP 流，
   每条流拥有独立流控、半关闭与按流 Reset。旧的 raw 单流客户端会自动协商回 `raw`，
   Cell 对流与多路复用帧仍然完全无感知。
 - **能力安全**：ES256（P-256）JWT 绑定单个 scope 和单个 endpoint；短期 lease 绑定
   单个 Cell；支持实时吊销、drain 与配额限制。
+- **边界加固**：认证前的 `governor` 全局限流与按 IP 限流、HTTP 请求体大小与请求
+  超时限制、WebSocket 帧大小上限、host Control 空闲超时自动清理，以及可选的基于
+  rustls 的原生 TLS（HTTPS + WSS）。
+- **弹性客户端与运维**：host Control 通道使用 `backon` 指数退避自动重连，mux splice
+  使用有界重建；`tokio-util` 取消令牌与任务追踪实现优雅关闭；SQLite 迁移通过
+  `sqlx::migrate!` 版本化管理；指标升级为官方 `prometheus-client`，支持标签与
+  resolve 延迟直方图。
 - **Rust 工作区**：5 个 crate，edition 2024，Rust 1.96；SQLite 持久化封装在 store
   trait 之后，可平滑替换为 PostgreSQL。
 - **开箱即用**：`fast-relay` CLI（服务端、管理、令牌签发、host 代理、本地拨号器）、
@@ -32,7 +42,7 @@ lease，Cell 将两条 WebSocket 连接拼接转发，但始终只能看到密�
 | `relay-proto` | `crates/relay-proto` | 线协议类型、能力声明（claims）、握手帧、二进制 mux 帧、ID、共享常量与校验。 |
 | `relay-store` | `crates/relay-store` | `RelayStore` trait 与 SQLite 实现，带迁移（Cell、Cell endpoint、粘性路由、lease、吊销记录）。 |
 | `relay-core` | `crates/relay-core` | Director 控制面、Cell 数据面、ES256 签发与 JWKS 校验、指标，以及 combined/director/cell 启动逻辑。 |
-| `relay-sdk` | `crates/relay-sdk` | `HostAgent`、`ClientDialer`、`MuxSession`/`MuxStream`/`MuxTunnel`、X25519/HKDF/ChaCha20-Poly1305 记录层与 WebSocket TLS 配置。 |
+| `relay-sdk` | `crates/relay-sdk` | `HostAgent`、`ClientDialer`、`MuxSession`/`MuxStream`/`MuxTunnel`、Noise XX（`snow`）记录层与持久 host 身份/公钥固定、自动重连退避、WebSocket TLS/自定义 CA 配置。 |
 | `relay-cli` | `crates/relay-cli` | `fast-relay` 二进制：`serve`、`status`、`revoke`、`cell drain`、`token issue`、`expose`、`dial`。 |
 
 ## 快速开始（单进程 combined 模式）
@@ -58,6 +68,8 @@ CLIENT_TOKEN=$(fast-relay --data-dir .fast-relay token issue \
 # 将本地 TCP 服务（任意 echo/TCP 服务）暴露为 endpoint echo@dev。
 # 该进程只发起出站连接，并自动同时支持 mux 与 raw 客户端
 # （--max-streams 限制单条 mux splice 上的并发逻辑流数量）。
+# expose 会把 host Noise 身份持久化到 <data-dir>/host-identity.key，并在注册
+# 成功后向 stdout 打印 32 字节公钥的 64 位 hex。
 fast-relay expose \
   --endpoint echo@dev \
   --target 127.0.0.1:8080 \
@@ -77,6 +89,28 @@ fast-relay --director http://127.0.0.1:9000 dial \
 
 # 本地使用：写入 127.0.0.1:7000 的所有内容都会由目标回显。
 printf 'hello fast-relay\n' | nc 127.0.0.1 7000
+```
+
+如需固定 `expose` 打印的 host 身份，可向 `dial` 传入 64 位 hex 公钥
+（`--host-pubkey <hex>`）；公钥不匹配会在任何应用数据转发前以 `HostKeyMismatch`
+失败。
+
+服务端提供 PEM 证书链与私钥即可启用原生 TLS；不信任公共 CA 的客户端可通过自定义
+根 CA PEM 建立信任：
+
+```sh
+# 服务端：同一监听端口启用 HTTPS + WSS（参数或 FAST_RELAY_TLS_CERT/KEY）。
+fast-relay --data-dir .fast-relay serve --role combined --listen 127.0.0.1:9000 \
+  --tls-cert cert.pem --tls-key key.pem
+
+# Host 与 dialer：信任私有 CA 并固定 host 公钥。
+fast-relay expose --endpoint echo@dev --target 127.0.0.1:8080 \
+  --cell wss://127.0.0.1:9000 --token "$HOST_TOKEN" \
+  --identity-key .fast-relay/host-identity.key --ca-cert ca.pem
+
+fast-relay --director https://127.0.0.1:9000 dial --endpoint echo@dev \
+  --listen 127.0.0.1:7000 --token "$CLIENT_TOKEN" \
+  --host-pubkey "$HOST_PUBKEY" --ca-cert ca.pem
 ```
 
 服务运行期间的管理操作：
@@ -143,6 +177,14 @@ Cell；客户端通过 `http://127.0.0.1:9000` 向 Director 做 resolve。只要
 | `--max-splices-per-endpoint <n>` | `4` | 每个 Cell 上每个 endpoint 的并发入站 splice 配额。使用 `mux_v1` 时一条 splice 可承载多条逻辑流，配额设为 `1` 往往已足够。 |
 | `--host-timeout-ms <ms>` | `5000` | Cell 等待 host 加入 `OpenSplice` 的时长。 |
 | `--cell-capacity <n>` | `1024` | 每个 Cell 的并发 splice 硬上限（同时会对外通告）。 |
+| `--tls-cert <pem>` | - | PEM 证书链路径；与 `--tls-key` 同时设置时启用原生 HTTPS + WSS。 |
+| `--tls-key <pem>` | - | PEM 私钥路径；必须与 `--tls-cert` 成对设置。 |
+| `--control-idle-timeout-ms <ms>` | `75000` | host Control 连接空闲超时（每隔一半时间发送 Ping，超时以关闭码 `1000 control_idle_timeout` 关闭）。 |
+| `--max-request-body-bytes <n>` | `1048576` | HTTP 请求体大小上限；超限返回 `413`。 |
+| `--rate-limit-global-per-second <n>` | `10000` | 所有客户端共享的认证前全局请求速率。 |
+| `--rate-limit-global-burst <n>` | `20000` | 全局令牌桶突发容量。 |
+| `--rate-limit-per-ip-per-second <n>` | `500` | 按客户端 IP 的认证前请求速率。 |
+| `--rate-limit-per-ip-burst <n>` | `1000` | 按客户端 IP 的令牌桶突发容量。 |
 | `--config <file.toml>` | - | 从 TOML 加载默认值；显式 CLI 参数会覆盖文件值。 |
 
 示例 TOML 配置：
@@ -158,11 +200,23 @@ heartbeat_interval_ms = 500
 max_splices_per_endpoint = 4
 cell_capacity = 1024
 host_timeout_ms = 5000
+rate_limit_enabled = true
+rate_limit_global_per_second = 10000
+rate_limit_global_burst = 20000
+rate_limit_per_ip_per_second = 500
+rate_limit_per_ip_burst = 1000
+max_request_body_bytes = 1048576
+request_timeout_ms = 30000
+control_idle_timeout_ms = 75000
+# tls_cert_path = "cert.pem"
+# tls_key_path = "key.pem"
 ```
 
 环境变量：`FAST_RELAY_DIRECTOR`、`FAST_RELAY_ADMIN_TOKEN`、
 `FAST_RELAY_DATA_DIR`、`FAST_RELAY_LOG_FORMAT`（`text` 或 `json`）、
 `FAST_RELAY_INTERNAL_SECRET`、`FAST_RELAY_ADMIN_SECRET`、
+`FAST_RELAY_TLS_CERT`、`FAST_RELAY_TLS_KEY`、`FAST_RELAY_IDENTITY_KEY`、
+`FAST_RELAY_CA_CERT`、`FAST_RELAY_HOST_PUBKEY`、
 `FAST_RELAY_HOST_TOKEN`、`FAST_RELAY_CLIENT_TOKEN`、`RUST_LOG`。
 
 ## CLI 参考
@@ -174,8 +228,8 @@ host_timeout_ms = 5000
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | 吊销 lease 并实时踢出在途 splice。 |
 | `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | 将 Cell 标记为 draining；可选 deadline 关闭剩余 splice。 |
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>]` | 使用 `<data-dir>/signing-key.pem` 签发 ES256 能力令牌。 |
-| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>]` | 运行 `HostAgent`：Control 连接 + E2EE splice host；同时接受 `mux_v1` 与 `raw` 客户端。 |
-| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>]` | 本地 TCP 监听器；默认 `mux` 让本地连接共享一条按需建立的 splice，`raw` 则每条连接单独 resolve 并拨号。 |
+| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>] [--identity-key <path>] [--ca-cert <pem>]` | 运行 `HostAgent`：Control 连接 + E2EE splice host；同时接受 `mux_v1` 与 `raw` 客户端。持久化 host Noise 身份（默认 `<data-dir>/host-identity.key`），并在 stdout 打印 64 位 hex 公钥。 |
+| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>] [--host-pubkey <hex>] [--ca-cert <pem>]` | 本地 TCP 监听器；默认 `mux` 让本地连接共享一条按需建立的 splice，`raw` 则每条连接单独 resolve 并拨号。`--host-pubkey` 固定 host Noise 身份；`--ca-cert` 信任 HTTPS/WSS 的私有根 CA。 |
 
 所有输出 JSON 的命令都会将格式化 JSON 打印到 stdout；遇到 API 错误时以非零退出码
 和诊断信息失败。
@@ -232,6 +286,22 @@ cargo deny check advisories bans licenses sources
 11. `cli_expose_dial_mux`（`crates/relay-cli/tests/cli_expose_dial_mux.rs`）：编译生成
     的 `expose` 与默认 mux 的 `dial` 在 `max_splices_per_endpoint = 1` 下，通过单条
     splice 承载 16 条并发约 50 KiB 本地 TCP 连接（`fast_relay_splices 1`）。
+12. `noise_anti_mitm`（`noise_anti_mitm.rs`）：固定 host 公钥时握手成功，错误公钥返回
+    `HostKeyMismatch`，Cell 流量观察器看不到任何明文，持久化 host 身份重载后公钥一致。
+13. `http_limits`（`http_limits.rs`）：较低的按 IP 与全局限流阈值返回 `429` JSON
+    `rate_limited`，并更新 `fast_relay_rate_limited_total{scope=...}`；超大请求体返回
+    `413`，小请求仍成功。
+14. `host_reconnect`（`host_reconnect.rs`）：Control 意外断开/重启后 `HostAgent` 使用
+    退避自动重连并重新注册，随后新的 dial 成功完成往返。
+15. `control_idle_timeout`（`control_idle_timeout.rs`）：静默 Control WebSocket 在
+    较短的配置超时后被关闭，endpoint 与路由被清理，活跃 splice 被取消。
+16. `tls_https_wss`（`tls_https_wss.rs`）：使用临时 CA/叶证书链验证原生 tokio-rustls
+    HTTPS/WSS；自定义 CA 客户端完成 `https://` resolve、`wss://` mux splice 往返以及
+    HTTPS 管理端 revoke。
+17. `metrics_shutdown`（`metrics_shutdown.rs`）：combined 模式下 revoke、kicked splices
+    与 drain 均只按 `role="combined"` 计数一次，`/metrics` 为合法 Prometheus 文本并
+    含直方图 bucket/sum/count；`RunningServer::shutdown` 能及时取消活跃 control/splice
+    任务且不挂起。
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` 与 `cli_expose_dial_smoke.rs` 还会执行编译
 生成的 `fast-relay` 二进制，覆盖 `serve`、`token issue`、`status`、`revoke`、
@@ -252,12 +322,16 @@ cargo deny check advisories bans licenses sources
 - 关闭码：`4001` 已吊销、`4002` draining、`4003` 配额（历史遗留常量）、
   `4009` 已被取代、`4401` 未认证、`4403` 禁止、`4404` endpoint 离线/host 已断开、
   `4408` host 超时、`4400` 协议错误。
-- E2EE 记录层：在 JSON 握手帧中交换 X25519 临时密钥，使用 HKDF-SHA256 派生双向密钥，
-  salt 同时包含双方公钥、splice id 与协商得到的帧模式标签，采用 ChaCha20-Poly1305、
-  96 位确定性计数器 nonce 以及绑定 splice 的 AAD。单块明文最大 32 KiB。
-- 帧模式协商：`ClientHello`/`ServerHello` 携带 `mode`（`raw` 或 `mux_v1`；旧对端缺省
-  字段解码为 `raw`）。host 回显请求的模式，dialer 遇到不匹配会直接拒绝而不会静默
-  降级，模式标签也会绑定进 HKDF transcript salt。
+- E2EE 握手与记录层：使用 Noise XX（`Noise_XX_25519_ChaChaPoly_SHA256`，基于
+  `snow`），通过三个 JSON 握手帧（`ClientHello`、`ServerHello`、`ClientFinish`）完成。
+  协议版本、帧模式与 `splice_id` 同时绑定进 Noise prologue 与每个握手负载。host 用
+  持久化的 X25519 静态身份（`HostIdentity`）认证；dialer 可选择用固定公钥
+  （`HostIdentityPin`）校验，不匹配时返回 `HostKeyMismatch`。传输记录使用
+  `snow::TransportState`；每个 WebSocket 二进制帧是一条 Noise 消息，明文按最大
+  32 KiB 分块。
+- 帧模式协商：`ClientHello`/`ServerHello`/`ClientFinish` 携带 `mode`（`raw` 或
+  `mux_v1`；旧对端缺省字段解码为 `raw`）。host 回显请求的模式，dialer 遇到不匹配
+  会直接拒绝而不会静默降级，模式标签会绑定进 Noise prologue 与认证握手负载。
 - Mux 层（`mux_v1`）：13 字节二进制头部（类型、stream id、arg、payload 长度），支持
   `Open`、`Data`、`Fin`、`Reset`、`WindowUpdate` 与 `GoAway` 帧，全部加密在 E2EE
   记录内部；每个编码帧不超过 32 KiB 并自动切片。客户端 stream id 从 1 开始按 2 单调
@@ -269,20 +343,25 @@ cargo deny check advisories bans licenses sources
 在暴露任何敏感内容前请先阅读本节。
 
 - **零入站与盲中继**由架构本身强制保证：host 只发起出站 WebSocket，Cell 只转发不透明
-  二进制帧。握手帧是明文 JSON 元数据（版本、splice id、临时 X25519 公钥）；应用负载
-  在到达 Cell 之前就已加密，测试中的 Cell 流量观察器确认转发帧中不会出现明文标记。
-- **V1 的 E2EE 不认证 endpoint 身份。** 目前没有长期 host 身份密钥、配对或密钥固定
-  （key pinning）。握手可以抵御被动网络观察者，提供机密性与前向保密，并绑定记录到
-  splice id 以防跨 splice 重放；但**恶意或被攻陷的 Cell** 位于握手路径中，可能对
-  X25519 交换发起主动中间人攻击。在 V1 中请将 Cell 视为在完整性与真实性上可信；
-  host 身份认证是后续计划。
-- **传输加密取决于部署方式。** 服务端为本地开发接受 `ws://` 和 `http://`，同时也
-  支持 `wss://`/`https://`。生产环境请将 Cell/Director 置于 TLS 终止之后，或使用
-  `wss`/`https`；否则 bearer 令牌和内部密钥会以明文传输。
+  二进制帧。握手帧是承载 Noise XX 握手消息的明文 JSON 元数据；应用负载在到达 Cell
+  之前就已加密，测试中的 Cell 流量观察器确认转发帧中不会出现明文标记。
+- **Noise XX 认证 host 身份。** 每个 host 拥有持久化的 X25519 静态密钥
+  （`HostIdentity`，默认保存于 `<data_dir>/host-identity.key`，Unix 上仅属主可读），
+  并在 Noise XX 握手中证明持有该私钥。dialer 可以固定期望的 host 公钥
+  （`--host-pubkey` / `HostIdentityPin::Pinned`）；公钥不匹配或握手被篡改会以
+  `HostKeyMismatch` 失败，从而阻止恶意或被攻陷的 Cell 实施中间人攻击。未固定公钥的
+  dialer 会接受握手呈现的任意 host 公钥（TOFU）；host 静态密钥不绑定 CA 证书，也
+  不包含客户端身份认证。
+- **传输加密取决于部署方式。** 服务端同时支持明文 `ws://`/`http://` 与原生 TLS
+  `wss://`/`https://`。设置 `--tls-cert` 与 `--tls-key`（或
+  `FAST_RELAY_TLS_CERT`/`FAST_RELAY_TLS_KEY`）即可在同一监听端口启用基于 rustls 的
+  HTTPS + WSS；SDK/CLI 客户端可通过 `--ca-cert` 信任私有 CA。生产环境请始终使用
+  `wss`/`https`（或可信 TLS 终止层），否则 bearer 令牌和内部密钥会以明文传输。
 - **密钥**：ES256 签名密钥保存在 `<data_dir>/signing-key.pem`，在 Unix 上仅属主可读，
-  应按 root 凭证同等保护。`internal_secret` 在分离角色中必填，用于认证 Director 与
-  Cell 之间的调用；`admin_secret` 可作为管理 JWT 的可选替代。切勿在示例中复用生产
-  密钥，也不要提交密钥。
+  应按 root 凭证同等保护。host Noise 身份密钥保存在 `<data_dir>/host-identity.key`
+  （可用 `--identity-key` 覆盖），同样需要严格保护。`internal_secret` 在分离角色中
+  必填，用于认证 Director 与 Cell 之间的调用；`admin_secret` 可作为管理 JWT 的可选
+  替代。切勿在示例中复用生产密钥，也不要提交密钥。
 - **吊销与 drain 语义**：吊销会更新持久化 lease 状态，并同步向受影响的 Cell 推送
   内存取消信号；可达的 Cell 会立即踢出匹配的活跃 splice（关闭码 4001/4002）。如果某
   Cell 不可达，则无法远程踢出其上的在途 splice，但该 Cell 恢复连接后，针对已吊销
@@ -295,9 +374,18 @@ cargo deny check advisories bans licenses sources
   强制执行，重启后重置；容量也会通过心跳对外通告。一条 `mux_v1` splice 可承载多条
   逻辑流，因此每个 splice 实际可承载的 TCP 连接数由协商的 `max_concurrent_streams`
   而非 splice 配额决定；请根据负载同时配置 `max_splices_per_endpoint` 与
-  `--max-streams`。V1 不包含分布式限流器或按令牌限流。
-- **可观测性**：`/healthz`、`/metrics` 与 `/v1/jwks.json` 无需认证（Prometheus 指标
-  仅包含计数器，不含负载或令牌）。请据此限制网络访问。
+  `--max-streams`。认证前请求限流由 `governor` 在认证与请求体解析之前执行，支持
+  可配置的全局与按 IP 令牌桶（默认全局 10000/s、突发 20000；按 IP 500/s、突发
+  1000），超限返回 HTTP `429` JSON（`error: "rate_limited"`），并计入
+  `fast_relay_rate_limited_total{scope="ip|global"}`。HTTP 请求体默认上限 1 MiB
+  （`--max-request-body-bytes`，超限返回 `413`），请求默认 30 秒超时；Control
+  WebSocket 帧上限 64 KiB，splice 帧上限 32768+16 字节；空闲 host Control 连接默认
+  75 秒后关闭（`--control-idle-timeout-ms`），自动清理失联 host。目前仍不包含分布式
+  限流器或按令牌限流。
+- **可观测性**：`/healthz`、`/metrics` 与 `/v1/jwks.json` 无需认证。`/metrics` 由
+  `prometheus-client` 渲染，计数器带 `role` 标签，限流拒绝带 `scope` 标签，并提供
+  `fast_relay_resolve_duration_seconds` 直方图；只包含计数/延迟，不含负载或令牌。
+  请据此限制网络访问。
 - **存储**：SQLite 存储 Cell 记录、路由、lease 元数据（ID、endpoint、Cell、subject、
   时间戳、吊销时间戳）以及吊销原因；不存储负载或私有应用数据。`RelayStore` trait
   有意设计为 object-safe，以便替换为 PostgreSQL 后端。

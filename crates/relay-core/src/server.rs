@@ -1,16 +1,26 @@
 //! Server startup, role wiring and graceful shutdown.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::DefaultBodyLimit;
+use axum::http::StatusCode;
+use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::{Json, Router};
 use relay_proto::{HealthResponse, ids::random_id, now_unix_ms, validate_cell_id};
 use relay_store::{CellHeartbeat, RelayStore, SqliteStore};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+use tower_http::trace::TraceLayer;
 
 use crate::auth::{JwksVerifier, TokenAuthority, TokenVerifier};
 use crate::cell::{
@@ -24,7 +34,10 @@ use crate::director::{
 };
 use crate::error::CoreError;
 use crate::metrics::{Metrics, TrafficObserver, TrafficSnapshot};
-use crate::tls::init_crypto_provider;
+use crate::rate_limit::{RateLimitState, rate_limit_middleware};
+use crate::tls::{ClientAddr, RelayListener, init_crypto_provider, load_tls_acceptor};
+
+const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// A running server process context with handles for tests and graceful shutdown.
 pub struct RunningServer {
@@ -32,15 +45,15 @@ pub struct RunningServer {
     pub role: Role,
     /// Bound listen address (with the real port when `0` was requested).
     pub addr: SocketAddr,
-    /// Base HTTP URL (`http://host:port`).
+    /// Base HTTP URL (`http://host:port` or `https://host:port`).
     pub http_url: String,
-    /// Base WebSocket URL (`ws://host:port`).
+    /// Base WebSocket URL (`ws://host:port` or `wss://host:port`).
     pub ws_url: String,
     authority: Option<Arc<TokenAuthority>>,
     director: Option<Arc<DirectorState>>,
     cell: Option<Arc<CellState>>,
-    shutdown_tx: Option<watch::Sender<bool>>,
-    tasks: Vec<JoinHandle<()>>,
+    shutdown: Option<CancellationToken>,
+    tracker: TaskTracker,
 }
 
 impl RunningServer {
@@ -70,33 +83,25 @@ impl RunningServer {
 
     /// Signals shutdown and waits (with a bounded grace period) for background tasks.
     pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take()
-            && tx.send(true).is_err()
-        {
-            tracing::debug!("server shutdown receivers already dropped");
+        if let Some(token) = self.shutdown.take() {
+            token.cancel();
         }
-        let tasks = std::mem::take(&mut self.tasks);
-        for mut handle in tasks {
-            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-                if let Err(err) = handle.await {
-                    tracing::debug!(error = %err, "server task failed after abort");
-                }
-            }
+        self.tracker.close();
+        if tokio::time::timeout(SERVER_SHUTDOWN_GRACE, self.tracker.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("server shutdown timed out waiting for background tasks");
         }
     }
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take()
-            && tx.send(true).is_err()
-        {
-            tracing::debug!("server shutdown receivers already dropped");
+        if let Some(token) = self.shutdown.take() {
+            token.cancel();
         }
+        self.tracker.close();
     }
 }
 
@@ -112,39 +117,83 @@ fn base_host(addr: SocketAddr) -> String {
     }
 }
 
-fn build_http_client() -> Result<reqwest::Client, CoreError> {
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?)
+fn build_http_client(trust_cert_path: Option<&Path>) -> Result<reqwest::Client, CoreError> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
+    if let Some(path) = trust_cert_path {
+        let pem = std::fs::read(path).map_err(|err| {
+            CoreError::Config(format!(
+                "failed to read TLS certificate {} for internal HTTP trust: {err}",
+                path.display()
+            ))
+        })?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+            .collect::<Result<_, _>>()
+            .map_err(|err| CoreError::Config(format!("invalid TLS certificate PEM: {err}")))?;
+        for cert in certs {
+            builder = builder.add_root_certificate(reqwest::Certificate::from_der(cert.as_ref())?);
+        }
+    }
+    Ok(builder.build()?)
+}
+
+fn tls_acceptor(config: &ServerConfig) -> Result<Option<TlsAcceptor>, CoreError> {
+    match (&config.tls_cert_path, &config.tls_key_path) {
+        (Some(cert), Some(key)) => Ok(Some(load_tls_acceptor(cert, key)?)),
+        (None, None) => Ok(None),
+        _ => Err(CoreError::Config(
+            "tls_cert_path and tls_key_path must be configured together".into(),
+        )),
+    }
+}
+
+fn scheme_urls(addr: SocketAddr, tls_enabled: bool) -> (String, String) {
+    let host = base_host(addr);
+    if tls_enabled {
+        (format!("https://{host}"), format!("wss://{host}"))
+    } else {
+        (format!("http://{host}"), format!("ws://{host}"))
+    }
+}
+
+fn with_http_layers(router: Router, config: &ServerConfig, metrics: Arc<Metrics>) -> Router {
+    let rate_state = Arc::new(RateLimitState::new(config, metrics));
+    let timeout = Duration::from_millis(config.request_timeout_ms.max(1));
+    router
+        .layer(DefaultBodyLimit::disable())
+        .layer(TraceLayer::new_for_http())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            timeout,
+        ))
+        .layer(RequestBodyLimitLayer::new(config.max_request_body_bytes))
+        .layer(from_fn_with_state(rate_state, rate_limit_middleware))
 }
 
 fn spawn_serve(
     listener: TcpListener,
+    tls: Option<TlsAcceptor>,
     app: Router,
-    shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    let mut rx = shutdown_rx;
-    tokio::spawn(async move {
-        let shutdown_future = async move {
-            loop {
-                if *rx.borrow() {
-                    break;
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
+    cancel: CancellationToken,
+    tracker: &TaskTracker,
+) {
+    let listener = RelayListener::new(listener, tls);
+    tracker.spawn(async move {
+        let shutdown = async move {
+            cancel.cancelled().await;
         };
-        if let Err(err) = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_future)
-            .await
+        if let Err(err) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<ClientAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
         {
             tracing::error!(error = %err, "server exited with error");
         }
-    })
+    });
 }
 
-async fn open_store(data_dir: &std::path::Path) -> Result<Arc<dyn RelayStore>, CoreError> {
+async fn open_store(data_dir: &Path) -> Result<Arc<dyn RelayStore>, CoreError> {
     tokio::fs::create_dir_all(data_dir).await?;
     let store = SqliteStore::open(data_dir.join("fast-relay.sqlite")).await?;
     Ok(Arc::new(store))
@@ -156,13 +205,12 @@ async fn open_store(data_dir: &std::path::Path) -> Result<Arc<dyn RelayStore>, C
 /// Returns [`CoreError`] when configuration, key material, storage or binding fails.
 pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreError> {
     init_crypto_provider();
+    let tls = tls_acceptor(&config)?;
     let store = open_store(&config.data_dir).await?;
     let authority = Arc::new(TokenAuthority::load_or_generate(&config.data_dir)?);
     let listener = TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
-    let host = base_host(addr);
-    let http_url = format!("http://{host}");
-    let ws_url = format!("ws://{host}");
+    let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
 
     let internal_secret = if config.internal_secret.trim().is_empty() {
         random_id("internal")
@@ -186,7 +234,9 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
 
     let metrics = Arc::new(Metrics::default());
     let observer = Arc::new(TrafficObserver::default());
-    let http = build_http_client()?;
+    let http = build_http_client(config.tls_cert_path.as_deref())?;
+    let cancel = CancellationToken::new();
+    let tracker = TaskTracker::new();
 
     let director = Arc::new(DirectorState {
         config: DirectorConfig {
@@ -213,12 +263,15 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
             host_timeout_ms: config.host_timeout_ms,
             heartbeat_interval_ms: config.heartbeat_interval_ms,
             director_url: http_url.clone(),
+            control_idle_timeout_ms: config.control_idle_timeout_ms,
         },
         TokenVerifier::Local(authority.clone()),
         Some(store.clone()),
         metrics.clone(),
         observer,
         http,
+        cancel.clone(),
+        tracker.clone(),
     );
 
     // Register the local cell immediately so /v1/resolve works as soon as we return.
@@ -256,11 +309,11 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
                 async move { metrics_response(&metrics) }
             }),
         );
+    let app = with_http_layers(app, &config, metrics);
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let serve = spawn_serve(listener, app, shutdown_rx.clone());
-    let reaper = tokio::spawn(director_reaper_loop(director.clone(), shutdown_rx.clone()));
-    let heartbeat = tokio::spawn(combined_heartbeat_loop(cell.clone(), store, shutdown_rx));
+    spawn_serve(listener, tls, app, cancel.clone(), &tracker);
+    tracker.spawn(director_reaper_loop(director.clone(), cancel.clone()));
+    tracker.spawn(combined_heartbeat_loop(cell.clone(), store, cancel.clone()));
 
     Ok(RunningServer {
         role: Role::Combined,
@@ -270,8 +323,8 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
         authority: Some(authority),
         director: Some(director),
         cell: Some(cell),
-        shutdown_tx: Some(shutdown_tx),
-        tasks: vec![serve, reaper, heartbeat],
+        shutdown: Some(cancel),
+        tracker,
     })
 }
 
@@ -286,15 +339,16 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
             "director role requires a non-empty internal_secret".into(),
         ));
     }
+    let tls = tls_acceptor(&config)?;
     let store = open_store(&config.data_dir).await?;
     let authority = Arc::new(TokenAuthority::load_or_generate(&config.data_dir)?);
     let listener = TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
-    let host = base_host(addr);
-    let http_url = format!("http://{host}");
-    let ws_url = format!("ws://{host}");
+    let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
     let metrics = Arc::new(Metrics::default());
-    let http = build_http_client()?;
+    let http = build_http_client(config.tls_cert_path.as_deref())?;
+    let cancel = CancellationToken::new();
+    let tracker = TaskTracker::new();
 
     let director = Arc::new(DirectorState {
         config: DirectorConfig {
@@ -306,7 +360,7 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
         },
         store,
         authority: authority.clone(),
-        metrics,
+        metrics: metrics.clone(),
         http,
     });
 
@@ -315,10 +369,10 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
         .route("/healthz", get(director_health))
         .route("/metrics", get(director_metrics))
         .with_state(director.clone());
+    let app = with_http_layers(app, &config, metrics);
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let serve = spawn_serve(listener, app, shutdown_rx.clone());
-    let reaper = tokio::spawn(director_reaper_loop(director.clone(), shutdown_rx));
+    spawn_serve(listener, tls, app, cancel.clone(), &tracker);
+    tracker.spawn(director_reaper_loop(director.clone(), cancel.clone()));
 
     Ok(RunningServer {
         role: Role::Director,
@@ -328,8 +382,8 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
         authority: Some(authority),
         director: Some(director),
         cell: None,
-        shutdown_tx: Some(shutdown_tx),
-        tasks: vec![serve, reaper],
+        shutdown: Some(cancel),
+        tracker,
     })
 }
 
@@ -354,11 +408,10 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
         config.cell_id.clone()
     };
     validate_cell_id(&cell_id)?;
+    let tls = tls_acceptor(&config)?;
     let listener = TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
-    let host = base_host(addr);
-    let http_url = format!("http://{host}");
-    let ws_url = format!("ws://{host}");
+    let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
     let advertise_url = config
         .advertise_url
         .clone()
@@ -369,7 +422,9 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
         .unwrap_or_else(|| http_url.clone());
     let metrics = Arc::new(Metrics::default());
     let observer = Arc::new(TrafficObserver::default());
-    let http = build_http_client()?;
+    let http = build_http_client(config.tls_cert_path.as_deref())?;
+    let cancel = CancellationToken::new();
+    let tracker = TaskTracker::new();
     let verifier = TokenVerifier::Jwks(Arc::new(JwksVerifier::new(&director_url, http.clone())));
 
     let cell = build_cell_state(
@@ -384,12 +439,15 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
             host_timeout_ms: config.host_timeout_ms,
             heartbeat_interval_ms: config.heartbeat_interval_ms,
             director_url,
+            control_idle_timeout_ms: config.control_idle_timeout_ms,
         },
         verifier,
         None,
-        metrics,
+        metrics.clone(),
         observer,
         http,
+        cancel.clone(),
+        tracker.clone(),
     );
 
     let app = Router::new()
@@ -397,10 +455,10 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
         .route("/healthz", get(cell_health))
         .route("/metrics", get(cell_metrics))
         .with_state(cell.clone());
+    let app = with_http_layers(app, &config, metrics);
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let serve = spawn_serve(listener, app, shutdown_rx.clone());
-    let heartbeat = tokio::spawn(cell_http_heartbeat_loop(cell.clone(), shutdown_rx));
+    spawn_serve(listener, tls, app, cancel.clone(), &tracker);
+    tracker.spawn(cell_http_heartbeat_loop(cell.clone(), cancel.clone()));
 
     Ok(RunningServer {
         role: Role::Cell,
@@ -410,8 +468,8 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
         authority: None,
         director: None,
         cell: Some(cell),
-        shutdown_tx: Some(shutdown_tx),
-        tasks: vec![serve, heartbeat],
+        shutdown: Some(cancel),
+        tracker,
     })
 }
 

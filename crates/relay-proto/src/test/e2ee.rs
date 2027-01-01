@@ -59,13 +59,13 @@ fn rejects_bad_handshake_frames() {
     };
     assert!(wrong_splice.validate("splice_1").is_err());
 
-    let short_key = HandshakeFrame::ClientHello {
+    let empty_message = HandshakeFrame::ClientHello {
         version: E2EE_VERSION,
         splice_id: "splice_1".into(),
-        public_key: "abcd".into(),
+        public_key: String::new(),
         mode: HandshakeMode::Raw,
     };
-    assert!(short_key.validate("splice_1").is_err());
+    assert!(empty_message.validate("splice_1").is_err());
 
     let bad_hex = HandshakeFrame::ClientHello {
         version: E2EE_VERSION,
@@ -109,4 +109,29 @@ fn legacy_handshake_without_mode_defaults_to_raw() {
     };
     assert_eq!(mux.mode(), HandshakeMode::MuxV1);
     assert_ne!(HandshakeMode::Raw.tag(), HandshakeMode::MuxV1.tag());
+}
+
+#[test]
+fn client_finish_and_prologue_roundtrip() {
+    let finish = HandshakeFrame::ClientFinish {
+        version: E2EE_VERSION,
+        splice_id: "splice_1".into(),
+        public_key: key_hex(),
+        mode: HandshakeMode::MuxV1,
+    };
+    let decoded = HandshakeFrame::decode(&finish.encode().unwrap()).unwrap();
+    assert_eq!(decoded, finish);
+    decoded.validate("splice_1").unwrap();
+    assert_eq!(decoded.mode(), HandshakeMode::MuxV1);
+
+    let raw = handshake_prologue("splice_1", HandshakeMode::Raw);
+    let mux = handshake_prologue("splice_1", HandshakeMode::MuxV1);
+    let other = handshake_prologue("splice_2", HandshakeMode::Raw);
+    assert_ne!(raw, mux);
+    assert_ne!(raw, other);
+    assert!(raw.windows(8).any(|window| window == b"splice_1"));
+    assert_ne!(
+        handshake_payload("splice_1", HandshakeMode::Raw),
+        handshake_payload("splice_1", HandshakeMode::MuxV1)
+    );
 }

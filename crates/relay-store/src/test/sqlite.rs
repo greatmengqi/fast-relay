@@ -175,3 +175,22 @@ async fn leases_can_be_revoked_by_id_or_endpoint() {
     );
     assert_eq!(store.count_revocations().await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn embedded_migrations_are_versioned_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("migrations.sqlite");
+    let first = SqliteStore::open(&path).await.unwrap();
+    drop(first);
+    let reopened = SqliteStore::open(&path).await.unwrap();
+    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(applied, 1);
+    let version: i64 = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(version, 1);
+}

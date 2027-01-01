@@ -7,6 +7,7 @@ use relay_proto::ids::random_id;
 use relay_proto::protocol::{ResolveRequest, ResolveResponse, validate_ws_url};
 use serde_json::json;
 
+use crate::e2ee::HostIdentityPin;
 use crate::error::SdkError;
 use crate::mux::{MuxConfig, MuxSession};
 use crate::transport::{SecureStream, client_handshake, connect_ws, init_crypto_provider};
@@ -27,6 +28,10 @@ pub struct ClientConfig {
     pub request_timeout: Duration,
     /// Timeout waiting for the host's `ServerHello`.
     pub handshake_timeout: Duration,
+    /// Expected host static identity; [`HostIdentityPin::Unpinned`] keeps dev/test compatibility.
+    pub host_identity_pin: HostIdentityPin,
+    /// Optional custom trust root CA in PEM format for HTTPS and WSS.
+    pub ca_cert_pem: Option<Vec<u8>>,
 }
 
 impl ClientConfig {
@@ -43,6 +48,8 @@ impl ClientConfig {
             endpoint_id: endpoint_id.into(),
             request_timeout: Duration::from_secs(10),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            host_identity_pin: HostIdentityPin::Unpinned,
+            ca_cert_pem: None,
         }
     }
 
@@ -57,6 +64,33 @@ impl ClientConfig {
     #[must_use]
     pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Sets the host identity pin used to authenticate the host static key.
+    #[must_use]
+    pub fn with_host_identity_pin(mut self, pin: HostIdentityPin) -> Self {
+        self.host_identity_pin = pin;
+        self
+    }
+
+    /// Sets the host identity pin (alias for [`Self::with_host_identity_pin`]).
+    #[must_use]
+    pub fn with_host_pin(self, pin: HostIdentityPin) -> Self {
+        self.with_host_identity_pin(pin)
+    }
+
+    /// Pins one 32-byte host public key.
+    #[must_use]
+    pub fn with_host_public_key(mut self, public_key: [u8; 32]) -> Self {
+        self.host_identity_pin = HostIdentityPin::Pinned(public_key);
+        self
+    }
+
+    /// Configures a custom trust root CA (PEM) for HTTPS and WSS connections.
+    #[must_use]
+    pub fn with_ca_cert_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.ca_cert_pem = Some(pem.into());
         self
     }
 }
@@ -75,9 +109,11 @@ impl ClientDialer {
     /// Returns an error when the HTTP client cannot be constructed.
     pub fn new(config: ClientConfig) -> Result<Self, SdkError> {
         init_crypto_provider();
-        let http = reqwest::Client::builder()
-            .timeout(config.request_timeout)
-            .build()?;
+        let mut builder = reqwest::Client::builder().timeout(config.request_timeout);
+        if let Some(pem) = &config.ca_cert_pem {
+            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(pem)?);
+        }
+        let http = builder.build()?;
         Ok(Self { config, http })
     }
 
@@ -195,8 +231,20 @@ impl ClientDialer {
         validate_ws_url(cell_base)?;
         let splice_id = random_id("splice");
         let url = format!("{cell_base}/v1/splice?splice_id={splice_id}");
-        let ws = connect_ws(&url, &resolved.lease_token).await?;
-        client_handshake(ws, &splice_id, self.config.handshake_timeout, mode).await
+        let ws = connect_ws(
+            &url,
+            &resolved.lease_token,
+            self.config.ca_cert_pem.as_deref(),
+        )
+        .await?;
+        client_handshake(
+            ws,
+            &splice_id,
+            self.config.handshake_timeout,
+            mode,
+            &self.config.host_identity_pin,
+        )
+        .await
     }
 }
 

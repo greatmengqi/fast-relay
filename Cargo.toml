@@ -37,7 +37,11 @@ axum = { version = "0.8", default-features = false, features = [
     "tokio",
     "ws",
 ] }
-tower-http = { version = "0.6", default-features = false, features = ["trace"] }
+tower-http = { version = "0.6", default-features = false, features = [
+    "trace",
+    "limit",
+    "timeout",
+] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = [
     "connect",
     "handshake",
@@ -45,6 +49,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = [
 ] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 
 # TLS
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -55,21 +60,26 @@ sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "sqlite",
     "migrate",
+    "macros",
 ] }
 
 # Auth and cryptography
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 ring = { version = "0.17", default-features = false }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
-hmac = { version = "0.12", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
-x25519-dalek = { version = "2", default-features = false, features = [
-    "static_secrets",
-    "zeroize",
+snow = { version = "0.10", default-features = false, features = [
+    "default-resolver",
+    "default-resolver-crypto",
+    "std",
 ] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
+
+# Ecosystem utilities
+prometheus-client = { version = "0.26", default-features = false }
+governor = { version = "0.10", default-features = false, features = ["std", "dashmap"] }
+backon = { version = "1", default-features = false, features = ["std", "tokio-sleep"] }
 
 # CLI, configuration, observability, errors
 clap = { version = "4", default-features = false, features = [
@@ -103,6 +113,7 @@ relay-sdk = { version = "0.1.0", path = "crates/relay-sdk" }
 # Testing and dev-only utilities
 pretty_assertions = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

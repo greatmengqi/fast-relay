@@ -11,14 +11,27 @@ the two WebSocket connections while only ever seeing ciphertext frames. Per-spli
 E2EE keys are negotiated directly between host and client.
 
 - **Zero inbound on the host**: hosts only make outbound WebSocket connections.
-- **Blind relay**: after a small JSON handshake, Cells forward ChaCha20-Poly1305
-  ciphertext records and never hold data-plane keys or plaintext.
+- **Blind relay**: after a small JSON handshake, Cells forward
+  Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`) ciphertext records and never
+  hold data-plane keys or plaintext.
+- **Authenticated E2EE with pinning**: the host proves possession of a
+  persistent X25519 static identity during the Noise XX handshake, and dialers
+  can pin the expected host public key (`--host-pubkey`) to reject a
+  man-in-the-middle Cell with `HostKeyMismatch`.
 - **Single-splice multiplexing (`mux_v1`)**: one E2EE splice can carry many
   concurrent logical TCP streams with independent flow control, half-close,
   and per-stream reset. Legacy raw single-stream clients still negotiate `raw`
   automatically, and the Cell remains completely blind to streams and frames.
 - **Capability security**: ES256 (P-256) JWTs bound to one scope and one endpoint,
   short-TTL leases bound to one Cell, real-time revocation, drain, and quotas.
+- **Hardened edge**: pre-auth `governor` global/per-IP rate limits, HTTP body
+  size and request timeout limits, bounded WebSocket frame sizes, host Control
+  idle timeout cleanup, and optional native TLS (HTTPS + WSS) via rustls.
+- **Resilient clients and operations**: `backon` exponential backoff reconnects
+  for the host Control channel and bounded mux splice rebuilds, `tokio-util`
+  cancellation/task tracking for graceful shutdown, versioned SQLite migrations
+  via `sqlx::migrate!`, and official `prometheus-client` metrics with labels and
+  a resolve latency histogram.
 - **Rust workspace**: 5 crates, edition 2024, Rust 1.96, SQLite persistence behind
   a store trait that is straightforward to back with PostgreSQL.
 - **Batteries included**: `fast-relay` CLI (server, admin, token issuance, host
@@ -35,7 +48,7 @@ state machines and the threat model.
 | `relay-proto` | `crates/relay-proto` | Wire types, capability claims, handshake frames, binary mux frames, ids, shared constants & validation. |
 | `relay-store` | `crates/relay-store` | `RelayStore` trait + SQLite implementation with migrations (Cells, Cell endpoints, sticky routes, leases, revocations). |
 | `relay-core` | `crates/relay-core` | Director control plane, Cell data plane, ES256 authority/JWKS verification, metrics, combined/director/cell startup. |
-| `relay-sdk` | `crates/relay-sdk` | `HostAgent`, `ClientDialer`, `MuxSession`/`MuxStream`/`MuxTunnel`, X25519/HKDF/ChaCha20-Poly1305 record layer, WebSocket TLS setup. |
+| `relay-sdk` | `crates/relay-sdk` | `HostAgent`, `ClientDialer`, `MuxSession`/`MuxStream`/`MuxTunnel`, Noise XX record layer (`snow`) with persistent host identity and pinning, reconnect/backoff, WebSocket TLS/custom-CA setup. |
 | `relay-cli` | `crates/relay-cli` | `fast-relay` binary: `serve`, `status`, `revoke`, `cell drain`, `token issue`, `expose`, `dial`. |
 
 ## Quick start (single-process combined mode)
@@ -61,6 +74,8 @@ CLIENT_TOKEN=$(fast-relay --data-dir .fast-relay token issue \
 # Expose a local TCP service (any echo/TCP server) as endpoint echo@dev.
 # This process makes only outbound connections and accepts both mux and raw
 # clients automatically (--max-streams caps concurrent logical streams).
+# `expose` persists its host Noise identity in <data-dir>/host-identity.key and
+# prints the 32-byte public key hex on stdout once the endpoint is registered.
 fast-relay expose \
   --endpoint echo@dev \
   --target 127.0.0.1:8080 \
@@ -80,6 +95,28 @@ fast-relay --director http://127.0.0.1:9000 dial \
 
 # Local usage: everything written to 127.0.0.1:7000 is echoed by the target.
 printf 'hello fast-relay\n' | nc 127.0.0.1 7000
+```
+
+To pin the host identity printed by `expose`, pass the 64-character hex public
+key to `dial` with `--host-pubkey <hex>`; a mismatched host key fails the splice
+with `HostKeyMismatch` before any application data is relayed.
+
+Native TLS can be enabled by giving the server a PEM certificate chain and key;
+clients that do not trust a public CA can supply a custom root CA PEM:
+
+```sh
+# Server: HTTPS + WSS on the same listener (flags or FAST_RELAY_TLS_CERT/KEY).
+fast-relay --data-dir .fast-relay serve --role combined --listen 127.0.0.1:9000 \
+  --tls-cert cert.pem --tls-key key.pem
+
+# Host and dialer: trust a private CA and pin the host public key.
+fast-relay expose --endpoint echo@dev --target 127.0.0.1:8080 \
+  --cell wss://127.0.0.1:9000 --token "$HOST_TOKEN" \
+  --identity-key .fast-relay/host-identity.key --ca-cert ca.pem
+
+fast-relay --director https://127.0.0.1:9000 dial --endpoint echo@dev \
+  --listen 127.0.0.1:7000 --token "$CLIENT_TOKEN" \
+  --host-pubkey "$HOST_PUBKEY" --ca-cert ca.pem
 ```
 
 Administration while the server is running:
@@ -147,6 +184,14 @@ Useful server flags (all have TOML-file equivalents):
 | `--max-splices-per-endpoint <n>` | `4` | Concurrent inbound splice quota per endpoint per Cell. With `mux_v1`, one splice carries many logical streams, so a quota of `1` is often enough. |
 | `--host-timeout-ms <ms>` | `5000` | How long the Cell waits for the host to join an `OpenSplice`. |
 | `--cell-capacity <n>` | `1024` | Hard cap on concurrent splices per Cell (also advertised). |
+| `--tls-cert <pem>` | - | PEM certificate chain path; enables native HTTPS + WSS when paired with `--tls-key`. |
+| `--tls-key <pem>` | - | PEM private key path; required together with `--tls-cert`. |
+| `--control-idle-timeout-ms <ms>` | `75000` | Close idle host Control connections (Ping every half interval, close code `1000 control_idle_timeout`). |
+| `--max-request-body-bytes <n>` | `1048576` | Maximum HTTP request body size; larger bodies are rejected with `413`. |
+| `--rate-limit-global-per-second <n>` | `10000` | Global pre-auth request rate across all clients. |
+| `--rate-limit-global-burst <n>` | `20000` | Global token bucket burst capacity. |
+| `--rate-limit-per-ip-per-second <n>` | `500` | Per-client-IP pre-auth request rate. |
+| `--rate-limit-per-ip-burst <n>` | `1000` | Per-client-IP token bucket burst capacity. |
 | `--config <file.toml>` | - | Load defaults from TOML; explicit CLI flags override file values. |
 
 Example TOML config:
@@ -162,11 +207,23 @@ heartbeat_interval_ms = 500
 max_splices_per_endpoint = 4
 cell_capacity = 1024
 host_timeout_ms = 5000
+rate_limit_enabled = true
+rate_limit_global_per_second = 10000
+rate_limit_global_burst = 20000
+rate_limit_per_ip_per_second = 500
+rate_limit_per_ip_burst = 1000
+max_request_body_bytes = 1048576
+request_timeout_ms = 30000
+control_idle_timeout_ms = 75000
+# tls_cert_path = "cert.pem"
+# tls_key_path = "key.pem"
 ```
 
 Environment variables: `FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`,
 `FAST_RELAY_DATA_DIR`, `FAST_RELAY_LOG_FORMAT` (`text` or `json`),
 `FAST_RELAY_INTERNAL_SECRET`, `FAST_RELAY_ADMIN_SECRET`,
+`FAST_RELAY_TLS_CERT`, `FAST_RELAY_TLS_KEY`, `FAST_RELAY_IDENTITY_KEY`,
+`FAST_RELAY_CA_CERT`, `FAST_RELAY_HOST_PUBKEY`,
 `FAST_RELAY_HOST_TOKEN`, `FAST_RELAY_CLIENT_TOKEN`, `RUST_LOG`.
 
 ## CLI reference
@@ -178,8 +235,8 @@ Environment variables: `FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`,
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | Revoke leases and kick in-flight splices in real time. |
 | `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | Mark a Cell draining; optional deadline closes remaining splices. |
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>]` | Mint an ES256 capability token from `<data-dir>/signing-key.pem`. |
-| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>]` | Run a `HostAgent`: Control connection + E2EE splice host; serves both `mux_v1` and `raw` clients. |
-| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>]` | Local TCP listener; default `mux` shares one lazily connected splice across local connections, `raw` resolves and dials one splice per connection. |
+| `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>] [--identity-key <path>] [--ca-cert <pem>]` | Run a `HostAgent`: Control connection + E2EE splice host; serves both `mux_v1` and `raw` clients. Persists the host Noise identity (default `<data-dir>/host-identity.key`) and prints its 64-character hex public key on stdout. |
+| `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>] [--host-pubkey <hex>] [--ca-cert <pem>]` | Local TCP listener; default `mux` shares one lazily connected splice across local connections, `raw` resolves and dials one splice per connection. `--host-pubkey` pins the host Noise identity; `--ca-cert` trusts a private root CA for HTTPS/WSS. |
 
 All JSON-producing commands print pretty-printed JSON to stdout and fail with a
 non-zero exit code and diagnostic on API errors.
@@ -245,6 +302,27 @@ The integration suite runs real loopback TCP and WebSocket servers with no mocks
     compiled `expose` + default-mux `dial` under
     `max_splices_per_endpoint = 1` carry 16 concurrent ~50 KiB local TCP
     connections over a single splice (`fast_relay_splices 1`).
+12. `noise_anti_mitm` (`noise_anti_mitm.rs`): pinned host public key succeeds,
+    a wrong pin fails with `HostKeyMismatch`, the Cell traffic observer sees
+    zero plaintext, and a persisted host identity reloads to the same key.
+13. `http_limits` (`http_limits.rs`): low per-IP and global rate-limit
+    thresholds return `429` JSON `rate_limited` with matching
+    `fast_relay_rate_limited_total{scope=...}` counters; oversized request
+    bodies return `413` while small bodies still succeed.
+14. `host_reconnect` (`host_reconnect.rs`): `HostAgent` automatically reconnects
+    to Control after an unexpected disconnect/restart using backoff and
+    re-registration, and a new dial succeeds afterward.
+15. `control_idle_timeout` (`control_idle_timeout.rs`): a silent Control
+    WebSocket is closed after a short configured idle timeout, its endpoint and
+    routes are removed, and active splices are cancelled.
+16. `tls_https_wss` (`tls_https_wss.rs`): native tokio-rustls HTTPS/WSS with an
+    ephemeral CA/leaf chain; a client with the custom CA does an `https://`
+    resolve, a `wss://` mux splice round-trip, and an admin HTTPS revoke.
+17. `metrics_shutdown` (`metrics_shutdown.rs`): combined mode counts revoke,
+    kicked splices and drain exactly once with `role="combined"` labels,
+    renders valid Prometheus text with histogram buckets/sum/count, and
+    `RunningServer::shutdown` cancels active control/splice tasks promptly
+    without hanging.
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` and `cli_expose_dial_smoke.rs`
 additionally execute the compiled `fast-relay` binary for `serve`,
@@ -266,15 +344,20 @@ additionally execute the compiled `fast-relay` binary for `serve`,
 - Close codes: `4001` revoked, `4002` draining, `4003` quota (legacy constant),
   `4009` superseded, `4401` unauthorized, `4403` forbidden, `4404` endpoint
   offline/host gone, `4408` host timeout, `4400` protocol error.
-- E2EE record layer: X25519 ephemeral exchange in JSON handshake frames, HKDF-SHA256
-  per-direction keys salted with both public keys, the splice id and the
-  negotiated framing mode tag, ChaCha20-Poly1305 with 96-bit deterministic
-  counter nonces and splice-bound AAD. Max plaintext chunk is 32 KiB.
-- Framing mode negotiation: `ClientHello`/`ServerHello` carry `mode`
-  (`raw` or `mux_v1`; a missing field decodes as `raw` for legacy peers). The
-  host echoes the requested mode, the dialer rejects a mismatch instead of
-  silently downgrading, and the mode tag is bound into the HKDF transcript
-  salt.
+- E2EE handshake and record layer: Noise XX
+  (`Noise_XX_25519_ChaChaPoly_SHA256` via `snow`) with three JSON handshake
+  frames (`ClientHello`, `ServerHello`, `ClientFinish`). The protocol version,
+  framing mode, and `splice_id` are bound into both the Noise prologue and every
+  handshake payload. The host authenticates with its persistent X25519 static
+  identity (`HostIdentity`); the dialer optionally verifies it against a pinned
+  public key (`HostIdentityPin`, returning `HostKeyMismatch` on mismatch).
+  Transport records use `snow::TransportState`; each WebSocket binary frame is
+  one Noise message, and plaintext is chunked to at most 32 KiB.
+- Framing mode negotiation: `ClientHello`/`ServerHello`/`ClientFinish` carry
+  `mode` (`raw` or `mux_v1`; a missing field decodes as `raw` for legacy peers).
+  The host echoes the requested mode and the dialer rejects a mismatch instead
+  of silently downgrading; the mode tag is bound into the Noise prologue and
+  authenticated handshake payloads.
 - Mux layer (`mux_v1`): a 13-byte binary header (kind, stream id, arg, payload
   length) with `Open`, `Data`, `Fin`, `Reset`, `WindowUpdate`, and `GoAway`
   frames, all encrypted inside E2EE records; every encoded frame is at most
@@ -290,24 +373,31 @@ Read this before exposing anything sensitive.
 
 - **Zero inbound & blind relay** are enforced by construction: a host only opens
   outbound WebSockets and the Cell only forwards opaque binary frames. Handshake
-  frames are plaintext JSON metadata (version, splice id, ephemeral X25519 public
-  key); application payloads are encrypted before they reach the Cell, and the
-  Cell's traffic observer in tests confirms plaintext markers never appear in
-  relayed frames.
-- **E2EE is not endpoint-authenticated in V1.** There is no long-term host identity
-  key, pairing or key pinning yet. The handshake provides confidentiality and
-  forward secrecy against passive network observers, and binds records to the
-  splice id against cross-splice replay, but a **malicious or compromised Cell**
-  sits in the handshake path and could active-MITM the X25519 exchange. Treat the
-  Cell as trusted for integrity and authenticity in V1; host authentication is a
-  planned follow-up.
-- **Transport encryption is deployment-dependent.** The servers accept `ws://`
-  and `http://` for local development and also support `wss://`/`https://`. In
-  production, put Cells/Director behind TLS termination or use `wss`/`https`;
-  otherwise bearer tokens and the internal secret travel in plaintext.
+  frames are plaintext JSON metadata carrying the Noise XX handshake messages;
+  application payloads are encrypted before they reach the Cell, and the Cell's
+  traffic observer in tests confirms plaintext markers never appear in relayed
+  frames.
+- **Noise XX authenticates the host identity.** Each host has a persistent
+  X25519 static key (`HostIdentity`, stored at `<data_dir>/host-identity.key` by
+  default, owner-only permissions on Unix) and proves possession during Noise XX.
+  Dialers can pin the expected host public key (`--host-pubkey` /
+  `HostIdentityPin::Pinned`); a mismatch or tampered handshake fails with
+  `HostKeyMismatch`, preventing a malicious or compromised Cell from acting as a
+  man-in-the-middle. Unpinned dialers accept whichever host key the handshake
+  presents (trust-on-first-use), and host static keys are not tied to a
+  certificate authority or client identity.
+- **Transport encryption is deployment-dependent.** Both raw `ws://`/`http://`
+  and native TLS `wss://`/`https://` are supported. Set `--tls-cert` and
+  `--tls-key` (or `FAST_RELAY_TLS_CERT`/`FAST_RELAY_TLS_KEY`) to enable HTTPS +
+  WSS with rustls on the same listener; SDK/CLI clients can trust a private CA
+  with `--ca-cert`. In production, always use `wss`/`https` (or a trusted TLS
+  terminator); otherwise bearer tokens and the internal secret travel in
+  plaintext.
 - **Secrets**: the ES256 signing key is stored at `<data_dir>/signing-key.pem`
   with owner-only permissions on Unix and should be protected like a root
-  credential. `internal_secret` is required in separated roles to authenticate
+  credential. The host Noise identity key is stored at
+  `<data_dir>/host-identity.key` (override with `--identity-key`) with the same
+  protection. `internal_secret` is required in separated roles to authenticate
   Director <-> Cell calls; `admin_secret` is optional alternative to admin JWTs.
   Never reuse production secrets in examples or commit them.
 - **Revocation and drain semantics**: revocation updates durable lease state and
@@ -326,11 +416,23 @@ Read this before exposing anything sensitive.
   advertised in heartbeats. A single `mux_v1` splice can carry many logical
   streams, so the effective number of TCP connections per splice is bounded by
   the negotiated `max_concurrent_streams`, not by the splice quota; configure
-  both `max_splices_per_endpoint` and `--max-streams` for your workload. There
-  is no distributed rate limiter or per-token rate limiting in V1.
-- **Observability**: `/healthz`, `/metrics` and `/v1/jwks.json` are unauthenticated
-  (Prometheus metrics contain counters only, no payloads or tokens). Restrict
-  network access accordingly.
+  both `max_splices_per_endpoint` and `--max-streams` for your workload.
+  Pre-auth request rate limiting is enforced before authentication/body parsing
+  by `governor` with configurable global and per-IP token buckets (defaults:
+  global 10000/s burst 20000, per-IP 500/s burst 1000) and returns HTTP `429`
+  JSON with `error: "rate_limited"`; rejected requests are counted in
+  `fast_relay_rate_limited_total{scope="ip|global"}`. HTTP bodies are capped at
+  1 MiB by default (`--max-request-body-bytes`, `413` on overflow), requests
+  time out after 30 s by default, Control WebSocket frames are limited to 64 KiB
+  and splice frames to 32768+16 bytes, and idle host Control connections are
+  closed after 75 s by default (`--control-idle-timeout-ms`) so lost hosts are
+  cleaned up automatically. There is no distributed rate limiter or per-token
+  rate limiting yet.
+- **Observability**: `/healthz`, `/metrics` and `/v1/jwks.json` are unauthenticated.
+  `/metrics` is rendered by `prometheus-client` with role labels (`role`) on
+  counters, `scope` labels on rate-limit rejections, and a
+  `fast_relay_resolve_duration_seconds` histogram; it contains counts/latencies
+  only, no payloads or tokens. Restrict network access accordingly.
 - **Storage**: SQLite stores Cell records, routes, lease metadata (ids, endpoint,
   Cell, subject, timestamps, revocation timestamps) and revocation reasons; it
   does not store payloads or private application data. The `RelayStore` trait is

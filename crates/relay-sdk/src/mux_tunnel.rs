@@ -5,15 +5,18 @@
 //! underlying splice dies, the next `open_stream` call rebuilds it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use backon::{ExponentialBuilder, Retryable};
 use tokio::sync::Mutex;
 
 use crate::client::ClientDialer;
 use crate::error::SdkError;
 use crate::mux::{MuxConfig, MuxSession, MuxStream};
 
-const MAX_OPEN_ATTEMPTS: usize = 2;
-
+const MAX_RETRIES: usize = 2;
+const RETRY_MIN_DELAY: Duration = Duration::from_millis(25);
+const RETRY_MAX_DELAY: Duration = Duration::from_millis(200);
 /// Lazily established, reusable mux splice shared by all local connections.
 #[derive(Debug)]
 pub struct MuxTunnel {
@@ -51,20 +54,33 @@ impl MuxTunnel {
     /// Returns resolve/connect authentication errors (for example revoked
     /// tokens or quotas), stream-limit errors, or transport failures.
     pub async fn open_stream(&self) -> Result<MuxStream, SdkError> {
-        let mut attempt = 0_usize;
-        loop {
-            attempt = attempt.saturating_add(1);
+        let backoff = ExponentialBuilder::default()
+            .with_min_delay(RETRY_MIN_DELAY)
+            .with_max_delay(RETRY_MAX_DELAY)
+            .with_max_times(MAX_RETRIES)
+            .with_jitter();
+        let open = || async {
             let session = self.session().await?;
             match session.open_stream().await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => Ok(stream),
                 Err(err) => {
-                    if session.is_alive() || attempt >= MAX_OPEN_ATTEMPTS {
-                        return Err(err);
+                    if !session.is_alive() {
+                        self.clear_if_same(&session).await;
                     }
-                    self.clear_if_same(&session).await;
+                    Err(err)
                 }
             }
-        }
+        };
+        open.retry(backoff)
+            .when(is_retryable)
+            .notify(|err, delay| {
+                tracing::debug!(
+                    error = %err,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    "retrying mux splice open after failure"
+                );
+            })
+            .await
     }
 
     /// Closes the cached mux splice, if any.
@@ -99,5 +115,27 @@ impl MuxTunnel {
         {
             *guard = None;
         }
+    }
+}
+
+fn is_retryable(err: &SdkError) -> bool {
+    match err {
+        SdkError::HttpStatus { status, .. } => !matches!(*status, 401 | 403),
+        SdkError::Closed { code, .. } => !matches!(*code, 4001 | 4401 | 4403),
+        SdkError::Remote { code, .. } => {
+            !matches!(code.as_str(), "revoked" | "unauthorized" | "forbidden")
+        }
+        SdkError::HostKeyMismatch { .. } | SdkError::StreamLimitExceeded { .. } => false,
+        SdkError::Proto(_)
+        | SdkError::Ws(_)
+        | SdkError::Http(_)
+        | SdkError::Json(_)
+        | SdkError::Io(_)
+        | SdkError::Crypto(_)
+        | SdkError::Handshake(_)
+        | SdkError::Timeout(_)
+        | SdkError::UnexpectedFrame(_)
+        | SdkError::Join(_)
+        | SdkError::Mux(_) => true,
     }
 }

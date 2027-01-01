@@ -62,9 +62,9 @@ flowchart LR
 | Crate | 关键模块 | 说明 |
 | --- | --- | --- |
 | `relay-proto` | `protocol.rs`、`claims.rs`、`e2ee.rs`、`mux.rs`、`ids.rs`、`hex.rs` | 纯数据类型、校验、常量、握手模式与二进制 mux 帧编解码；不依赖异步运行时或存储。 |
-| `relay-store` | `lib.rs`（`RelayStore` trait）、`sqlite.rs`、`models.rs`、`migrations/0001_init.sql` | 使用 boxed future 的 object-safe 异步 trait；SQLite 通过 `sqlx` 实现。 |
-| `relay-core` | `config.rs`、`auth.rs`、`director.rs`、`cell.rs`、`server.rs`、`metrics.rs`、`tls.rs`、`error.rs` | `start_combined`/`start_director`/`start_cell` 返回 `RunningServer`，包含绑定地址、状态句柄、流量快照与优雅关闭能力。 |
-| `relay-sdk` | `e2ee.rs`、`transport.rs`、`mux.rs`、`mux_tunnel.rs`、`host.rs`、`client.rs` | Host 代理、客户端拨号器、mux 会话/流/隧道、E2EE 会话/记录层、WebSocket TLS 配置。不依赖 `relay-core`。 |
+| `relay-store` | `lib.rs`（`RelayStore` trait）、`sqlite.rs`、`models.rs`、`migrations/0001_init.sql` | 使用 boxed future 的 object-safe 异步 trait；SQLite 通过 `sqlx` 实现，并使用嵌入的版本化迁移（`sqlx::migrate!`）。 |
+| `relay-core` | `config.rs`、`auth.rs`、`director.rs`、`cell.rs`、`server.rs`、`metrics.rs`、`rate_limit.rs`、`tls.rs`、`error.rs` | `start_combined`/`start_director`/`start_cell` 返回 `RunningServer`，包含绑定地址、状态句柄、流量快照以及基于取消令牌/任务追踪的优雅关闭；限流、HTTP 限制、指标与原生 TLS 均在此实现。 |
+| `relay-sdk` | `e2ee.rs`、`transport.rs`、`mux.rs`、`mux_tunnel.rs`、`host.rs`、`client.rs` | Host 代理、客户端拨号器、mux 会话/流/隧道、Noise XX（`snow`）E2EE 会话/记录层与持久 host 身份/公钥固定、`backon` 重连/重试、WebSocket TLS/自定义 CA 配置。不依赖 `relay-core`。 |
 | `relay-cli` | `src/main.rs` | `clap` CLI、TOML 配置加载、管理 HTTP 辅助函数、`expose`/`dial` 进程。 |
 
 依赖方向：`relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`；
@@ -107,11 +107,20 @@ sequenceDiagram
     C->>C: 注册 endpoint（新连接取代旧连接）
     C-->>H: Text JSON ControlMessage::HelloAck{cell_id, endpoint_id, heartbeat_interval_ms}
     loop 保活
-        H->>C: WebSocket Ping
+        H->>C: WebSocket Ping / Pong
+        C->>C: 空闲超时关闭静默 Control 会话（1000 control_idle_timeout）
     end
     C-->>H: Text JSON ControlMessage::OpenSplice{splice_id, endpoint_id, lease_id, expires_at_unix_ms}
     C-->>H: Text JSON ControlMessage::Revoke{...} (管理端 revoke 时)
 ```
+
+Cell 强制执行 `control_idle_timeout_ms`（默认 75 秒）：每隔一半时间发送 Ping，若静默
+Control WebSocket 无响应则以关闭码 `1000`、原因 `control_idle_timeout` 关闭。关闭会
+注销 endpoint、同步路由，并以 `HostGone`（`4404`）取消匹配的活跃 splice。Control
+帧使用 `MAX_CONTROL_FRAME_BYTES`（64 KiB）作为 WebSocket 消息/帧上限。`HostAgent`
+会发送保活 Ping，并在意外断开后使用 `backon` 指数退避与抖动（默认 100 ms 到 2 秒）
+自动重连，重新执行 `Hello`/`HelloAck` 注册后再服务新 splice；取消或永久性认证失败
+（HTTP `401`/`403`、关闭码 `4401`/`4403`）不会继续重连。
 
 在 combined 模式下，endpoint 注册会通过 `sync_routes_if_shared` 立即同步路由；一个
 `tokio::sync::Mutex`（`CellState::route_sync`）将 endpoint 快照与路由同步串行化，
@@ -179,7 +188,9 @@ Cell 上的状态：
 3. **Closed（已关闭）**：任一侧关闭、转发出错、host 加入超时（`4408 host_timeout`）、
    host 始终未加入/endpoint 离线（`4404`），或应用了取消信号。
 
-取消信号使用每个 splice 一个 `watch::channel<SpliceCancel>`：
+取消信号使用每个 splice 的 `Arc<SpliceSignal>`（包装来自 `tokio-util` 的
+`CancellationToken` 以及选定的 `SpliceCancel` 原因）；活跃转发任务注册在 `TaskTracker`
+中：
 
 | 取消类型 | 触发条件 | 发送给双方的关闭码 |
 | --- | --- | --- |
@@ -187,66 +198,78 @@ Cell 上的状态：
 | `Drained` | Cell 上 drain deadline 到期，或心跳响应中的 draining 按需取消 splice | `4002` |
 | `HostGone` | host Control 连接注销 endpoint | `4404` |
 
-两个转发方向都会同时监听取消 watch、对端停止信号与入站帧。退出时，每个方向都会发送
-携带选定关闭码的 WebSocket Close 帧并关闭其 sink；另一半通过 `stop_tx` 收到信号，从而
-让双向连接都能及时终止。清理阶段会从 `active` 与 `pending` 中移除该 splice，释放配额。
+两个转发方向都会同时监听取消令牌、对端停止令牌与入站帧。退出时，每个方向都会发送
+携带选定关闭码的 WebSocket Close 帧并关闭其 sink；另一半通过 `stop.cancel()` 收到
+信号，从而让双向连接都能及时终止。清理阶段会从 `active` 与 `pending` 中移除该 splice，
+释放配额。
 
 只有二进制帧会被转发。splice WebSocket 上的文本帧属于协议错误（`4400`）。Cell 从不
 解析或解密 splice 二进制帧。
 
 ### 5.2 E2EE 握手与记录层
 
-实现位于 `crates/relay-sdk/src/e2ee.rs` 与 `transport.rs`。
+实现位于 `crates/relay-proto/src/e2ee.rs`、`crates/relay-sdk/src/e2ee.rs` 与
+`transport.rs`，使用 `snow` Noise XX（`Noise_XX_25519_ChaChaPoly_SHA256`）。
 
-1. 客户端生成临时 X25519 密钥对，并发送一个二进制帧，内容为 JSON
-   `HandshakeFrame::ClientHello{version: 1, splice_id, public_key, mode}`（32 字节
-   公钥的 hex 编码；`mode` 为 `raw` 或 `mux_v1`，旧客户端缺少该字段时默认 `raw`）。
-2. Host 收到后校验版本以及 `splice_id` 是否与 `OpenSplice` 匹配，生成自己的临时
-   X25519 密钥对，派生会话，然后以 `HandshakeFrame::ServerHello` 回复并回显选定的
-   `mode`。dialer 若发现 `ServerHello` 模式与请求不一致会直接拒绝，从而避免静默降级
-   到 `raw`。
-3. 双方计算：
-   - `shared = X25519(ephemeral_secret, peer_public)`；拒绝非贡献性（低阶）共享密钥。
-   - `salt = SHA256("fast-relay-v1" || client_public || host_public || splice_id || mode_tag)`
-     其中 `raw` 的 `mode_tag` 为 `0x00`，`mux_v1` 为 `0x01`，将协商出的帧模式绑定
-     进密钥 transcript。
-   - `prk = HMAC-SHA256(salt, shared)`
-   - `c2h_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 client-to-host key")`
-   - `h2c_key = HKDF-Expand-SHA256(prk, "fast-relay-v1 host-to-client key")`
-4. 每个方向使用 ChaCha20-Poly1305，12 字节 nonce
-   （`4 zero bytes || 8-byte little-endian counter`，从 0 开始），AAD 为
-   `"fast-relay-v1 c2h " || splice_id`（或 `h2c`）。握手之后，每个 WebSocket 二进制帧
-   恰好对应一条密文记录（明文 + 16 字节 tag）。记录计数器按方向独立，不得重复或乱序；
-   认证失败不会推进接收计数器。
-5. `SecureStream::send` 将明文切分为不超过 `MAX_PLAINTEXT_CHUNK_BYTES`（32 KiB）的
+1. 双方基于 splice 元数据构造相同的 Noise prologue：
+   `handshake_prologue(splice_id, mode)` 为
+   `"fast-relay-noise-xx-v" || version(1 字节) || mode_tag(1 字节) ||
+   u16_be(len(splice_id)) || splice_id`，其中 `raw` 的 `mode_tag` 为 `0x00`，
+   `mux_v1` 为 `0x01`；每条握手消息还认证相同的元数据负载
+   （`"fast-relay-handshake-v" || version || mode_tag || len+splice_id`）。
+2. dialer 使用临时 X25519 密钥对启动 Noise XX initiator，并在二进制 WS 帧
+   `HandshakeFrame::ClientHello{version: 1, splice_id, public_key: hex(noise_msg1), mode}`
+   中发送消息 1。host 校验帧版本、`splice_id` 与 `mode`，使用持久化的 host 静态身份
+   （`HostIdentity`；CLI 默认 `<data_dir>/host-identity.key`，Unix 上仅属主可读，可用
+   `--identity-key` 覆盖）运行 Noise XX responder，并以 `HandshakeFrame::ServerHello`
+   回复消息 2。dialer 校验 `ServerHello`，提取 Noise XX 学到的 host 静态公钥，检查
+   `HostIdentityPin`（`Pinned([u8; 32])` 或 `Unpinned`；`Pinned` 不匹配返回
+   `SdkError::HostKeyMismatch`），再发送 `HandshakeFrame::ClientFinish` 消息 3。host
+   校验 `ClientFinish`，双方进入 `snow::TransportState`。
+3. `HandshakeFrame` JSON 在传输记录开始前通过二进制 WebSocket 帧传输。缺少 `mode`
+   字段时按旧版 `raw` 解码；`mode` 或 `splice_id` 不匹配会直接失败而不会静默降级。
+   版本、模式与 splice id 同时出现在 prologue 与经过认证的 Noise 负载中，中继 Cell
+   无法替换。
+4. `RecordSender::seal`/`RecordReceiver::open` 包装共享的 `snow::TransportState`
+   （由互斥锁保护），并保证每个 splice 二进制帧对应一条 Noise 消息。
+   `SecureStream::send` 将明文切分为不超过 `MAX_PLAINTEXT_CHUNK_BYTES`（32 KiB）的
    分块，每块发送一条记录；`recv` 持续返回解密后的分块，直到正常关闭（`Ok(None)`）
-   或异常关闭（`Err(Closed{code, reason})`）。`SecureStream::mode()` 向 SDK 暴露
+   或异常关闭（`Err(Closed{code, reason})`）。splice 帧上限为
+   `MAX_SPLICE_FRAME_BYTES`（32768 + 16 字节）。`SecureStream::mode()` 向 SDK 暴露
    协商得到的帧模式。
-
-密钥在 drop 时清零（`zeroize`）。`EphemeralKey`、`RecordSender`、`RecordReceiver` 不
-实现 `Clone`；会话拆分为独立的发送/接收两半，使 host 桥接和 CLI dial 桥接都能并发
-运行两个任务。
+5. `HostIdentity` 在 drop 时清零静态私钥（`zeroize`）；`RecordSender`、
+   `RecordReceiver` 与 `E2eeSession` 不实现 `Clone`。会话拆分为独立的发送/接收两半，
+   使 host 桥接和 CLI dial 桥接都能并发运行两个任务。Cell 只看到不透明握手元数据与
+   密文记录，从不持有 Noise 密钥或明文。
 
 ### 5.3 Host 与 dialer 桥接
 
 - `HostAgent::start` 连接 `/v1/control`，发送 `Hello`，等待 `HelloAck`（使调用方
-  知道 endpoint 已注册），随后启动循环：对 Control socket 发送 ping 并处理
-  `OpenSplice` 消息。对每个 `OpenSplice`，它启动一个任务：连接
-  `/v1/splice/host`，执行服务端 E2EE 握手，然后按协商模式分发：
+  知道 endpoint 已注册），随后在任务追踪的 Control 生命周期中发送 ping 并处理
+  `OpenSplice` 消息。Control 连接意外断开时，生命周期使用 `backon`
+  `ExponentialBuilder` 指数退避与抖动（`HostConfig` 重连间隔，默认 100 ms 到 2 秒）
+  重试 `Hello`/`HelloAck` 重新注册，除非 agent 正在关闭或遇到永久性认证失败
+  （HTTP 401/403、关闭码 4401/4403）。对每个 `OpenSplice`，它启动一个受追踪任务：
+  连接 `/v1/splice/host`，使用 host 身份执行服务端 Noise XX 握手，然后按协商模式
+  分发：
   - `raw`：连接本地 TCP 目标并运行 `bridge_secure_tcp`。
   - `mux_v1`：创建 host 侧 `MuxSession`（`max_concurrent_streams` 默认 128），
     持续 accept 客户端打开的每条逻辑流，为每条流独立连接本地 TCP 目标并运行
     `bridge_mux_stream_tcp`。一条物理 Cell splice 承载全部逻辑流。
+- `HostHandle::shutdown` 先取消 Control 生命周期并有时限地等待 Control socket 关闭，
+  使 Cell 能注销 endpoint 并以 `4404` 取消活跃 splice；随后取消 splice 任务、关闭
+  `TaskTracker`，并最多等待 5 秒完成清理。
 - `ClientDialer` 先 POST `/v1/resolve`，再携带 lease 令牌连接
-  `/v1/splice?splice_id=...`，执行客户端握手，并返回 `SecureStream`。
-  `ClientDialer::connect`/`connect_resolved` 保持旧版 `raw` 行为；
-  `connect_mux`、`connect_mux_with_config` 与 `connect_mux_resolved` 协商
-  `mux_v1` 并返回 `MuxSession`。
+  `/v1/splice?splice_id=...`，执行客户端 Noise XX 握手（如配置则校验 host 公钥固定），
+  并返回 `SecureStream`。`ClientDialer::connect`/`connect_resolved` 保持旧版 `raw`
+  行为；`connect_mux`、`connect_mux_with_config` 与 `connect_mux_resolved` 协商
+  `mux_v1` 并返回 `MuxSession`。HTTPS resolve 与 WSS splice 均通过 rustls 支持可选的
+  自定义根 CA（`ca_cert_pem` / CLI `--ca-cert`）。
 - `bridge_secure_tcp` 将流与 TCP socket 都拆分为各自拥有的两半，并发运行两个泵
-  （`tcp -> encrypt -> WS`、`WS -> decrypt -> tcp`）；任一方向结束时，另一个任务被
-  abort，TCP 写半边被 shutdown。`bridge_mux_stream_tcp` 对单条 `MuxStream` 做同样
-  桥接，但保留半关闭语义：一侧干净 EOF 会发送 `Fin`，另一侧仍继续读取直至其自身
-  EOF。
+  （`tcp -> encrypt -> WS`、`WS -> decrypt -> tcp`）；任一方向结束时，另一个方向
+  future 被取消（`select!` 丢弃）并 shutdown TCP 写半边。`bridge_mux_stream_tcp`
+  对单条 `MuxStream` 做同样桥接，但保留半关闭语义：一侧干净 EOF 会发送 `Fin`，另一
+  侧仍继续读取直至其自身 EOF。
 
 ### 5.4 单 Splice 多路复用（`mux_v1`）
 
@@ -282,7 +305,8 @@ Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id
   实现 `tokio::io::AsyncRead + AsyncWrite`，支持 `shutdown()` -> `Fin`、
   `reset(ResetCode)` 与 `into_split()`（`MuxStreamReader`/`MuxStreamWriter`）；
   `MuxTunnel` 懒解析并让本地 TCP 连接共享一条 mux splice，缓存的会话失效时在下次
-  `open_stream` 重建，并正常返回认证错误。
+  `open_stream` 使用 `backon` 有界重试重建（最多 2 次，25-200 ms 退避加抖动），并对
+  已吊销、未认证/禁止、host 公钥不匹配与流数量超限错误快速失败而不重试。
 - **CLI 与配额**：`fast-relay expose` 同时服务 `raw` 与 `mux_v1` 客户端并支持
   `--max-streams`；`fast-relay dial` 默认 `--mode mux`（共享懒连接 splice，
   `--max-streams`），同时保留 `--mode raw`。使用单条 mux splice 时，
@@ -324,14 +348,24 @@ Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id
 
 ### 6.3 可观测性
 
-`GET /healthz` 返回 `{status, role, version}`；`GET /metrics` 渲染 Prometheus 文本
-计数器：
+`GET /healthz` 返回 `{status, role, version}`；`GET /metrics` 使用官方
+`prometheus-client` `Registry` 渲染文本暴露格式：
 
-`fast_relay_controls`、`fast_relay_controls_total`、`fast_relay_splices`、
-`fast_relay_splices_total`、`fast_relay_splice_bytes_relayed_total`、
-`fast_relay_revocations_total`、`fast_relay_kicked_splices_total`、
-`fast_relay_resolve_total`、`fast_relay_heartbeats_total`、
-`fast_relay_drains_total`、`fast_relay_host_timeouts_total`。
+- Gauge：`fast_relay_controls`、`fast_relay_splices`。
+- Counter（存放在 `Family` 中，渲染时带 `_total` 与 `role` 标签，例如
+  `role="combined"`、`role="director"` 或 `role="cell"`）：
+  `fast_relay_control_registrations_total`、`fast_relay_splices_created_total`、
+  `fast_relay_revocations_total`、`fast_relay_kicked_splices_total`、
+  `fast_relay_resolve_total`、`fast_relay_heartbeats_total`、
+  `fast_relay_drains_total`、`fast_relay_host_timeouts_total`；
+  `fast_relay_splice_bytes_relayed_total` 为无标签 counter。
+- 直方图：`fast_relay_resolve_duration_seconds`，包含指数 bucket、`_sum` 与
+  `_count`，在每次成功 resolve 时观测延迟。
+- 限流 counter：`fast_relay_rate_limited_total{scope="ip"|"global"}`。
+
+combined 模式下共享同一 `Metrics` 实例的 Director/Cell 避免重复计数：Director 以
+`role="combined"` 记录 revoke/kicked splices 与 drain，Cell 在该 role 下跳过重复递增；
+独立角色各自记录对应标签的指标。
 
 `fast_relay_splices` 统计的是物理 WebSocket splice 数量而非逻辑 mux 流数量，因此
 一条承载多条流的 mux splice 仍然报告 `1`。
@@ -353,9 +387,10 @@ Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id
 | `revocations` | 仅追加的吊销日志：endpoint、lease、reason、timestamp。 |
 
 `RelayStore` 是 object-safe trait（`Box<dyn Future + Send>`），因此可包装在
-`Arc<dyn RelayStore>` 中；SQLite 实现通过 `SqliteStore::open(path)` 打开数据库，
-使用 `include_str!` 与 `sqlx::raw_sql` 嵌入迁移，并在适用时启用外键/WAL。PostgreSQL
-实现可以满足同一 trait，而无需修改 `relay-core`。
+`Arc<dyn RelayStore>` 中；SQLite 实现通过 `SqliteStore::open(path)` 打开数据库并执行
+`sqlx::migrate!("./migrations").run(&pool)`，使迁移被嵌入、在 `_sqlx_migrations` 中
+按校验和追踪且只应用一次，并在适用时启用外键/WAL。PostgreSQL 实现可以满足同一 trait，
+而无需修改 `relay-core`。
 
 ## 8. 配置与运维说明
 
@@ -367,11 +402,38 @@ Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id
 - `TokenAuthority::load_or_generate` 创建 `<data_dir>/signing-key.pem`（PKCS#8 PEM，
   Unix 上仅属主可访问）并派生 `kid = fr-<sha256(pubkey)[..8]>`。私钥不会离开
   Director/combined 进程，除非通过运维工具读取（`token issue` 读取同一文件）。
-- `tls::init_crypto_provider`（以及 SDK 中的等价实现）在创建 HTTPS/WSS 客户端前将
-  `aws_lc_rs` 一次性安装为 rustls provider；SDK 同时支持 `ws://` 与 `wss://`
-  （webpki roots）。
-- 优雅关闭（`RunningServer::shutdown`）通过 watch channel 通知后台循环，并在 abort
-  前最多等待 2 秒让 serve/reaper/heartbeat 任务退出。
+- **原生 TLS（rustls + tokio-rustls，不使用 `axum-server`）**：同时设置
+  `--tls-cert <pem>`（证书链）与 `--tls-key <pem>`（私钥），或 TOML 中的
+  `tls_cert_path`/`tls_key_path`，或 `FAST_RELAY_TLS_CERT`/`FAST_RELAY_TLS_KEY` 后，
+  `RelayListener` 会对每个接入流执行 `tokio_rustls::TlsAcceptor` 握手，并将对外 URL
+  切换为 `https://` 与 `wss://`。两个参数必须同时设置；未设置时保持明文。
+  `tls::init_crypto_provider`（以及 SDK 等价实现）在创建 TLS 监听器/客户端前一次性
+  安装 `aws_lc_rs` rustls provider。SDK/CLI 客户端支持 webpki roots 以及自定义根 CA
+  PEM（`ca_cert_pem` / `--ca-cert`），用于私有 CA 的 HTTPS resolve 与 WSS splice；
+  combined 内部 HTTP 客户端也会信任已配置的证书链。
+- **认证前 HTTP 加固**：`governor` 中间件在认证与请求体解析之前执行，使用全局与按 IP
+  令牌桶（默认全局 10,000/s、突发 20,000；按 IP 500/s、突发 1,000；可通过 TOML/CLI
+  配置），超限返回 HTTP `429` JSON `{"error":"rate_limited","message":...}`，并递增
+  `fast_relay_rate_limited_total{scope=...}`。`tower-http` 层提供
+  `RequestBodyLimitLayer`（默认 1 MiB，超限 `413`）、`TimeoutLayer`（默认 30 秒，
+  `408`）与用于请求追踪的 `TraceLayer`。
+- **WebSocket 上限与 Control 空闲超时**：Control WebSocket 强制
+  `MAX_CONTROL_FRAME_BYTES`（64 KiB）；splice WebSocket 强制
+  `MAX_SPLICE_FRAME_BYTES`（32768 + 16 = 32784 字节）。host Control 会话在
+  `control_idle_timeout_ms`（默认 75 秒）后超时，每隔一半时间发送 Ping，以关闭码
+  `1000 control_idle_timeout` 关闭，注销 endpoint，并以 `HostGone` 取消活跃 splice，
+  从而自动清理失联 host。
+- **Host 身份与重连**：`fast-relay expose` 默认将 host Noise 静态身份持久化到
+  `<data_dir>/host-identity.key`（可用 `--identity-key` / `FAST_RELAY_IDENTITY_KEY`
+  覆盖，Unix 权限 0600），注册成功后向 stdout 打印 64 位 hex 公钥；`dial` 可通过
+  `--host-pubkey` / `FAST_RELAY_HOST_PUBKEY` 固定该公钥。`HostAgent` 使用 `backon`
+  指数退避与抖动（默认 100 ms 到 2 秒）重连 Control 并重新注册；`MuxTunnel` 在重建
+  失效 mux splice 时使用有界退避重试，并对永久性认证/吊销/公钥不匹配错误快速失败。
+- **优雅关闭**：`RunningServer::shutdown` 取消其 `CancellationToken`、关闭
+  `TaskTracker`，最多等待 5 秒让 axum serve 循环、Director reaper、Cell 心跳、drain
+  deadline 计时器、活跃 splice 代理任务以及其他后台任务退出；`HostAgent`、Mux
+  session/tunnel 以及 CLI dial 监听器/逐连接任务使用同样的取消与任务追踪模式，关闭时
+  不会泄漏任务或挂起。
 - Mux 流数量限制默认为 128（`MuxConfig::max_concurrent_streams`、
   `HostConfig::max_concurrent_streams`；CLI 的 `expose` 与 `dial` 均支持
   `--max-streams`）。`max_splices_per_endpoint` 仍限制每 endpoint 的物理 splice
@@ -382,7 +444,7 @@ Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id
 | 测试（文件） | 覆盖路径 | 关键断言 |
 | --- | --- | --- |
 | `combined_e2ee_blind_relay`（`crates/relay-core/tests/combined_blind_relay.rs`） | combined 服务端、真实 TCP echo 目标、HostAgent、ClientDialer resolve/splice、分片、流量观察器 | E2EE 往返、100 KB 负载重组、转发帧不包含明文标记、总转发字节数 > 标记大小。 |
-| `in_flight_revoke_kicks_splice_and_rejects_old_lease`（`crates/relay-core/tests/revoke_in_flight.rs`） | 管理端 revoke HTTP、Cell 取消 watch、关闭码、lease 校验 | Revoke 响应满足 `revoked_leases >= 1`、`notified_cells >= 1`、`kicked_splices >= 1`；dialer 在 2 秒内收到关闭码 `4001`；旧 lease 重连收到 HTTP `401`；新 lease 仍可用。 |
+| `in_flight_revoke_kicks_splice_and_rejects_old_lease`（`crates/relay-core/tests/revoke_in_flight.rs`） | 管理端 revoke HTTP、Cell 取消信号、关闭码、lease 校验 | Revoke 响应满足 `revoked_leases >= 1`、`notified_cells >= 1`、`kicked_splices >= 1`；dialer 在 2 秒内收到关闭码 `4001`；旧 lease 重连收到 HTTP `401`；新 lease 仍可用。 |
 | `separated_director_cells_drain_reroute`（`crates/relay-core/tests/separated_drain_reroute.rs`） | Director + 2 个 Cell、HTTP 心跳、JWKS 校验、粘性路由、drain deadline、重新路由 | 状态中两个 Cell 均健康、路由初始为 cell-1、drain cell-1 以 `4002` 踢出 splice、下一次 resolve 返回 cell-2 并完成往返、draining Cell 以 `503` 拒绝旧 lease、状态显示 draining。 |
 | `unidirectional_permissions_and_quota`（`crates/relay-core/tests/permissions_and_quota.rs`） | 令牌 scope/endpoint/过期、过期 lease 令牌、每 endpoint 配额 | Host 令牌 resolve `403`、client 令牌注册 host `403`、错误 endpoint 令牌 `403`、过期 client `401`、过期 lease `401`、第二个并发 splice `429 quota_exceeded`、第一个 splice 不受影响、关闭后释放槽位。 |
 | `mux_quota_blind_relay`（`crates/relay-core/tests/mux_quota_blind_relay.rs`） | `max_splices_per_endpoint = 1`、20 条并发 mux 流、Cell 指标、流量观察器 | 全部流回显各自负载；`fast_relay_splices == 1`；Cell 观察不到明文标记，也观察不到可解码的 `MuxFrame`。 |
@@ -391,8 +453,14 @@ Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id
 | `mux_revoke_cascade`（`mux_revoke_cascade.rs`） | mux 在途吊销、会话级联、lease 拒绝 | 会话以 `4001` 关闭；所有活跃流读写错误在 2 秒内包含 `code=4001` 与 `reason=revoked`；旧 lease 收到 HTTP `401`；新 mux lease 可用。 |
 | `mux_stream_limit`（`mux_stream_limit.rs`） | Host 与 client 的 `max_concurrent_streams`、超限拒绝、槽位复用 | host 以 `Reset(StreamLimitExceeded)` 拒绝第 4 条流而会话与 3 条流存活；client 返回 `SdkError::StreamLimitExceeded`；释放流后槽位可复用。 |
 | `mux_tunnel_and_raw_compat`（`mux_tunnel_and_raw_compat.rs`） | raw `ClientDialer::connect`、mux 并存、`MuxTunnel` 复用与重建、host 离线级联 | raw 与 mux splice 可并发；隧道懒建立并在多条流间共享一条 splice；host 关闭后流收到 `4404` 错误；下一次 `open_stream` 自动重建；无效令牌正常返回认证错误。 |
+| `noise_anti_mitm`（`noise_anti_mitm.rs`） | Noise XX host 身份/公钥固定、错误公钥拒绝、流量观察器、持久化身份重载 | 固定公钥完成握手与往返；错误公钥返回 `SdkError::HostKeyMismatch`；Cell 的 `TrafficObserver` 看不到任何明文；重载身份文件得到相同公钥。 |
+| `http_limits`（`http_limits.rs`） | 认证前按 IP 与全局 `governor` 限流、429 JSON、限流指标、请求体上限 | 低阈值返回 `429` `rate_limited` 并更新 `fast_relay_rate_limited_total{scope="ip"}`/`{scope="global"}`；超大请求体返回 `413`；小请求体仍然成功。 |
+| `host_reconnect`（`host_reconnect.rs`） | `HostAgent` 使用 `backon` 重连 Control、同地址/数据目录重启服务 | Control 意外断开后自动退避重连并重新注册；重启后的新 dial 成功。 |
+| `control_idle_timeout`（`control_idle_timeout.rs`） | 配置较短 `control_idle_timeout_ms` 的静默 Control WS、endpoint 清理、指标 | 空闲 Control 连接被关闭，endpoint/路由被移除，匹配的活跃 splice 被取消，controls gauge 回到 0，注册指标带 `role="combined"` 标签。 |
+| `tls_https_wss`（`tls_https_wss.rs`） | 原生 tokio-rustls HTTPS/WSS、临时 rcgen CA/叶证书链、自定义 CA 客户端、combined 内部 TLS | 自定义 CA 下 HTTPS 健康检查成功；ClientDialer 完成 `https://` resolve + `wss://` mux 往返；管理端 HTTPS revoke 通过 combined 内部客户端成功。 |
+| `metrics_shutdown`（`metrics_shutdown.rs`） | combined 指标重复计数回归、Prometheus 文本合法性、直方图/标签、`RunningServer::shutdown` | revoke/kicked/drain 在 `role="combined"` 下只计一次；`/metrics` 含合法 `# TYPE` 与直方图 bucket/sum/count 及标签；关闭在宽限期内取消活跃 host/splice 任务且不挂起。 |
 | `cli_serve_token_status_revoke_drain`（`crates/relay-cli/tests/cli_admin_smoke.rs`）、`cli_expose_and_dial_roundtrip`（`crates/relay-cli/tests/cli_expose_dial_smoke.rs`）、`cli_expose_dial_mux_carries_many_connections_over_one_splice`（`crates/relay-cli/tests/cli_expose_dial_mux.rs`） | 编译生成的 `fast-relay` 二进制 | 令牌签发、`serve` 健康检查、`status`、`revoke`、`cell drain`、`expose`、`dial` 真实 TCP echo 往返；配额为 1 时 16 条并发约 50 KiB 本地 TCP 连接通过默认 mux 单 splice 成功（`fast_relay_splices 1`）。 |
-| 单元测试 | `relay-proto`、`relay-store`、`relay-core`、`relay-sdk` | 帧序列化、标识符校验、SQLite 迁移/粘性路由/reaper/吊销、认证/JWKS 缓存、指标渲染、E2EE 往返/篡改/重放/低阶点/不匹配/超长，mux 帧边界/畸形帧拒绝、窗口流控、半关闭、Reset/会话错误、流数量限制、模式 transcript 绑定。 |
+| 单元测试 | `relay-proto`、`relay-store`、`relay-core`、`relay-sdk` | 帧序列化、标识符校验、SQLite 版本化迁移/粘性路由/reaper/吊销、认证/JWKS 缓存、Prometheus 指标渲染、Noise XX 往返/篡改/重放/公钥固定不匹配/超长与握手元数据绑定、mux 帧边界/畸形帧拒绝、窗口流控、半关闭、Reset/会话错误、流数量限制。 |
 
 CI 运行 `cargo fmt --all -- --check`、
 `cargo clippy --workspace --all-targets -- -D warnings`、
@@ -401,14 +469,15 @@ CI 运行 `cargo fmt --all -- --check`、
 
 ## 10. 已知限制与路线图
 
-- **Endpoint 身份认证**：增加 host 长期 Ed25519/ECDSA 身份密钥或配对码，并将其绑定
-  到 E2EE 握手（transcript 签名）中，使被攻陷的 Cell 无法实施中间人攻击；当前 V1 的
-  E2EE 未做身份认证。
+- **客户端身份与公钥分发**：Noise XX 认证 host 的持久化 X25519 静态公钥，dialer 可
+  通过 `--host-pubkey` 固定（未固定时采用首次信任 TOFU）。目前没有客户端静态身份或
+  host 侧客户端公钥固定，host 公钥需要带外分发/固定；密钥轮换与 PKI 集成属于未来
+  工作。
 - **PostgreSQL store**：在 PostgreSQL 上实现 `RelayStore`，以支持多区域 Director
   高可用；SQLite 目前是单节点。
 - **令牌签发 API**：运维令牌目前基于签名密钥离线签发（`token issue`）；在线
   OIDC/团队集成的签发服务不在 MVP 范围内。
-- **高级路由**：健康状态基于心跳超时；主动探测、加权/地域路由以及按令牌限流属于未来
-  工作。
+- **高级路由与限流**：健康状态基于心跳超时；主动探测、加权/地域路由、按令牌限流以及
+  分布式限流属于未来工作（已存在认证前按 IP/全局的 `governor` 限流）。
 - **负载分帧**：`mux_v1` 已提供带 32 KiB 分帧与每流流控的多路复用字节流，但流读取
   仍是字节流语义；需要精确消息边界的协议仍需在应用层自行编码消息帧。

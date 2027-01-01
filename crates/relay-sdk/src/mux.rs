@@ -19,8 +19,9 @@ use relay_proto::mux::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::error::SdkError;
 use crate::transport::{SecureReceiver, SecureSender, SecureStream};
@@ -86,6 +87,7 @@ impl SessionEnd {
             | SdkError::Io(_)
             | SdkError::Crypto(_)
             | SdkError::Handshake(_)
+            | SdkError::HostKeyMismatch { .. }
             | SdkError::HttpStatus { .. }
             | SdkError::Timeout(_)
             | SdkError::UnexpectedFrame(_)
@@ -140,9 +142,9 @@ struct SessionInner {
     outbound_tx: mpsc::UnboundedSender<WriterMsg>,
     registry: Mutex<Registry>,
     end_state: Mutex<Option<SessionEnd>>,
-    closed_tx: watch::Sender<bool>,
-    shutdown_tx: watch::Sender<bool>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    closed: CancellationToken,
+    shutdown: CancellationToken,
+    tracker: TaskTracker,
     accept_tx: Option<mpsc::Sender<MuxStream>>,
 }
 
@@ -292,7 +294,7 @@ impl SessionInner {
         if !newly_closed {
             return;
         }
-        self.closed_tx.send_replace(true);
+        self.closed.cancel();
         let entries: Vec<Arc<StreamEntry>> = {
             let mut registry = lock(&self.registry);
             registry.streams.drain().map(|(_id, entry)| entry).collect()
@@ -308,36 +310,21 @@ impl SessionInner {
     }
 
     fn signal_shutdown(&self) {
-        self.shutdown_tx.send_replace(true);
+        self.shutdown.cancel();
+    }
+
+    fn stop_tasks(&self) {
+        self.shutdown.cancel();
+        self.tracker.close();
     }
 
     async fn wait_tasks(&self, timeout: Duration) {
-        let handles: Vec<JoinHandle<()>> = {
-            let mut tasks = lock(&self.tasks);
-            tasks.drain(..).collect()
-        };
-        let deadline = tokio::time::Instant::now() + timeout;
-        for mut handle in handles {
-            match tokio::time::timeout_at(deadline, &mut handle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => tracing::debug!(error = %err, "mux background task join error"),
-                Err(_) => {
-                    handle.abort();
-                    if let Err(err) = handle.await {
-                        tracing::debug!(error = %err, "mux background task failed after abort");
-                    }
-                }
-            }
-        }
-    }
-
-    fn abort_tasks(&self) {
-        let handles: Vec<JoinHandle<()>> = {
-            let mut tasks = lock(&self.tasks);
-            tasks.drain(..).collect()
-        };
-        for handle in handles {
-            handle.abort();
+        self.stop_tasks();
+        if tokio::time::timeout(timeout, self.tracker.wait())
+            .await
+            .is_err()
+        {
+            tracing::debug!("mux background tasks did not finish before timeout");
         }
     }
 }
@@ -413,19 +400,13 @@ impl MuxSession {
     /// Accepts the next client-opened stream on a host session.
     pub async fn accept_stream(&mut self) -> Option<MuxStream> {
         let rx = self.accept_rx.as_mut()?;
-        let mut closed_rx = self.inner.closed_tx.subscribe();
-        if *closed_rx.borrow() {
+        if self.inner.closed.is_cancelled() {
             return None;
         }
         tokio::select! {
             biased;
             stream = rx.recv() => stream,
-            result = closed_rx.wait_for(|closed| *closed) => {
-                if let Err(err) = result {
-                    tracing::debug!(error = %err, "mux closed watch dropped");
-                }
-                None
-            }
+            () = self.inner.closed.cancelled() => None,
         }
     }
 
@@ -447,7 +428,7 @@ impl MuxSession {
 impl Drop for MuxSession {
     fn drop(&mut self) {
         self.inner.fail_session(SessionEnd::local_closed());
-        self.inner.abort_tasks();
+        self.inner.stop_tasks();
     }
 }
 
@@ -469,34 +450,25 @@ fn build_session(
         ));
     }
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
-    let (closed_tx, _closed_rx) = watch::channel(false);
-    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let inner = Arc::new(SessionInner {
         role,
         config,
         outbound_tx,
         registry: Mutex::new(Registry::new()),
         end_state: Mutex::new(None),
-        closed_tx,
-        shutdown_tx,
-        tasks: Mutex::new(Vec::new()),
+        closed: CancellationToken::new(),
+        shutdown: CancellationToken::new(),
+        tracker: TaskTracker::new(),
         accept_tx,
     });
     let (sender, receiver) = stream.split();
-    let reader = tokio::spawn(run_reader(Arc::clone(&inner), receiver));
-    let writer = tokio::spawn(run_writer(Arc::clone(&inner), sender, outbound_rx));
-    lock(&inner.tasks).extend([reader, writer]);
+    inner
+        .tracker
+        .spawn(run_reader(Arc::clone(&inner), receiver));
+    inner
+        .tracker
+        .spawn(run_writer(Arc::clone(&inner), sender, outbound_rx));
     Ok(inner)
-}
-
-async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    match rx.wait_for(|stopped| *stopped).await {
-        Ok(_) => {}
-        Err(err) => tracing::debug!(error = %err, "mux shutdown watch dropped"),
-    }
 }
 
 async fn run_writer(
@@ -504,14 +476,12 @@ async fn run_writer(
     mut sender: SecureSender,
     mut rx: mpsc::UnboundedReceiver<WriterMsg>,
 ) {
-    let mut shutdown = inner.shutdown_tx.subscribe();
     loop {
-        if *shutdown.borrow() {
+        if inner.shutdown.is_cancelled() && rx.is_empty() {
             break;
         }
         tokio::select! {
             biased;
-            () = wait_for_shutdown(&mut shutdown) => break,
             msg = rx.recv() => match msg {
                 Some(WriterMsg::Frame(bytes)) => {
                     if let Err(err) = sender.send(&bytes).await {
@@ -526,21 +496,21 @@ async fn run_writer(
                     }
                     break;
                 }
-            }
+            },
+            () = inner.shutdown.cancelled() => break,
         }
     }
     inner.signal_shutdown();
 }
 
 async fn run_reader(inner: Arc<SessionInner>, mut receiver: SecureReceiver) {
-    let mut shutdown = inner.shutdown_tx.subscribe();
     loop {
-        if *shutdown.borrow() {
+        if inner.shutdown.is_cancelled() {
             break;
         }
         tokio::select! {
             biased;
-            () = wait_for_shutdown(&mut shutdown) => break,
+            () = inner.shutdown.cancelled() => break,
             incoming = receiver.recv() => match incoming {
                 Ok(Some(bytes)) => {
                     if let Err(err) = process_frame(&inner, &bytes) {
@@ -749,6 +719,7 @@ fn sdk_to_io_error(err: &SdkError) -> io::Error {
         | SdkError::Io(_)
         | SdkError::Crypto(_)
         | SdkError::Handshake(_)
+        | SdkError::HostKeyMismatch { .. }
         | SdkError::HttpStatus { .. }
         | SdkError::Timeout(_)
         | SdkError::UnexpectedFrame(_)
@@ -1233,61 +1204,25 @@ async fn pump_mux_to_tcp(
 pub async fn bridge_mux_stream_tcp(stream: MuxStream, tcp: TcpStream) -> Result<(), SdkError> {
     let (mux_reader, mux_writer) = stream.into_split();
     let (tcp_reader, tcp_writer) = tcp.into_split();
-    let mut to_remote = tokio::spawn(pump_tcp_to_mux(tcp_reader, mux_writer));
-    let mut to_local = tokio::spawn(pump_mux_to_tcp(mux_reader, tcp_writer));
+    let to_remote = pump_tcp_to_mux(tcp_reader, mux_writer);
+    tokio::pin!(to_remote);
+    let to_local = pump_mux_to_tcp(mux_reader, tcp_writer);
+    tokio::pin!(to_local);
     let mut remote_done = false;
     let mut local_done = false;
-    let mut failure: Option<SdkError> = None;
     while !remote_done || !local_done {
         tokio::select! {
             result = &mut to_remote, if !remote_done => {
                 remote_done = true;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        failure = Some(err);
-                        break;
-                    }
-                    Err(err) => {
-                        failure = Some(SdkError::Join(err.to_string()));
-                        break;
-                    }
-                }
+                result?;
             }
             result = &mut to_local, if !local_done => {
                 local_done = true;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        failure = Some(err);
-                        break;
-                    }
-                    Err(err) => {
-                        failure = Some(SdkError::Join(err.to_string()));
-                        break;
-                    }
-                }
+                result?;
             }
         }
     }
-    if failure.is_some() {
-        if !remote_done {
-            to_remote.abort();
-            if let Err(err) = to_remote.await {
-                tracing::debug!(error = %err, "aborted tcp->mux pump task failed");
-            }
-        }
-        if !local_done {
-            to_local.abort();
-            if let Err(err) = to_local.await {
-                tracing::debug!(error = %err, "aborted mux->tcp pump task failed");
-            }
-        }
-    }
-    match failure {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
