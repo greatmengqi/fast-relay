@@ -24,6 +24,16 @@ E2EE keys are negotiated directly between host and client.
   automatically, and the Cell remains completely blind to streams and frames.
 - **Capability security**: ES256 (P-256) JWTs bound to one scope and one endpoint,
   short-TTL leases bound to one Cell, real-time revocation, drain, and quotas.
+- **Operational Director console**: an embedded dark NOC console at `/` (redirecting
+  to `/ui`) with a live interactive SVG topology (`Director → Cells → Endpoints →
+  Active Splices`), KPI strip, dense Cells/Routes/Active Leases tables with `/`
+  filters and inline `DRAIN`/`REVOKE`, a slide-out Node Inspector with two-step
+  confirmation and live result cards, a diffed millisecond Live Event Feed,
+  Prometheus trends plus parsed/raw metric views, an Admin API Playground, and a
+  `⌘K` fuzzy command palette with keyboard shortcuts.
+- **Typed protocol bindings**: `ts-rs` v11 exports Director/protocol DTOs to
+  `web/src/generated/` via `fast-relay generate-ts --out web/src/generated`; the
+  test suite includes a generated-binding drift check and embedded UI/proxy tests.
 - **Hardened edge**: pre-auth `governor` global/per-IP rate limits, HTTP body
   size and request timeout limits, bounded WebSocket frame sizes, host Control
   idle timeout cleanup, and optional native TLS (HTTPS + WSS) via rustls.
@@ -49,7 +59,12 @@ state machines and the threat model.
 | `relay-store` | `crates/relay-store` | `RelayStore` trait + SQLite implementation with migrations (Cells, Cell endpoints, sticky routes, leases, revocations). |
 | `relay-core` | `crates/relay-core` | Director control plane, Cell data plane, ES256 authority/JWKS verification, metrics, combined/director/cell startup. |
 | `relay-sdk` | `crates/relay-sdk` | `HostAgent`, `ClientDialer`, `MuxSession`/`MuxStream`/`MuxTunnel`, Noise XX record layer (`snow`) with persistent host identity and pinning, reconnect/backoff, WebSocket TLS/custom-CA setup. |
-| `relay-cli` | `crates/relay-cli` | `fast-relay` binary: `serve`, `status`, `revoke`, `cell drain`, `token issue`, `expose`, `dial`. |
+| `relay-cli` | `crates/relay-cli` | `fast-relay` binary: `serve`, `status`, `revoke`, `cell drain`, `token issue`, `expose`, `dial`, `generate-ts`. |
+
+The Director console source lives in `web/` (React 18 + Vite 5 + TypeScript), and
+its built assets are checked in under `web/dist/` and embedded into the binary
+with `include_bytes!`. Rust-only builds and tests therefore do not need Node.js;
+run `npm --prefix web run build` (or `just ui-build`) after frontend changes.
 
 ## Quick start (single-process combined mode)
 
@@ -138,6 +153,45 @@ fast-relay --director http://127.0.0.1:9000 --admin-token "$ADMIN_TOKEN" \
 
 Admin endpoints also accept `x-fast-relay-admin-secret` when the server was
 started with `--admin-secret` / `FAST_RELAY_ADMIN_SECRET`.
+
+### Director console UI
+
+The binary embeds the Director console and serves it at `/ui` (`/` redirects to
+`/ui`). Authenticate with the admin secret (`x-fast-relay-admin-secret`) or an
+admin JWT; the credential is kept only in browser `sessionStorage` for that tab.
+
+The console keeps an obsidian NOC interaction model: the KPI strip and interactive
+topology sit above three dense tables (Cells, Routes, Active Leases) with
+per-column `/` filters and inline `DRAIN` / `REVOKE` actions. Clicking any table
+row synchronizes the matching topology node and opens the right-hand Node
+Inspector; Drain and Revoke use two-step confirmation and show live API result
+cards. The bottom workbench switches between:
+
+1. **Live Event Feed** — diffs each `/v1/admin/status` snapshot and streams
+   millisecond-timestamped transitions (`CELL ONLINE`, `HEARTBEAT`, `ROUTE ADD`,
+   `LEASE ISSUED`, `LEASE REVOKED`, `API DRAIN`, `API REVOKE`, …), with filter and
+   clear controls.
+2. **Prometheus Trends** — six sliding trend charts plus parsed metric detail and
+   raw `/metrics` text.
+3. **Admin API Playground** — a live log of issued admin requests with JSON
+   request/response bodies for troubleshooting and copying.
+
+`⌘K` / `Ctrl+K` opens fuzzy search over Cells, Endpoints, Leases and operations
+(`drain <cell>`, `revoke <lease|endpoint>`, `refresh`, `toggle pause`); `j`/`k`
+moves selection, `d` drains, `r` revokes, `/` filters, and `Esc` closes. In
+separated mode the console aggregates Director `/metrics` with each Cell's
+metrics through the admin-only proxy `GET /v1/admin/cells/{cell_id}/metrics`.
+
+Frontend source and generated bindings:
+
+```sh
+# Regenerate ts-rs v11 TypeScript bindings (checked in under web/src/generated/).
+fast-relay generate-ts --out web/src/generated   # or: just generate-ts
+
+# Rebuild the checked-in embedded assets under web/dist/.
+npm --prefix web ci
+npm --prefix web run build                       # or: just ui-build
+```
 
 ## Separated Director + Cell deployment
 
@@ -237,6 +291,7 @@ Environment variables: `FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`,
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>]` | Mint an ES256 capability token from `<data-dir>/signing-key.pem`. |
 | `fast-relay expose --endpoint <id> --target <host:port> --cell <ws-url> --token <host-token> [--max-streams <n>] [--identity-key <path>] [--ca-cert <pem>]` | Run a `HostAgent`: Control connection + E2EE splice host; serves both `mux_v1` and `raw` clients. Persists the host Noise identity (default `<data-dir>/host-identity.key`) and prints its 64-character hex public key on stdout. |
 | `fast-relay --director <http-url> dial --endpoint <id> --listen <host:port> --token <client-token> [--mode mux\|raw] [--max-streams <n>] [--host-pubkey <hex>] [--ca-cert <pem>]` | Local TCP listener; default `mux` shares one lazily connected splice across local connections, `raw` resolves and dials one splice per connection. `--host-pubkey` pins the host Noise identity; `--ca-cert` trusts a private root CA for HTTPS/WSS. |
+| `fast-relay generate-ts --out <dir>` | Export all Director/protocol TypeScript types with `ts-rs` v11 into `<dir>` (including generated headers and `index.ts`). |
 
 All JSON-producing commands print pretty-printed JSON to stdout and fail with a
 non-zero exit code and diagnostic on API errors.
@@ -323,17 +378,30 @@ The integration suite runs real loopback TCP and WebSocket servers with no mocks
     renders valid Prometheus text with histogram buckets/sum/count, and
     `RunningServer::shutdown` cancels active control/splice tasks promptly
     without hanging.
+18. `director_ui` (`crates/relay-core/tests/director_ui.rs`): embedded `/ui`
+    console assets are served with `/` redirecting to `/ui`, the formal fused
+    console title/features are present, and the admin-only cross-Cell metrics
+    proxy forwards Prometheus text (`401` unauthenticated, `404` unknown Cell).
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` and `cli_expose_dial_smoke.rs`
 additionally execute the compiled `fast-relay` binary for `serve`,
 `token issue`, `status`, `revoke`, `cell drain`, `expose`, and `dial`.
 
+`crates/relay-proto/tests/generated_ts_drift.rs` verifies that checked-in
+`web/src/generated/` files match `export_typescript`. Frontend changes should
+pass `npm --prefix web run build`, and CI's `web` job rebuilds the console and
+checks that checked-in `web/dist/` matches the source build.
+
 ## Protocol and API surface
 
 - HTTP (Director): `POST /v1/cells/heartbeat`, `POST /v1/resolve`,
   `GET /v1/admin/status`, `POST /v1/admin/revoke`,
-  `POST /v1/admin/cells/{cell_id}/drain`, `GET /v1/jwks.json`, `GET /healthz`,
-  `GET /metrics`, `POST /v1/internal/leases/verify` (internal secret).
+  `POST /v1/admin/cells/{cell_id}/drain`,
+  `GET /v1/admin/cells/{cell_id}/metrics` (admin-only Cell metrics proxy),
+  `GET /v1/jwks.json`, `GET /healthz`, `GET /metrics`,
+  `POST /v1/internal/leases/verify` (internal secret).
+- Embedded Director console: `GET /` redirects to `/ui`; `GET /ui`,
+  `GET /ui/assets/app.js`, and `GET /ui/assets/app.css` serve the built console.
 - WebSocket (Cell): `GET /v1/control?endpoint=...` (host control),
   `GET /v1/splice?splice_id=...` (dialer), `GET /v1/splice/host?splice_id=...&endpoint=...`
   (host join), `POST /v1/internal/revoke`, `POST /v1/internal/drain`.

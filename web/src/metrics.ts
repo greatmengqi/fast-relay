@@ -12,6 +12,13 @@ export interface RawMetrics {
   heartbeatsTotal: number;
 }
 
+export interface PrometheusRow {
+  name: string;
+  labels: string;
+  value: string;
+  source: string;
+}
+
 export interface MetricSample extends RawMetrics {
   ts: number;
   throughputBps: number;
@@ -122,4 +129,41 @@ export function appendMetricSample(
   const sample: MetricSample = { ...parsed, ts, throughputBps };
   const next = [...history, sample];
   return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+}
+
+
+export function parsePrometheusRows(text: string, source: string): PrometheusRow[] {
+  const rows: PrometheusRow[] = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+    const space = line.indexOf(" ");
+    if (space <= 0) {
+      continue;
+    }
+    const token = line.slice(0, space);
+    const rest = line.slice(space + 1).trim().split(/\s+/);
+    const value = rest[0];
+    if (value === undefined || !Number.isFinite(Number(value))) {
+      continue;
+    }
+    const brace = token.indexOf("{");
+    const name = brace === -1 ? token : token.slice(0, brace);
+    const labels = brace === -1 ? "—" : token.slice(brace + 1, token.lastIndexOf("}"));
+    rows.push({ name, labels: labels || "—", value, source });
+  }
+  return rows;
+}
+
+export function buildRawScrape(
+  directorRaw: string,
+  cells: Array<{ cellId: string; text: string }>,
+): string {
+  const sections = [`# === Director /metrics ===\n${directorRaw.trimEnd()}`];
+  for (const cell of cells) {
+    sections.push(`# === Cell ${cell.cellId} /metrics (proxied) ===\n${cell.text.trimEnd()}`);
+  }
+  return sections.join("\n\n");
 }

@@ -74,6 +74,11 @@ async fn embedded_noc_console_is_served() {
     );
     let js = script.text().await.expect("js body");
     assert!(js.contains("NOC TELEMETRY CONTROL ROOM"));
+    assert!(js.contains("FAST RELAY · DIRECTOR CONSOLE"));
+    assert!(js.contains("LIVE EVENT FEED"));
+    assert!(js.contains("PROMETHEUS TRENDS"));
+    assert!(js.contains("ADMIN API PLAYGROUND"));
+    assert!(!js.contains("VARIANT A"));
 
     let css = client
         .get(format!("{}/ui/assets/app.css", server.http_url))

@@ -65,11 +65,11 @@ flowchart LR
 
 | Crate | Key modules | Notes |
 | --- | --- | --- |
-| `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `mux.rs`, `ids.rs`, `hex.rs` | Pure data types, validation, constants, handshake mode and binary mux frame codec; no async runtime or storage. |
+| `relay-proto` | `protocol.rs`, `claims.rs`, `e2ee.rs`, `mux.rs`, `ids.rs`, `hex.rs`, `ts_export.rs` | Pure data types, validation, constants, handshake mode and binary mux frame codec; `ts-rs` v11 TypeScript export with generated headers and `index.ts`; no async runtime or storage. |
 | `relay-store` | `lib.rs` (`RelayStore` trait), `sqlite.rs`, `models.rs`, `migrations/0001_init.sql` | Object-safe async trait using boxed futures; SQLite via `sqlx`, with embedded versioned migrations (`sqlx::migrate!`). |
-| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `rate_limit.rs`, `tls.rs`, `error.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful cancellation/task-tracked shutdown; rate limit, HTTP limits, metrics and native TLS live here. |
+| `relay-core` | `config.rs`, `auth.rs`, `director.rs`, `cell.rs`, `server.rs`, `metrics.rs`, `rate_limit.rs`, `tls.rs`, `error.rs`, `ui.rs` | `start_combined`/`start_director`/`start_cell` return a `RunningServer` with bound address, state handles, traffic snapshot and graceful cancellation/task-tracked shutdown; rate limit, HTTP limits, metrics, native TLS, embedded Director console routes (`ui.rs`) and the admin cross-Cell metrics proxy live here. |
 | `relay-sdk` | `e2ee.rs`, `transport.rs`, `mux.rs`, `mux_tunnel.rs`, `host.rs`, `client.rs` | Host agent, client dialer, mux session/streams/tunnel, Noise XX (`snow`) E2EE session/record layer with persistent host identity/pinning, `backon` reconnect/retry, WebSocket TLS/custom-CA setup. Does not depend on `relay-core`. |
-| `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, `expose`/`dial` processes. |
+| `relay-cli` | `src/main.rs` | `clap` CLI, TOML config loading, admin HTTP helper, `expose`/`dial` processes, and `generate-ts` TypeScript export. |
 
 Dependency direction: `relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`;
 `relay-sdk` depends on `relay-proto` only, and `relay-core` uses `relay-sdk` in
@@ -425,6 +425,54 @@ so one mux splice serving many streams still reports `1`.
 counter, exposed to tests through `RunningServer::traffic_snapshot()` and used to
 prove the blind-relay property. It does not expose plaintext or keys.
 
+In separated mode, the Director also exposes
+`GET /v1/admin/cells/{cell_id}/metrics` (admin JWT or admin secret). It looks up
+the registered Cell, forwards the request to the Cell's `/metrics` endpoint via
+`cell.internal_url` with `internal_secret`, and returns the text exposition
+(`401` unauthenticated, `404` unknown Cell, `503 cell_metrics_unavailable` when
+the upstream fetch fails). The Director console uses this admin proxy together
+with Director `/metrics` to aggregate cross-Cell Prometheus series.
+
+### 6.4 Director console UI
+
+`crates/relay-core/src/ui.rs` embeds `web/dist/index.html`,
+`web/dist/assets/app.js`, and `web/dist/assets/app.css` at compile time with
+`include_bytes!`. Combined and Director routers serve `GET /` as a `302` to
+`/ui`, plus `GET /ui`, `GET /ui/assets/app.js`, and `GET /ui/assets/app.css`
+with `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
+`web/` is a React 18 + Vite 5 + TypeScript single-page console; built assets are
+checked into `web/dist/`, so Rust-only builds and tests work without Node.js.
+
+The console authenticates with an admin secret (`x-fast-relay-admin-secret`) or
+admin JWT and keeps the credential only in tab-scoped `sessionStorage`. It polls
+`/v1/admin/status`, `/metrics`, `/healthz`, and (in separated mode) the per-Cell
+metrics proxy every 2 seconds (configurable to 5 s or paused). Data displayed in
+the UI is real runtime state, not fixtures:
+
+- The KPI strip, interactive SVG topology (`Director → Cells → Endpoints →
+  Active Splices`), dense Cells/Routes/Active Leases tables, and Node Inspector
+  are derived from the latest `AdminStatusResponse` (`cells`, `routes`,
+  `leases`, counters, server time). Row selection and topology nodes share one
+  selection state, and the Inspector issues real `POST /v1/admin/cells/{id}/drain`
+  and `POST /v1/admin/revoke` requests behind two-step confirmation cards.
+- The Live Event Feed is computed in the browser by diffing each
+  `/v1/admin/status` snapshot into millisecond-timestamped events (`CELL ONLINE`,
+  `HEARTBEAT`, `ROUTE ADD`, `LEASE ISSUED`, `LEASE REVOKED`, `API DRAIN`,
+  `API REVOKE`, etc.), with client-side filter and clear.
+- Prometheus Trends merges Director and per-Cell scrapes into six sliding charts,
+  a parsed metric table, and raw `/metrics` text.
+- The Admin API Playground logs the actual admin requests/responses issued by
+  the console (method, path, status, duration, JSON bodies or text) for
+  troubleshooting and copying.
+- `⌘K` / `Ctrl+K` fuzzy-searches Cells, Endpoints, Leases and operations;
+  `j`/`k`, `d`, `r`, `/`, and `Esc` provide keyboard navigation/actions.
+
+Frontend DTOs are generated from Rust with `ts-rs` v11 by
+`relay-proto/src/ts_export.rs` (`fast-relay generate-ts --out web/src/generated`,
+or `just generate-ts`). Checked-in `web/src/generated/` is enforced by
+`crates/relay-proto/tests/generated_ts_drift.rs`; `web/dist/` is rebuilt with
+`npm --prefix web run build` (`just ui-build`) and checked by the CI `web` job.
+
 ## 7. Storage schema (SQLite)
 
 Migration `crates/relay-store/migrations/0001_init.sql`:
@@ -520,13 +568,15 @@ implementation can satisfy the same trait without changing `relay-core`.
 | `control_idle_timeout` (`control_idle_timeout.rs`) | Silent Control WS with short `control_idle_timeout_ms`, endpoint cleanup, metrics | Idle Control connection is closed, endpoint/routes removed, matching active splices cancelled, controls gauge returns to 0, registration metric labelled `role="combined"`. |
 | `tls_https_wss` (`tls_https_wss.rs`) | Native tokio-rustls HTTPS/WSS with ephemeral rcgen CA/leaf chain, custom CA client, combined internal TLS | HTTPS health check succeeds with custom CA; ClientDialer does `https://` resolve + `wss://` mux round-trip; admin HTTPS revoke works through the combined internal client. |
 | `metrics_shutdown` (`metrics_shutdown.rs`) | Combined metrics double-count regression, Prometheus text validity, histogram/labels, `RunningServer::shutdown` | Revoke/kicked/drain counted once under `role="combined"`; `/metrics` has valid `# TYPE`/histogram bucket/sum/count and labels; shutdown cancels active host/splice tasks within grace period without hanging. |
+| `director_ui` (`crates/relay-core/tests/director_ui.rs`) | Embedded console routes, root redirect, asset content types, formal fused UI bundle, admin Cell metrics proxy | `/` redirects to `/ui`; HTML/JS/CSS served with expected content types and formal console title/features; metrics proxy rejects unauthenticated (`401`), proxies Cell Prometheus text (`200`), and returns `404` for unknown Cells. |
 | `cli_serve_token_status_revoke_drain` (`crates/relay-cli/tests/cli_admin_smoke.rs`), `cli_expose_and_dial_roundtrip` (`crates/relay-cli/tests/cli_expose_dial_smoke.rs`), `cli_expose_dial_mux_carries_many_connections_over_one_splice` (`crates/relay-cli/tests/cli_expose_dial_mux.rs`) | Compiled `fast-relay` binary | Token issuance, `serve` health, `status`, `revoke`, `cell drain`, `expose`, `dial` real TCP echo round-trip; under quota 1, 16 concurrent ~50 KiB local TCP connections succeed over one default-mux splice (`fast_relay_splices 1`). |
 | Unit tests | `relay-proto`, `relay-store`, `relay-core`, `relay-sdk` | Frame serialization, identifier validation, SQLite versioned migrations/sticky routes/reaper/revocation, auth/JWKS cache, Prometheus metrics rendering, Noise XX round-trip/tamper/replay/pin-mismatch/oversize and handshake metadata binding, mux frame boundaries/malformed rejection, window flow control, half-close, reset/session errors, stream limits. |
 
 CI runs `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`, and
-`cargo deny check advisories bans licenses sources`.
+`cargo test --workspace`, `cargo deny check advisories bans licenses sources`,
+and a `web` job that runs `npm ci --prefix web`, `npm --prefix web run build`,
+and verifies checked-in `web/dist/` matches the source build.
 
 ## 10. Known limitations and roadmap
 

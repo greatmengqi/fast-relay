@@ -54,6 +54,29 @@ export function formatClock(unixMs: number): string {
   });
 }
 
+export function formatTtl(expiresAtUnixMs: number, nowUnixMs: number): string {
+  const remaining = Math.max(0, expiresAtUnixMs - nowUnixMs);
+  if (remaining < 1000) {
+    return "0s";
+  }
+  const totalSeconds = Math.floor(remaining / 1000);
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+export function formatEventTime(unixMs: number): string {
+  const date = new Date(unixMs);
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const seconds = String(date.getSeconds()).padStart(2, "0");
+  const millis = String(date.getMilliseconds()).padStart(3, "0");
+  return `${hours}:${minutes}:${seconds}.${millis}`;
+}
+
 export function shortId(id: string, length = 10): string {
   if (id.length <= length) {
     return id;

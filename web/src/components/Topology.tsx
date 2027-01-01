@@ -8,23 +8,23 @@ interface TopologyProps {
   onSelect: (selection: Selection) => void;
 }
 
-const VIEW_W = 1100;
-const VIEW_H = 380;
-const DIR_X = 28;
-const DIR_Y = 148;
-const DIR_W = 184;
+const VIEW_W = 1320;
+const VIEW_H = 260;
+const DIR_X = 48;
+const DIR_Y = 88;
+const DIR_W = 190;
 const DIR_H = 84;
-const CELL_X = 342;
-const CELL_W = 198;
-const CELL_H = 78;
-const END_X = 650;
-const END_W = 212;
-const END_H = 48;
-const SPLICE_X = 936;
-const SPLICE_W = 148;
-const SPLICE_H = 26;
-const ROW_STEP = 62;
-const BAND_GAP = 16;
+const CELL_X = 392;
+const CELL_W = 214;
+const CELL_H = 72;
+const END_X = 738;
+const END_W = 226;
+const END_H = 44;
+const SPLICE_X = 1036;
+const SPLICE_W = 160;
+const SPLICE_H = 24;
+const ROW_STEP = 52;
+const BAND_GAP = 12;
 
 type NodeStatus = "healthy" | "draining" | "unhealthy";
 
@@ -112,6 +112,7 @@ function onKeySelect(event: React.KeyboardEvent, action: () => void): void {
 
 export function Topology({ status, selected, onSelect }: TopologyProps) {
   const layout = buildLayout(status);
+  const selectedLeaseId = selected?.kind === "lease" ? selected.id : null;
   const dirCy = DIR_Y + DIR_H / 2;
   const directorStatus: NodeStatus =
     status.cells.length === 0
@@ -361,7 +362,9 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
         {layout.flatMap((cellLayout) =>
           cellLayout.endpoints.map((endpoint) => {
             const selectedEndpoint =
-              selected?.kind === "endpoint" && selected.id === endpoint.endpointId;
+              (selected?.kind === "endpoint" && selected.id === endpoint.endpointId) ||
+              (selectedLeaseId !== null &&
+                endpoint.leases.some((lease) => lease.lease_id === selectedLeaseId));
             const cellColor = STATUS_COLORS[cellStatus(cellLayout.cell)];
             const active = endpoint.leases.length > 0;
             const top = endpoint.centerY - END_H / 2;
@@ -432,17 +435,28 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
             return visibleLeases.map((lease, index) => {
               const offset = endpoint.leases.length === 1 ? 0 : index === 0 ? -15 : 13;
               const y = endpoint.centerY + offset - SPLICE_H / 2;
+              const selectedSplice = selectedLeaseId === lease.lease_id;
               return (
-                <g key={`splice-${lease.lease_id}`} className="splice-pill">
+                <g
+                  key={`splice-${lease.lease_id}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Splice ${lease.lease_id}`}
+                  className={`splice-pill ${selectedSplice ? "selected" : ""}`}
+                  onClick={() => onSelect({ kind: "lease", id: lease.lease_id })}
+                  onKeyDown={(event) =>
+                    onKeySelect(event, () => onSelect({ kind: "lease", id: lease.lease_id }))
+                  }
+                >
                   <rect
                     x={SPLICE_X}
                     y={y}
                     width={SPLICE_W}
                     height={SPLICE_H}
-                    rx="13"
-                    fill="#0b1a2b"
-                    stroke="#1e5f86"
-                    strokeWidth="0.9"
+                    rx="12"
+                    fill={selectedSplice ? "#102a44" : "#0b1a2b"}
+                    stroke={selectedSplice ? "#38bdf8" : "#1e5f86"}
+                    strokeWidth={selectedSplice ? 1.6 : 0.9}
                   />
                   <circle cx={SPLICE_X + 14} cy={y + SPLICE_H / 2} r="3" fill="#34d399">
                     <animate
@@ -484,7 +498,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
         <span>
           <i className="legend-dot active" /> ACTIVE SPLICE
         </span>
-        <span className="legend-hint">CLICK ANY CELL OR ENDPOINT TO INSPECT</span>
+        <span className="legend-hint">CLICK ANY CELL / ENDPOINT / SPLICE TO INSPECT</span>
       </div>
     </div>
   );

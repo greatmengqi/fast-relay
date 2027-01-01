@@ -15,98 +15,180 @@ export interface AuthCredential {
   value: string;
 }
 
-function authHeaders(auth: AuthCredential): Record<string, string> {
-  if (auth.kind === "secret") {
-    return { "x-fast-relay-admin-secret": auth.value };
-  }
-  return { Authorization: `Bearer ${auth.value}` };
+export interface ApiCall {
+  id: number;
+  at: number;
+  method: "GET" | "POST";
+  path: string;
+  status: number;
+  ok: boolean;
+  duration_ms: number;
+  request_body: unknown | null;
+  response_body: unknown | null;
+  response_text: string | null;
 }
 
-async function readError(response: Response): Promise<string> {
-  const text = await response.text();
-  if (!text) {
-    return `HTTP ${response.status} ${response.statusText}`;
+export class ApiError extends Error {
+  status: number;
+  body: unknown;
+
+  constructor(message: string, status: number, body: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+function parseBody(text: string): unknown | null {
+  if (text.trim().length === 0) {
+    return null;
   }
   try {
-    const body = JSON.parse(text) as Partial<ErrorResponse>;
-    if (body.error && body.message) {
-      return `${body.error}: ${body.message}`;
-    }
+    return JSON.parse(text);
   } catch {
-    // Non-JSON error bodies fall back to raw text.
+    return null;
   }
-  return `HTTP ${response.status}: ${text}`;
 }
 
-async function parseJson<T>(response: Response): Promise<T> {
-  if (!response.ok) {
-    throw new Error(await readError(response));
+function errorMessage(body: unknown, fallback: string): string {
+  if (body && typeof body === "object" && "message" in body) {
+    const candidate = (body as ErrorResponse).message;
+    if (typeof candidate === "string" && candidate.length > 0) {
+      return candidate;
+    }
   }
-  return (await response.json()) as T;
+  return fallback;
 }
 
-export async function fetchStatus(
-  auth: AuthCredential,
-  signal?: AbortSignal,
-): Promise<AdminStatusResponse> {
-  const response = await fetch("/v1/admin/status", {
-    method: "GET",
-    headers: authHeaders(auth),
-    signal,
-  });
-  return parseJson<AdminStatusResponse>(response);
-}
-
-export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
-  const response = await fetch("/healthz", { method: "GET", signal });
-  return parseJson<HealthResponse>(response);
-}
-
-export async function fetchMetricsText(signal?: AbortSignal): Promise<string> {
-  const response = await fetch("/metrics", { method: "GET", signal });
-  if (!response.ok) {
-    throw new Error(await readError(response));
+function authHeaders(auth: AuthCredential, includeJson: boolean): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (auth.kind === "secret") {
+    headers["x-fast-relay-admin-secret"] = auth.value;
+  } else {
+    headers.Authorization = `Bearer ${auth.value}`;
   }
-  return response.text();
-}
-
-export async function fetchCellMetricsText(
-  auth: AuthCredential,
-  cellId: string,
-  signal?: AbortSignal,
-): Promise<string> {
-  const response = await fetch(`/v1/admin/cells/${encodeURIComponent(cellId)}/metrics`, {
-    method: "GET",
-    headers: authHeaders(auth),
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(await readError(response));
+  if (includeJson) {
+    headers["content-type"] = "application/json";
   }
-  return response.text();
+  return headers;
 }
 
-export async function drainCell(
-  auth: AuthCredential,
-  cellId: string,
-  request: DrainRequest,
-): Promise<DrainResponse> {
-  const response = await fetch(`/v1/admin/cells/${encodeURIComponent(cellId)}/drain`, {
-    method: "POST",
-    headers: { ...authHeaders(auth), "Content-Type": "application/json" },
-    body: JSON.stringify(request),
-  });
-  return parseJson<DrainResponse>(response);
-}
+export class DirectorClient {
+  private readonly auth: AuthCredential;
+  private readonly onCall: ((call: ApiCall) => void) | null;
+  private nextId = 1;
 
-export async function revokeTarget(
-  auth: AuthCredential,
-  request: RevokeRequest,
-): Promise<RevokeResponse> {
-  const response = await fetch("/v1/admin/revoke", {
-    method: "POST",
-    headers: { ...authHeaders(auth), "Content-Type": "application/json" },
-    body: JSON.stringify(request),
-  });
-  return parseJson<RevokeResponse>(response);
+  constructor(auth: AuthCredential, onCall?: (call: ApiCall) => void) {
+    this.auth = auth;
+    this.onCall = onCall ?? null;
+  }
+
+  private async send(
+    method: "GET" | "POST",
+    path: string,
+    body: unknown | undefined,
+    log: boolean,
+  ): Promise<unknown> {
+    const started = performance.now();
+    const response = await fetch(path, {
+      method,
+      headers: authHeaders(this.auth, body !== undefined),
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    const parsed = parseBody(text);
+    const duration = performance.now() - started;
+    if (log && this.onCall) {
+      this.onCall({
+        id: this.nextId++,
+        at: Date.now(),
+        method,
+        path,
+        status: response.status,
+        ok: response.ok,
+        duration_ms: duration,
+        request_body: body ?? null,
+        response_body: parsed,
+        response_text: parsed === null && text.length > 0 ? text : null,
+      });
+    }
+    if (!response.ok) {
+      throw new ApiError(
+        errorMessage(parsed, `HTTP ${response.status} ${response.statusText}`),
+        response.status,
+        parsed ?? text,
+      );
+    }
+    if (parsed === null) {
+      throw new ApiError("director returned non-JSON payload", response.status, text);
+    }
+    return parsed;
+  }
+
+  status(log = true): Promise<AdminStatusResponse> {
+    return this.send("GET", "/v1/admin/status", undefined, log) as Promise<AdminStatusResponse>;
+  }
+
+  async health(): Promise<HealthResponse> {
+    const response = await fetch("/healthz", { method: "GET" });
+    if (!response.ok) {
+      throw new ApiError(`HTTP ${response.status}`, response.status, await response.text());
+    }
+    return (await response.json()) as HealthResponse;
+  }
+
+  async metrics(): Promise<string> {
+    const response = await fetch("/metrics", { method: "GET" });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new ApiError(`metrics unavailable (HTTP ${response.status})`, response.status, text);
+    }
+    return text;
+  }
+
+  async cellMetricsText(cellId: string, log = true): Promise<string> {
+    const started = performance.now();
+    const response = await fetch(`/v1/admin/cells/${encodeURIComponent(cellId)}/metrics`, {
+      method: "GET",
+      headers: authHeaders(this.auth, false),
+    });
+    const text = await response.text();
+    const parsed = parseBody(text);
+    if (log && this.onCall) {
+      this.onCall({
+        id: this.nextId++,
+        at: Date.now(),
+        method: "GET",
+        path: `/v1/admin/cells/${encodeURIComponent(cellId)}/metrics`,
+        status: response.status,
+        ok: response.ok,
+        duration_ms: performance.now() - started,
+        request_body: null,
+        response_body: parsed,
+        response_text: parsed === null && text.length > 0 ? text : null,
+      });
+    }
+    if (!response.ok) {
+      throw new ApiError(
+        errorMessage(parsed, `HTTP ${response.status} ${response.statusText}`),
+        response.status,
+        parsed ?? text,
+      );
+    }
+    return text;
+  }
+
+  drain(cellId: string, request: DrainRequest): Promise<DrainResponse> {
+    return this.send(
+      "POST",
+      `/v1/admin/cells/${encodeURIComponent(cellId)}/drain`,
+      request,
+      true,
+    ) as Promise<DrainResponse>;
+  }
+
+  revoke(request: RevokeRequest): Promise<RevokeResponse> {
+    return this.send("POST", "/v1/admin/revoke", request, true) as Promise<RevokeResponse>;
+  }
 }

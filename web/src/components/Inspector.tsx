@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
-import type { AdminStatusResponse, CellView, DrainResponse, RevokeResponse } from "../generated";
-import type { AuthCredential } from "../api";
-import { drainCell, revokeTarget } from "../api";
-import { formatAge, formatClock, formatCount, tailId } from "../format";
+import type {
+  AdminStatusResponse,
+  CellView,
+  DrainResponse,
+  LeaseView,
+  RevokeResponse,
+} from "../generated";
+import { formatAge, formatClock, formatCount, formatTtl, tailId } from "../format";
 import type { Selection } from "../types";
 
 type ActionFeedback =
@@ -10,22 +14,28 @@ type ActionFeedback =
   | { kind: "revoke"; target: string; response: RevokeResponse }
   | { kind: "error"; message: string };
 
+interface RevokeTargetRequest {
+  endpointId?: string;
+  leaseId?: string;
+  reason: string;
+}
+
 interface InspectorProps {
-  auth: AuthCredential;
   status: AdminStatusResponse;
   selection: Selection;
   onClose: () => void;
-  onActionComplete: () => void;
+  onDrain: (cellId: string, deadlineMs?: number) => Promise<DrainResponse>;
+  onRevoke: (target: RevokeTargetRequest) => Promise<RevokeResponse>;
 }
 
 const DEFAULT_REASON = "operator_requested";
 
 export function Inspector({
-  auth,
   status,
   selection,
   onClose,
-  onActionComplete,
+  onDrain,
+  onRevoke,
 }: InspectorProps) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
@@ -42,14 +52,63 @@ export function Inspector({
     setReason(DEFAULT_REASON);
   }, [selection.id, selection.kind]);
 
-  const selectedCell: CellView | undefined =
-    selection.kind === "cell"
-      ? status.cells.find((cell) => cell.cell_id === selection.id)
-      : status.cells.find((cell) => cell.cell_id === selectedRouteCell(status, selection.id));
-
   const leases = status.leases ?? [];
+  const selectedLease: LeaseView | undefined =
+    selection.kind === "lease"
+      ? leases.find((lease) => lease.lease_id === selection.id)
+      : undefined;
+  const endpointId =
+    selection.kind === "endpoint"
+      ? selection.id
+      : selection.kind === "lease"
+        ? selectedLease?.endpoint_id
+        : undefined;
+  const cellId =
+    selection.kind === "cell"
+      ? selection.id
+      : selection.kind === "lease"
+        ? selectedLease?.cell_id
+        : endpointId
+          ? selectedRouteCell(status, endpointId)
+          : undefined;
+  const selectedCell: CellView | undefined = cellId
+    ? status.cells.find((cell) => cell.cell_id === cellId)
+    : undefined;
 
-  async function executeDrain(cellId: string): Promise<void> {
+  const cellStateClass = selectedCell
+    ? !selectedCell.healthy
+      ? "unhealthy"
+      : selectedCell.draining
+        ? "draining"
+        : "healthy"
+    : "unhealthy";
+  const cellStateLabel = selectedCell
+    ? !selectedCell.healthy
+      ? "UNHEALTHY"
+      : selectedCell.draining
+        ? "DRAINING"
+        : "HEALTHY"
+    : selection.kind === "endpoint"
+      ? "UNROUTED"
+      : "UNKNOWN";
+  const statusClass =
+    selection.kind === "lease"
+      ? selectedLease
+        ? cellStateClass
+        : "unhealthy"
+      : cellStateClass;
+  const statusLabel =
+    selection.kind === "lease"
+      ? selectedLease
+        ? selectedCell?.draining
+          ? "DRAINING"
+          : selectedCell && !selectedCell.healthy
+            ? "UNHEALTHY"
+            : "ACTIVE"
+        : "REVOKED"
+      : cellStateLabel;
+
+  async function executeDrain(cellIdToDrain: string): Promise<void> {
     const trimmed = deadlineMs.trim();
     let parsedDeadline: number | undefined;
     if (trimmed.length > 0) {
@@ -62,10 +121,9 @@ export function Inspector({
     }
     setBusy(true);
     try {
-      const response = await drainCell(auth, cellId, { deadline_ms: parsedDeadline });
-      setFeedback({ kind: "drain", cellId, response });
+      const response = await onDrain(cellIdToDrain, parsedDeadline);
+      setFeedback({ kind: "drain", cellId: cellIdToDrain, response });
       setDrainArmed(false);
-      onActionComplete();
     } catch (error) {
       setFeedback({
         kind: "error",
@@ -76,24 +134,15 @@ export function Inspector({
     }
   }
 
-  async function executeRevoke(target: {
-    endpointId?: string;
-    leaseId?: string;
-    reason: string;
-  }): Promise<void> {
+  async function executeRevoke(target: RevokeTargetRequest): Promise<void> {
     const label = target.leaseId
       ? `lease ${tailId(target.leaseId, 8)}`
       : `endpoint ${target.endpointId ?? ""}`;
     setBusy(true);
     try {
-      const response = await revokeTarget(auth, {
-        endpoint_id: target.endpointId,
-        lease_id: target.leaseId,
-        reason: target.reason,
-      });
+      const response = await onRevoke(target);
       setFeedback({ kind: "revoke", target: label, response });
       setRevokeArmed(false);
-      onActionComplete();
     } catch (error) {
       setFeedback({
         kind: "error",
@@ -104,29 +153,19 @@ export function Inspector({
     }
   }
 
-  const statusClass = selectedCell
-    ? !selectedCell.healthy
-      ? "unhealthy"
-      : selectedCell.draining
-        ? "draining"
-        : "healthy"
-    : "unhealthy";
-  const statusLabel = selectedCell
-    ? !selectedCell.healthy
-      ? "UNHEALTHY"
-      : selectedCell.draining
-        ? "DRAINING"
-        : "HEALTHY"
-    : "UNKNOWN";
+  const title =
+    selection.kind === "cell"
+      ? "CELL TELEMETRY"
+      : selection.kind === "endpoint"
+        ? "ENDPOINT ROUTE"
+        : "ACTIVE LEASE";
 
   return (
     <aside className="inspector-panel" aria-label="Node inspector">
       <div className="inspector-header">
         <div>
           <div className="micro-label accent-cyan">NODE INSPECTOR</div>
-          <div className="inspector-title">
-            {selection.kind === "cell" ? "CELL TELEMETRY" : "ENDPOINT ROUTE"}
-          </div>
+          <div className="inspector-title">{title}</div>
         </div>
         <button className="icon-button" onClick={onClose} aria-label="Close inspector">
           ✕
@@ -137,7 +176,11 @@ export function Inspector({
         <div className="inspector-identity">
           <div className="identity-row">
             <span className={`type-chip ${selection.kind}`}>
-              {selection.kind === "cell" ? "CELL" : "ENDPOINT"}
+              {selection.kind === "cell"
+                ? "CELL"
+                : selection.kind === "endpoint"
+                  ? "ENDPOINT"
+                  : "LEASE"}
             </span>
             <span className={`status-chip ${statusClass}`}>
               <i className="status-dot" />
@@ -154,6 +197,13 @@ export function Inspector({
             <div className="identity-sub">
               route → {selectedRouteCell(status, selection.id) ?? "unrouted"} · epoch{" "}
               {selectedRouteEpoch(status, selection.id) ?? 0}
+            </div>
+          )}
+          {selection.kind === "lease" && (
+            <div className="identity-sub">
+              {selectedLease
+                ? `${selectedLease.endpoint_id} → ${selectedLease.cell_id} · ${selectedLease.subject}`
+                : "lease no longer present in active status snapshot"}
             </div>
           )}
         </div>
@@ -308,9 +358,59 @@ export function Inspector({
               <div className="detail-cell">
                 <span className="detail-label">LINK STATE</span>
                 <span className="detail-value small">
-                  {selectedCell ? statusLabel : "UNROUTED"}
+                  {selectedCell ? cellStateLabel : "UNROUTED"}
                 </span>
               </div>
+            </div>
+          </section>
+        )}
+
+        {selection.kind === "lease" && selectedLease && (
+          <section className="inspector-section">
+            <div className="section-heading">
+              <span>LEASE DETAILS</span>
+              <span className="section-meta">
+                exp {formatClock(selectedLease.expires_at_unix_ms)} · ttl{" "}
+                {formatTtl(selectedLease.expires_at_unix_ms, status.server_time_unix_ms)}
+              </span>
+            </div>
+            <div className="detail-grid">
+              <div className="detail-cell">
+                <span className="detail-label">SUBJECT</span>
+                <span className="detail-value small">{selectedLease.subject}</span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">CELL</span>
+                <span className="detail-value small">{selectedLease.cell_id}</span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">ENDPOINT</span>
+                <span className="detail-value small">{selectedLease.endpoint_id}</span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">EPOCH</span>
+                <span className="detail-value">{selectedLease.epoch}</span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">ISSUED</span>
+                <span className="detail-value small">
+                  {formatClock(selectedLease.issued_at_unix_ms)}
+                </span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">EXPIRES</span>
+                <span className="detail-value small">
+                  {formatClock(selectedLease.expires_at_unix_ms)}
+                </span>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {selection.kind === "lease" && !selectedLease && (
+          <section className="inspector-section">
+            <div className="muted-text">
+              This lease is not present in the current active snapshot. It was revoked or expired.
             </div>
           </section>
         )}
@@ -410,6 +510,65 @@ export function Inspector({
           </>
         )}
 
+        {selection.kind === "lease" && selectedLease && (
+          <section className="inspector-section danger-section">
+            <div className="section-heading">
+              <span>REVOKE LEASE</span>
+              <span className="section-meta">POST /v1/admin/revoke</span>
+            </div>
+            <p className="section-copy">
+              Revoke this exact short-TTL lease and kick its in-flight splice on the owning Cell.
+            </p>
+            <label className="field-label" htmlFor="revoke-reason">
+              REASON
+            </label>
+            <input
+              id="revoke-reason"
+              className="text-input"
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              disabled={busy}
+            />
+            {!revokeArmed ? (
+              <button
+                className="button rose-outline"
+                disabled={busy}
+                onClick={() => setRevokeArmed(true)}
+              >
+                REVOKE LEASE
+              </button>
+            ) : (
+              <div className="confirm-box rose">
+                <div className="confirm-title">SECOND CONFIRMATION REQUIRED</div>
+                <div className="confirm-copy">
+                  Revoke lease <strong>{tailId(selection.id, 12)}</strong> and kick its active splice?
+                </div>
+                <div className="confirm-actions">
+                  <button
+                    className="button rose-solid"
+                    disabled={busy}
+                    onClick={() =>
+                      void executeRevoke({
+                        leaseId: selection.id,
+                        reason: reason.trim() || DEFAULT_REASON,
+                      })
+                    }
+                  >
+                    {busy ? "REVOKING…" : "CONFIRM REVOKE"}
+                  </button>
+                  <button
+                    className="button ghost"
+                    disabled={busy}
+                    onClick={() => setRevokeArmed(false)}
+                  >
+                    CANCEL
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
         {feedback && (
           <section className={`feedback-box ${feedback.kind === "error" ? "error" : feedback.kind}`}>
             {feedback.kind === "error" && (
@@ -472,19 +631,18 @@ export function Inspector({
 }
 
 interface LeaseRowsProps {
-  leases: AdminStatusResponse["leases"];
+  leases: LeaseView[];
   busy: boolean;
   onRevoke: (leaseId: string) => void;
 }
 
 function LeaseRows({ leases, busy, onRevoke }: LeaseRowsProps) {
-  const items = leases ?? [];
-  if (items.length === 0) {
+  if (leases.length === 0) {
     return <div className="muted-text">No active leases on this resource.</div>;
   }
   return (
     <div className="lease-list">
-      {items.map((lease) => (
+      {leases.map((lease) => (
         <div className="lease-row" key={lease.lease_id}>
           <div className="lease-main">
             <span className="lease-id">{lease.lease_id}</span>

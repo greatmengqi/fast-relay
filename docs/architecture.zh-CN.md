@@ -61,11 +61,11 @@ flowchart LR
 
 | Crate | 关键模块 | 说明 |
 | --- | --- | --- |
-| `relay-proto` | `protocol.rs`、`claims.rs`、`e2ee.rs`、`mux.rs`、`ids.rs`、`hex.rs` | 纯数据类型、校验、常量、握手模式与二进制 mux 帧编解码；不依赖异步运行时或存储。 |
+| `relay-proto` | `protocol.rs`、`claims.rs`、`e2ee.rs`、`mux.rs`、`ids.rs`、`hex.rs`、`ts_export.rs` | 纯数据类型、校验、常量、握手模式与二进制 mux 帧编解码；使用 `ts-rs` v11 导出带生成文件头与 `index.ts` 的 TypeScript 类型；不依赖异步运行时或存储。 |
 | `relay-store` | `lib.rs`（`RelayStore` trait）、`sqlite.rs`、`models.rs`、`migrations/0001_init.sql` | 使用 boxed future 的 object-safe 异步 trait；SQLite 通过 `sqlx` 实现，并使用嵌入的版本化迁移（`sqlx::migrate!`）。 |
-| `relay-core` | `config.rs`、`auth.rs`、`director.rs`、`cell.rs`、`server.rs`、`metrics.rs`、`rate_limit.rs`、`tls.rs`、`error.rs` | `start_combined`/`start_director`/`start_cell` 返回 `RunningServer`，包含绑定地址、状态句柄、流量快照以及基于取消令牌/任务追踪的优雅关闭；限流、HTTP 限制、指标与原生 TLS 均在此实现。 |
+| `relay-core` | `config.rs`、`auth.rs`、`director.rs`、`cell.rs`、`server.rs`、`metrics.rs`、`rate_limit.rs`、`tls.rs`、`error.rs`、`ui.rs` | `start_combined`/`start_director`/`start_cell` 返回 `RunningServer`，包含绑定地址、状态句柄、流量快照以及基于取消令牌/任务追踪的优雅关闭；限流、HTTP 限制、指标、原生 TLS、内嵌 Director 控制台路由（`ui.rs`）与管理员跨 Cell 指标代理均在此实现。 |
 | `relay-sdk` | `e2ee.rs`、`transport.rs`、`mux.rs`、`mux_tunnel.rs`、`host.rs`、`client.rs` | Host 代理、客户端拨号器、mux 会话/流/隧道、Noise XX（`snow`）E2EE 会话/记录层与持久 host 身份/公钥固定、`backon` 重连/重试、WebSocket TLS/自定义 CA 配置。不依赖 `relay-core`。 |
-| `relay-cli` | `src/main.rs` | `clap` CLI、TOML 配置加载、管理 HTTP 辅助函数、`expose`/`dial` 进程。 |
+| `relay-cli` | `src/main.rs` | `clap` CLI、TOML 配置加载、管理 HTTP 辅助函数、`expose`/`dial` 进程以及 `generate-ts` TypeScript 导出。 |
 
 依赖方向：`relay-proto` <- `relay-store` <- `relay-core` <- `relay-cli`；
 `relay-sdk` 仅依赖 `relay-proto`，`relay-core` 在测试中使用 `relay-sdk`
@@ -374,6 +374,48 @@ combined 模式下共享同一 `Metrics` 实例的 Director/Cell 避免重复计
 `RunningServer::traffic_snapshot()` 暴露给测试，用于证明盲中继性质。它不会暴露明文
 或密钥。
 
+分离模式下，Director 还提供 `GET /v1/admin/cells/{cell_id}/metrics`（管理 JWT 或
+管理密钥）。该接口查找已注册的 Cell，携带 `internal_secret` 向 `cell.internal_url`
+的 `/metrics` 转发请求并返回文本暴露格式（未认证 `401`、未知 Cell `404`、上游抓取
+失败 `503 cell_metrics_unavailable`）。Director 控制台通过该管理员代理与 Director
+`/metrics` 聚合跨 Cell 的 Prometheus 指标。
+
+### 6.4 Director 控制台 UI
+
+`crates/relay-core/src/ui.rs` 通过 `include_bytes!` 在编译期内嵌
+`web/dist/index.html`、`web/dist/assets/app.js` 与 `web/dist/assets/app.css`。
+combined 与 Director 路由提供 `GET /`（`302` 重定向到 `/ui`），以及 `GET /ui`、
+`GET /ui/assets/app.js`、`GET /ui/assets/app.css`，响应带
+`Cache-Control: no-cache` 与 `X-Content-Type-Options: nosniff`。`web/` 是
+React 18 + Vite 5 + TypeScript 单页控制台；构建产物签入 `web/dist/`，因此纯 Rust
+构建和测试无需 Node.js。
+
+控制台使用管理密钥（`x-fast-relay-admin-secret`）或管理 JWT 认证，凭据只保存在当前
+标签页的 `sessionStorage` 中。页面每 2 秒（可切换 5 秒或暂停）轮询
+`/v1/admin/status`、`/metrics`、`/healthz`，分离模式下还轮询各 Cell 指标代理。UI
+展示的数据均为真实运行时状态，不含 fixture：
+
+- KPI 指标条、可交互 SVG 拓扑（`Director → Cells → Endpoints → Active Splices`）、
+  三列高密度 Cells / Routes / Active Leases 表格以及 Node Inspector 均来自最新
+  `AdminStatusResponse`（`cells`、`routes`、`leases`、计数与服务端时间）。表格行选择
+  与拓扑节点共享同一选中状态，Inspector 在两步确认卡片后发出真实
+  `POST /v1/admin/cells/{id}/drain` 与 `POST /v1/admin/revoke` 请求。
+- Live Event Feed 由浏览器对比相邻 `/v1/admin/status` 快照计算，生成带毫秒时间戳的
+  事件流（`CELL ONLINE`、`HEARTBEAT`、`ROUTE ADD`、`LEASE ISSUED`、
+  `LEASE REVOKED`、`API DRAIN`、`API REVOKE` 等），支持前端过滤与清空。
+- Prometheus Trends 将 Director 与各 Cell 抓取结果合并为 6 张滑动趋势图、解析指标表
+  与原始 `/metrics` 文本。
+- Admin API Playground 记录控制台实际发出的管理请求/响应（方法、路径、状态、耗时、
+  JSON 请求/响应体或文本），用于排查与复制。
+- `⌘K` / `Ctrl+K` 模糊搜索 Cell、Endpoint、Lease 与操作；`j`/`k`、`d`、`r`、`/`、
+  `Esc` 提供键盘导航与操作。
+
+前端 DTO 由 `relay-proto/src/ts_export.rs` 通过 `ts-rs` v11 从 Rust 生成
+（`fast-relay generate-ts --out web/src/generated` 或 `just generate-ts`）。签入的
+`web/src/generated/` 由 `crates/relay-proto/tests/generated_ts_drift.rs` 强制校验；
+`web/dist/` 通过 `npm --prefix web run build`（`just ui-build`）重建，并由 CI 的
+`web` job 检查。
+
 ## 7. 存储 schema（SQLite）
 
 迁移文件 `crates/relay-store/migrations/0001_init.sql`：
@@ -459,13 +501,15 @@ combined 模式下共享同一 `Metrics` 实例的 Director/Cell 避免重复计
 | `control_idle_timeout`（`control_idle_timeout.rs`） | 配置较短 `control_idle_timeout_ms` 的静默 Control WS、endpoint 清理、指标 | 空闲 Control 连接被关闭，endpoint/路由被移除，匹配的活跃 splice 被取消，controls gauge 回到 0，注册指标带 `role="combined"` 标签。 |
 | `tls_https_wss`（`tls_https_wss.rs`） | 原生 tokio-rustls HTTPS/WSS、临时 rcgen CA/叶证书链、自定义 CA 客户端、combined 内部 TLS | 自定义 CA 下 HTTPS 健康检查成功；ClientDialer 完成 `https://` resolve + `wss://` mux 往返；管理端 HTTPS revoke 通过 combined 内部客户端成功。 |
 | `metrics_shutdown`（`metrics_shutdown.rs`） | combined 指标重复计数回归、Prometheus 文本合法性、直方图/标签、`RunningServer::shutdown` | revoke/kicked/drain 在 `role="combined"` 下只计一次；`/metrics` 含合法 `# TYPE` 与直方图 bucket/sum/count 及标签；关闭在宽限期内取消活跃 host/splice 任务且不挂起。 |
+| `director_ui`（`crates/relay-core/tests/director_ui.rs`） | 内嵌控制台路由、根重定向、资源 Content-Type、正式融合 UI bundle、管理员 Cell 指标代理 | `/` 重定向到 `/ui`；HTML/JS/CSS 返回预期 Content-Type 且包含正式控制台标题与功能；指标代理拒绝未认证（`401`）、转发 Cell Prometheus 文本（`200`）、未知 Cell 返回 `404`。 |
 | `cli_serve_token_status_revoke_drain`（`crates/relay-cli/tests/cli_admin_smoke.rs`）、`cli_expose_and_dial_roundtrip`（`crates/relay-cli/tests/cli_expose_dial_smoke.rs`）、`cli_expose_dial_mux_carries_many_connections_over_one_splice`（`crates/relay-cli/tests/cli_expose_dial_mux.rs`） | 编译生成的 `fast-relay` 二进制 | 令牌签发、`serve` 健康检查、`status`、`revoke`、`cell drain`、`expose`、`dial` 真实 TCP echo 往返；配额为 1 时 16 条并发约 50 KiB 本地 TCP 连接通过默认 mux 单 splice 成功（`fast_relay_splices 1`）。 |
 | 单元测试 | `relay-proto`、`relay-store`、`relay-core`、`relay-sdk` | 帧序列化、标识符校验、SQLite 版本化迁移/粘性路由/reaper/吊销、认证/JWKS 缓存、Prometheus 指标渲染、Noise XX 往返/篡改/重放/公钥固定不匹配/超长与握手元数据绑定、mux 帧边界/畸形帧拒绝、窗口流控、半关闭、Reset/会话错误、流数量限制。 |
 
 CI 运行 `cargo fmt --all -- --check`、
 `cargo clippy --workspace --all-targets -- -D warnings`、
-`cargo test --workspace` 以及
-`cargo deny check advisories bans licenses sources`。
+`cargo test --workspace`、`cargo deny check advisories bans licenses sources`，
+以及 `web` job：执行 `npm ci --prefix web`、`npm --prefix web run build` 并校验签入的
+`web/dist/` 与源码构建结果一致。
 
 ## 10. 已知限制与路线图
 
