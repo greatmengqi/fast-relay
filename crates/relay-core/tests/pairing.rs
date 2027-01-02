@@ -109,6 +109,7 @@ async fn pairing_http_flow_rolling_recovery_and_revocation() {
             endpoint_id: ENDPOINT.to_owned(),
             pinned_host_pubkey: None,
             label: Some("host-laptop".into()),
+            ttl_secs: None,
         },
     )
     .await;
@@ -184,6 +185,7 @@ async fn pairing_http_flow_rolling_recovery_and_revocation() {
             endpoint_id: ENDPOINT.to_owned(),
             pinned_host_pubkey: None,
             label: None,
+            ttl_secs: None,
         },
     )
     .await;
@@ -210,6 +212,23 @@ async fn pairing_http_flow_rolling_recovery_and_revocation() {
     assert_eq!(conflict_view.state, PairInviteState::Pending);
     assert_eq!(conflict_view.used_at_unix_ms, None);
 
+    // An operator-supplied TTL overrides the configured default.
+    let short_lived = admin_create(
+        &base,
+        &AdminCreatePairInviteRequest {
+            role: DeviceRole::Host,
+            endpoint_id: "ep-short-ttl".to_owned(),
+            pinned_host_pubkey: None,
+            label: None,
+            ttl_secs: Some(2),
+        },
+    )
+    .await;
+    assert_eq!(
+        short_lived.expires_at_unix_ms - short_lived.created_at_unix_ms,
+        2_000
+    );
+
     // Admin client invite pin resolution.
     let mismatch = admin_post(
         &base,
@@ -219,6 +238,7 @@ async fn pairing_http_flow_rolling_recovery_and_revocation() {
             endpoint_id: ENDPOINT.to_owned(),
             pinned_host_pubkey: Some(OTHER_KEY.to_owned()),
             label: None,
+            ttl_secs: None,
         },
     )
     .await;
@@ -234,6 +254,7 @@ async fn pairing_http_flow_rolling_recovery_and_revocation() {
             endpoint_id: "ep-unpinned".to_owned(),
             pinned_host_pubkey: None,
             label: None,
+            ttl_secs: None,
         },
     )
     .await;
@@ -433,6 +454,7 @@ async fn pairing_invite_expiry_returns_invalid_invite_and_keeps_state() {
             endpoint_id: ENDPOINT.to_owned(),
             pinned_host_pubkey: None,
             label: None,
+            ttl_secs: None,
         },
     )
     .await;

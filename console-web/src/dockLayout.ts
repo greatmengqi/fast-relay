@@ -16,6 +16,7 @@ export const DOCK_TABS: readonly DockTab[] = [
   "cells",
   "routes",
   "leases",
+  "devices",
   "events",
   "metrics",
   "api",

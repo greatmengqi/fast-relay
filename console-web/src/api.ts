@@ -1,9 +1,14 @@
 import type {
+  AdminCreatePairInviteRequest,
   AdminStatusResponse,
+  DeviceListResponse,
+  DeviceRevokeResponse,
   DrainRequest,
   DrainResponse,
   ErrorResponse,
   HealthResponse,
+  PairInviteCreatedResponse,
+  PairInviteListResponse,
   RevokeRequest,
   RevokeResponse,
 } from "./generated";
@@ -209,5 +214,31 @@ export class DirectorClient {
 
   revoke(request: RevokeRequest): Promise<RevokeResponse> {
     return this.send("POST", "/v1/admin/revoke", request) as Promise<RevokeResponse>;
+  }
+
+  listDevices(): Promise<DeviceListResponse> {
+    return this.send("GET", "/v1/admin/devices", undefined) as Promise<DeviceListResponse>;
+  }
+
+  revokeDevice(deviceId: string): Promise<DeviceRevokeResponse> {
+    return this.send(
+      "POST",
+      `/v1/admin/devices/${encodeURIComponent(deviceId)}/revoke`,
+      undefined,
+    ) as Promise<DeviceRevokeResponse>;
+  }
+
+  listPairInvites(): Promise<PairInviteListResponse> {
+    return this.send("GET", "/v1/admin/pair/invites", undefined) as Promise<PairInviteListResponse>;
+  }
+
+  createPairInvite(
+    request: AdminCreatePairInviteRequest,
+  ): Promise<PairInviteCreatedResponse> {
+    return this.send(
+      "POST",
+      "/v1/admin/pair/invites",
+      request,
+    ) as Promise<PairInviteCreatedResponse>;
   }
 }

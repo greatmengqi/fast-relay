@@ -163,17 +163,21 @@ from then on no polling refresh moves it. The dialer side of Client Connections
 lists `splice` leases only: the `host_assign` control ticket a host holds is not a
 client.
 
-A dock at the bottom edge holds six tabs. **Cells**, **Endpoints** and **Leases**
+A dock at the bottom edge holds seven tabs. **Cells**, **Endpoints** and **Leases**
 are the resource tables, each with a `/` filter and inline `DRAIN` / `REVOKE`
-actions. The other three are:
+actions. The other four are:
 
-1. **Events** — diffs each `/v1/admin/status` snapshot and streams
+1. **Devices** — paired devices and pairing invites: generate a one-time pairing
+   code (Host or Client role, known or custom endpoint, optional label and TTL)
+   with copyable code and `fast-relay pair redeem` CLI command, inspect a device,
+   and revoke paired devices with confirmation.
+2. **Events** — diffs each `/v1/admin/status` snapshot and streams
    millisecond-timestamped transitions (`CELL ONLINE`, `HEARTBEAT`, `ROUTE ADD`,
-   `LEASE ISSUED`, `LEASE REVOKED`, `API DRAIN`, `API REVOKE`, …), with filter and
-   clear controls.
-2. **Metrics** — six sliding trend charts plus parsed metric detail and raw
+   `LEASE ISSUED`, `LEASE REVOKED`, `API DRAIN`, `API REVOKE`, `API PAIR INVITE`,
+   `API REVOKE DEVICE`, …), with filter and clear controls.
+3. **Metrics** — six sliding trend charts plus parsed metric detail and raw
    `/metrics` text.
-3. **API** — a live log of issued admin requests with JSON request/response bodies
+4. **API** — a live log of issued admin requests with JSON request/response bodies
    for troubleshooting and copying.
 
 The dock resizes by its top edge, maximizes over the stage, and collapses downward
@@ -185,9 +189,9 @@ API result cards. The dock's height, state and tab and the inspector's width are
 kept in `localStorage`.
 
 `⌘K` / `Ctrl+K` opens the `cmdk` fuzzy command palette over Cells, Endpoints,
-Leases and operations (`drain <cell>`, `revoke <lease|endpoint>`, `refresh`,
-`toggle pause`, `switch director environment`); `j`/`k` moves selection, `d`
-drains, `r` revokes, `/` filters, `Esc` closes the inspector. Drain/Revoke and
+Leases, Devices and operations (`drain <cell>`, `revoke <lease|endpoint|device>`,
+`pair invite`, `refresh`, `toggle pause`, `switch director environment`); `j`/`k`
+moves selection, `d` drains, `r` revokes, `/` filters, `Esc` closes the inspector. Drain/Revoke and
 error feedback use `sonner` toasts, and polling/caching/pause and post-action
 invalidation use `@tanstack/react-query`. In
 separated mode the console aggregates Director `/metrics` with each Cell's

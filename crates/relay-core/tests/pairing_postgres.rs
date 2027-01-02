@@ -84,6 +84,7 @@ async fn create_host_invite(base: &str) -> String {
             endpoint_id: ENDPOINT.to_owned(),
             pinned_host_pubkey: None,
             label: Some("pg-host".into()),
+            ttl_secs: None,
         },
     )
     .await;

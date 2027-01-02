@@ -147,14 +147,17 @@ npm --prefix console-desktop run dist            # electron-builder 打包 macOS
 轮询刷新都不会再改变它。客户端连接图的发起方一侧只列出 `splice` Lease：宿主机
 持有的 `host_assign` 控制票据不是客户端。
 
-底部停靠面板有六个标签。**Cell 节点**、**Endpoint 路由**、**Lease 租约**是资源
-表格，各自支持 `/` 过滤与行内 `DRAIN` / `REVOKE`。另外三个是：
+底部停靠面板有七个标签。**Cell 节点**、**Endpoint 路由**、**Lease 租约**是资源
+表格，各自支持 `/` 过滤与行内 `DRAIN` / `REVOKE`。另外四个是：
 
-1. **事件流**：对比每次 `/v1/admin/status` 快照，流式展示毫秒时间戳的变化
+1. **设备与配对**：已配对设备与配对邀请；一键生成一次性配对码（Host/Client
+   角色、已有或自定义 Endpoint、可选标签与有效期），可复制配对码及带当前
+   Director URL 的 `fast-relay pair redeem` 命令；查看设备详情并在二次确认后吊销设备。
+2. **事件流**：对比每次 `/v1/admin/status` 快照，流式展示毫秒时间戳的变化
    （`CELL ONLINE`、`HEARTBEAT`、`ROUTE ADD`、`LEASE ISSUED`、`LEASE REVOKED`、
-   `API DRAIN`、`API REVOKE` 等），支持过滤与清空。
-2. **指标**：6 张滑动趋势图、解析后的指标明细表与原始 `/metrics` 文本视图。
-3. **API 调试**：记录最近发出的真实管理请求及 JSON 请求/响应体，便于排查与复制。
+   `API DRAIN`、`API REVOKE`、`API PAIR INVITE`、`API REVOKE DEVICE` 等），支持过滤与清空。
+3. **指标**：6 张滑动趋势图、解析后的指标明细表与原始 `/metrics` 文本视图。
+4. **API 调试**：记录最近发出的真实管理请求及 JSON 请求/响应体，便于排查与复制。
 
 面板可拖拽上边缘调整高度，可最大化覆盖主舞台，也可向下收起为一条 32 px 的标签栏
 （`⌘J` / `Ctrl+J`）；点击标签栏里的任意标签会直接展开到该标签。点击表格行或拓扑
@@ -162,10 +165,10 @@ npm --prefix console-desktop run dist            # electron-builder 打包 macOS
 左边缘调整宽度。Drain / Revoke 采用两步确认并展示实时 API 结果卡片。面板的高度、
 状态、当前标签以及 Inspector 的宽度保存在 `localStorage`。
 
-`⌘K` / `Ctrl+K` 打开 `cmdk` 模糊命令面板，可搜索 Cell、Endpoint、Lease 以及操作
-（`drain <cell>`、`revoke <lease|endpoint>`、`refresh`、`toggle pause`、
-`switch director environment`）；`j`/`k` 移动选择，`d` 执行 drain，`r` 执行
-revoke，`/` 聚焦过滤，`Esc` 关闭 Inspector。Drain/Revoke 与错误提示使用 `sonner`
+`⌘K` / `Ctrl+K` 打开 `cmdk` 模糊命令面板，可搜索 Cell、Endpoint、Lease、Device
+以及操作（`drain <cell>`、`revoke <lease|endpoint|device>`、`pair invite`、`refresh`、
+`toggle pause`、`switch director environment`）；`j`/`k` 移动选择，`d` 执行
+drain，`r` 执行 revoke，`/` 聚焦过滤，`Esc` 关闭 Inspector。Drain/Revoke 与错误提示使用 `sonner`
 toast，轮询/缓存/暂停以及操作后的缓存失效使用 `@tanstack/react-query`。分离模式下，控制台通过仅限管理员的代理
 `GET /v1/admin/cells/{cell_id}/metrics` 将 Director `/metrics` 与各 Cell 指标聚合
 展示。在 macOS Electron 中，preload 桥仅暴露最小桌面元数据，顶部栏会自动预留
