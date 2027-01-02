@@ -218,7 +218,7 @@ impl CellState {
                     && splice.endpoint_id == *endpoint
                     && splice.generation == replaced.generation
                 {
-                    splice.cancel.send_replace(Some(SpliceCancel::HostGone));
+                    splice.cancel(SpliceCancel::HostGone);
                 }
             }
         } else {
@@ -261,7 +261,7 @@ impl CellState {
                 && splice.generation == generation
                 && (host_left || !relaying)
             {
-                splice.cancel.send_replace(Some(SpliceCancel::HostGone));
+                splice.cancel(SpliceCancel::HostGone);
             }
         }
     }

@@ -218,8 +218,8 @@ async fn a_drain_pushed_while_heartbeats_race_it_still_closes_the_cell_at_its_de
         drain(&director.http_url, "cell-1", Some(300)).await;
         // The deadline holds however the push and the heartbeat answers interleaved.
         assert_eq!(
-            splice_close(&mut dialer).await.0,
-            close_codes::DRAINING,
+            splice_close(&mut dialer).await,
+            (close_codes::DRAINING, "draining".to_owned()),
             "round {round}"
         );
         assert_eq!(
