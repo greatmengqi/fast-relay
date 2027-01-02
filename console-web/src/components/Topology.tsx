@@ -1,9 +1,16 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { AdminStatusResponse, CellView, LeaseView } from "../generated";
 import { formatBytesRate, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
-import { endpointLinkInfo, isLeaseActive, leaseLinkInfo } from "../linkState";
+import {
+  cellConnections,
+  endpointLinkInfo,
+  isLeaseActive,
+  leaseLinkInfo,
+} from "../linkState";
 import type { CellMetricView, Selection } from "../types";
+import type { Box, ViewMode } from "../viewport";
+import { PanZoomCanvas } from "./PanZoomCanvas";
 
 interface TopologyProps {
   status: AdminStatusResponse;
@@ -15,6 +22,21 @@ interface TopologyProps {
 
 type TopologyView = "cluster" | "clients";
 
+/** The pan and zoom each canvas was left at, so returning to one finds it as it was. */
+type ViewMemory = Map<string, ViewMode>;
+
+function useRememberedView(memory: ViewMemory, key: string) {
+  return {
+    initialMode: memory.get(key),
+    onModeChange: useCallback(
+      (mode: ViewMode) => {
+        memory.set(key, mode);
+      },
+      [memory, key],
+    ),
+  };
+}
+
 const VIEW_W = 1320;
 
 const DIR_W = 360;
@@ -24,7 +46,6 @@ const DIR_Y = 28;
 const DIR_CX = VIEW_W / 2;
 
 const CLUSTER_PAD_X = 32;
-const CLUSTER_PAD_BOTTOM = 24;
 const CLUSTER_GAP_Y = 52;
 const CLUSTER_TOP = DIR_Y + DIR_H + CLUSTER_GAP_Y;
 const CLUSTER_CARD_H = 112;
@@ -32,20 +53,18 @@ const CLUSTER_GAP_X = 112;
 const CLUSTER_GAP_X_3 = 80;
 const CLUSTER_ROW_GAP = 28;
 const CLUSTER_CARD_W_2 = 480;
-const CLUSTER_MIN_H = CLUSTER_TOP + CLUSTER_CARD_H + CLUSTER_PAD_BOTTOM;
 
+const FLOW_TOP = 10;
 const FLOW_TOP_TAG_Y = 24;
 const FLOW_HEAD_Y = 48;
 const FLOW_HEAD_SUB_Y = 64;
 const FLOW_DATA_TOP = 80;
-const FLOW_BOTTOM = 48;
 
 const FLOW_LEFT_X = 48;
 const FLOW_LEFT_W = 372;
 const FLOW_CELL_X = 520;
 const FLOW_CELL_W = 280;
 const FLOW_CELL_H = 82;
-const FLOW_MIN_H = FLOW_DATA_TOP + FLOW_CELL_H + FLOW_BOTTOM;
 const FLOW_RIGHT_X = 900;
 const FLOW_RIGHT_W = 372;
 const FLOW_END_H = 32;
@@ -108,20 +127,27 @@ function endpointKey(cellId: string, endpointId: string): string {
   return `${cellId}\u0000${endpointId}`;
 }
 
-function leaseSort(a: LeaseView, b: LeaseView): number {
-  return (
-    a.endpoint_id.localeCompare(b.endpoint_id) ||
-    a.subject.localeCompare(b.subject) ||
-    a.lease_id.localeCompare(b.lease_id)
-  );
-}
-
 function estimateTextWidth(text: string, fontSize: number): number {
   let width = 0;
   for (const char of Array.from(text)) {
     width += char.codePointAt(0)! > 0x2e80 ? fontSize : fontSize * 0.62;
   }
   return width;
+}
+
+/** The longest leading run of `parts` that fits `room` once joined; never fewer than the first. */
+function joinFitting(
+  parts: string[],
+  separator: string,
+  room: number,
+  fontSize: number,
+): string {
+  return (
+    parts
+      .map((_, index) => parts.slice(0, index + 1).join(separator))
+      .filter((line, index) => index === 0 || estimateTextWidth(line, fontSize) <= room)
+      .at(-1) ?? ""
+  );
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -217,7 +243,7 @@ function clusterColumns(count: number): number {
 
 function buildClusterLayout(cells: CellView[]): {
   items: ClusterCellLayout[];
-  viewH: number;
+  bounds: Box;
 } {
   const sorted = [...cells].sort((a, b) => a.cell_id.localeCompare(b.cell_id));
   const count = sorted.length;
@@ -237,13 +263,15 @@ function buildClusterLayout(cells: CellView[]): {
     const y = CLUSTER_TOP + row * (CLUSTER_CARD_H + CLUSTER_ROW_GAP);
     return { cell, x, y, w: cardW, h: CLUSTER_CARD_H, cx: x + cardW / 2 };
   });
-  const contentBottom =
-    CLUSTER_TOP +
-    rows * CLUSTER_CARD_H +
-    Math.max(0, rows - 1) * CLUSTER_ROW_GAP;
+  const left = Math.min(DIR_X, ...items.map((item) => item.x));
+  const right = Math.max(DIR_X + DIR_W, ...items.map((item) => item.x + item.w));
+  const bottom =
+    count === 0
+      ? DIR_Y + DIR_H
+      : CLUSTER_TOP + rows * CLUSTER_CARD_H + (rows - 1) * CLUSTER_ROW_GAP;
   return {
     items,
-    viewH: Math.max(CLUSTER_MIN_H, contentBottom + CLUSTER_PAD_BOTTOM),
+    bounds: { x: left, y: DIR_Y, width: right - left, height: bottom - DIR_Y },
   };
 }
 
@@ -255,6 +283,7 @@ function ClusterTopology({
   onOpenConnections,
   chain,
   cellMetrics,
+  viewMemory,
 }: {
   status: AdminStatusResponse;
   selected: Selection | null;
@@ -263,8 +292,10 @@ function ClusterTopology({
   onOpenConnections: (cellId: string) => void;
   chain: ChainState;
   cellMetrics?: Record<string, CellMetricView>;
+  viewMemory: ViewMemory;
 }) {
   const { t } = useI18n();
+  const rememberedView = useRememberedView(viewMemory, "cluster");
   const layout = useMemo(() => buildClusterLayout(status.cells), [status.cells]);
   const directorStatus: NodeStatus =
     status.cells.length === 0
@@ -276,12 +307,10 @@ function ClusterTopology({
   const directorSelected = chain.directorSelected;
 
   return (
-    <svg
-      className="topology-svg cluster-topology-svg"
-      viewBox={`0 0 ${VIEW_W} ${layout.viewH}`}
-      preserveAspectRatio="xMidYMid meet"
-      role="img"
-      aria-label={t("topology.clusterSvgAria")}
+    <PanZoomCanvas
+      content={layout.bounds}
+      ariaLabel={t("topology.clusterSvgAria")}
+      {...rememberedView}
     >
       {/* Soft curved control links: Director -> Cells */}
       {layout.items.map((item) => {
@@ -367,17 +396,31 @@ function ClusterTopology({
         const linkFont = 13.5;
         const linkW = estimateTextWidth(linkText, linkFont) + 8;
         const linkX = item.x + item.w - 20 - linkW;
-        const sep = item.w >= 420 ? "  ·  " : " · ";
-        const summaryLine = [
-          `${t("metrics.splicesTotal")} ${
-            metric ? formatCount(metric.splicesCreatedTotal) : "—"
-          }`,
-          `${t("topology.statEndpoints")} ${formatCount(cell.endpoints.length)}`,
-          `${t("detail.colEpoch")} ${cell.epoch}`,
-        ].join(sep);
-        const rateLine = `${t("metrics.bytesRate")} ${
-          metric ? formatBytesRate(metric.bytesRate) : "—"
-        }`;
+        // The link shares this line, so the summary gives up its last parts to stay clear of it.
+        const summaryLine = joinFitting(
+          [
+            `${t("metrics.splicesTotal")} ${
+              metric ? formatCount(metric.splicesCreatedTotal) : "—"
+            }`,
+            `${t("topology.statEndpoints")} ${formatCount(cell.endpoints.length)}`,
+            `${t("detail.colEpoch")} ${cell.epoch}`,
+          ],
+          item.w >= 420 ? "  ·  " : " · ",
+          linkX - item.x - 32,
+          11,
+        );
+        const spliceLine = t("topology.splices", {
+          active: formatCount(cell.active_splices),
+          capacity: formatCount(cell.capacity),
+        });
+        const rateValue = metric ? formatBytesRate(metric.bytesRate) : "—";
+        const rateLabelled = `${t("metrics.bytesRate")} ${rateValue}`;
+        // Both share a line; in a narrow card the rate drops its label to stay clear of the count.
+        const rateLine =
+          estimateTextWidth(spliceLine, 12.5) + estimateTextWidth(rateLabelled, 12) + 52 <=
+          item.w
+            ? rateLabelled
+            : rateValue;
 
         return (
           <g
@@ -444,10 +487,7 @@ function ClusterTopology({
               y={item.y + 61}
               className="cluster-card-primary"
             >
-              {t("topology.splices", {
-                active: formatCount(cell.active_splices),
-                capacity: formatCount(cell.capacity),
-              })}
+              {spliceLine}
             </text>
             <text
               x={item.x + item.w - 20}
@@ -500,7 +540,7 @@ function ClusterTopology({
           </g>
         );
       })}
-    </svg>
+    </PanZoomCanvas>
   );
 }
 
@@ -545,6 +585,8 @@ interface EndpointCardLayout {
 
 interface ClientBlockLayout {
   cell: CellView;
+  /** Splice leases bound to the Cell; host control tickets are not dialers. */
+  dialers: LeaseView[];
   cellTop: number;
   centerY: number;
   clientCards: ClientCardLayout[];
@@ -555,61 +597,29 @@ interface ClientBlockLayout {
 function buildClientBlocks(
   status: AdminStatusResponse,
   visibleCells: CellView[],
-): { blocks: ClientBlockLayout[]; viewH: number } {
+): { blocks: ClientBlockLayout[]; bounds: Box } {
   const sortedCells = [...visibleCells].sort((a, b) => a.cell_id.localeCompare(b.cell_id));
   const drafts = sortedCells.map((cell) => {
-    const cellLeases = (status.leases ?? [])
-      .filter((lease) => lease.cell_id === cell.cell_id)
-      .sort(leaseSort);
-    const endpointIds = Array.from(
-      new Set([
-        ...status.routes
-          .filter((route) => route.cell_id === cell.cell_id)
-          .map((route) => route.endpoint_id),
-        ...cell.endpoints,
-        ...cellLeases.map((lease) => lease.endpoint_id),
-      ]),
-    ).sort();
-
-    const groups = endpointIds.map((endpointId) => {
-      const leases = cellLeases.filter((lease) => lease.endpoint_id === endpointId);
-      const visible = leases.slice(0, FLOW_MAX_VISIBLE_PER_ENDPOINT);
-      const hidden = leases.slice(FLOW_MAX_VISIBLE_PER_ENDPOINT);
-      return { endpointId, leases, visible, hidden };
-    });
-
-    let leftHeight = 0;
-    groups.forEach((group, index) => {
-      if (group.leases.length === 0) {
-        return;
-      }
-      const cardsHeight =
+    const { endpointIds, dialers } = cellConnections(status, cell.cell_id);
+    const groupsWithLeases = endpointIds
+      .map((endpointId) => {
+        const leases = dialers.filter((lease) => lease.endpoint_id === endpointId);
+        return {
+          endpointId,
+          visible: leases.slice(0, FLOW_MAX_VISIBLE_PER_ENDPOINT),
+          hidden: leases.slice(FLOW_MAX_VISIBLE_PER_ENDPOINT),
+        };
+      })
+      .filter((group) => group.visible.length > 0);
+    const leftHeight = groupsWithLeases.reduce(
+      (height, group, index) =>
+        height +
         group.visible.length * FLOW_CLIENT_H +
-        Math.max(0, group.visible.length - 1) * FLOW_CLIENT_GAP;
-      const overflowHeight =
-        group.hidden.length > 0 ? FLOW_OVERFLOW_GAP + FLOW_OVERFLOW_H : 0;
-      leftHeight += cardsHeight + overflowHeight;
-      if (index < groups.length - 1) {
-        leftHeight += FLOW_ENDPOINT_GROUP_GAP;
-      }
-    });
-    // Remove trailing group gap when final groups have no leases.
-    const groupsWithLeases = groups.filter((group) => group.leases.length > 0);
-    if (groupsWithLeases.length > 0) {
-      leftHeight = 0;
-      groupsWithLeases.forEach((group, index) => {
-        const cardsHeight =
-          group.visible.length * FLOW_CLIENT_H +
-          Math.max(0, group.visible.length - 1) * FLOW_CLIENT_GAP;
-        leftHeight += cardsHeight;
-        if (group.hidden.length > 0) {
-          leftHeight += FLOW_OVERFLOW_GAP + FLOW_OVERFLOW_H;
-        }
-        if (index < groupsWithLeases.length - 1) {
-          leftHeight += FLOW_ENDPOINT_GROUP_GAP;
-        }
-      });
-    }
+        (group.visible.length - 1) * FLOW_CLIENT_GAP +
+        (group.hidden.length > 0 ? FLOW_OVERFLOW_GAP + FLOW_OVERFLOW_H : 0) +
+        (index < groupsWithLeases.length - 1 ? FLOW_ENDPOINT_GROUP_GAP : 0),
+      0,
+    );
 
     const endpoints = endpointIds.map((endpointId) => {
       const info = endpointLinkInfo(endpointId, cell.cell_id, status);
@@ -638,8 +648,7 @@ function buildClientBlocks(
     const blockHeight = Math.max(FLOW_CELL_H, leftHeight, rightHeight);
     return {
       cell,
-      cellLeases,
-      groups,
+      dialers,
       groupsWithLeases,
       endpoints,
       leftHeight,
@@ -651,9 +660,8 @@ function buildClientBlocks(
   const totalHeight =
     drafts.reduce((sum, block) => sum + block.blockHeight, 0) +
     Math.max(0, drafts.length - 1) * FLOW_BLOCK_GAP;
-  const viewH = Math.max(FLOW_MIN_H, FLOW_DATA_TOP + totalHeight + FLOW_BOTTOM);
-  const available = viewH - FLOW_BOTTOM - FLOW_DATA_TOP;
-  let cursor = FLOW_DATA_TOP + Math.max(0, (available - totalHeight) / 2);
+  const available = Math.max(FLOW_CELL_H, totalHeight);
+  let cursor = FLOW_DATA_TOP + (available - totalHeight) / 2;
 
   const blocks: ClientBlockLayout[] = drafts.map((draft) => {
     const centerY = cursor + draft.blockHeight / 2;
@@ -703,6 +711,7 @@ function buildClientBlocks(
     }));
     const block: ClientBlockLayout = {
       cell: draft.cell,
+      dialers: draft.dialers,
       cellTop,
       centerY,
       clientCards,
@@ -713,7 +722,15 @@ function buildClientBlocks(
     return block;
   });
 
-  return { blocks, viewH };
+  return {
+    blocks,
+    bounds: {
+      x: FLOW_LEFT_X,
+      y: FLOW_TOP,
+      width: FLOW_RIGHT_X + FLOW_RIGHT_W - FLOW_LEFT_X,
+      height: FLOW_DATA_TOP + available - FLOW_TOP,
+    },
+  };
 }
 
 function ClientConnections({
@@ -723,6 +740,7 @@ function ClientConnections({
   onHover,
   chain,
   cellFilter,
+  viewMemory,
 }: {
   status: AdminStatusResponse;
   selected: Selection | null;
@@ -730,14 +748,17 @@ function ClientConnections({
   onHover: (selection: Selection | null) => void;
   chain: ChainState;
   cellFilter: "all" | string;
+  viewMemory: ViewMemory;
 }) {
   const { t, locale } = useI18n();
+  const viewKey = `clients:${cellFilter}`;
+  const rememberedView = useRememberedView(viewMemory, viewKey);
   const now = status.server_time_unix_ms;
   const visibleCells =
     cellFilter === "all"
       ? status.cells
       : status.cells.filter((cell) => cell.cell_id === cellFilter);
-  const { blocks, viewH } = useMemo(
+  const { blocks, bounds } = useMemo(
     () => buildClientBlocks(status, visibleCells),
     [status, visibleCells],
   );
@@ -752,12 +773,11 @@ function ClientConnections({
   };
 
   return (
-    <svg
-      className="topology-svg clients-topology-svg"
-      viewBox={`0 0 ${VIEW_W} ${viewH}`}
-      preserveAspectRatio="xMidYMid meet"
-      role="img"
-      aria-label={t("topology.clientsSvgAria")}
+    <PanZoomCanvas
+      key={viewKey}
+      content={bounds}
+      ariaLabel={t("topology.clientsSvgAria")}
+      {...rememberedView}
     >
       <defs>
         <marker
@@ -1018,14 +1038,10 @@ function ClientConnections({
         const isSelectedCell =
           selected?.kind === "cell" && selected.id === cell.cell_id;
         const inChainCell = chain.cellIds.has(cell.cell_id);
-        const activeLeaseCount = (status.leases ?? []).filter(
-          (lease) =>
-            lease.cell_id === cell.cell_id &&
-            isLeaseActive(lease, status),
+        const activeLeaseCount = block.dialers.filter((lease) =>
+          isLeaseActive(lease, status),
         ).length;
-        const totalCellLeases = (status.leases ?? []).filter(
-          (lease) => lease.cell_id === cell.cell_id,
-        ).length;
+        const totalCellLeases = block.dialers.length;
         const hubBadgeText = t(CELL_BADGE_KEYS[statusKind]);
         const hubSummary = `${t("detail.colEpoch")} ${cell.epoch} · ${t(
           "topology.statEndpoints",
@@ -1420,7 +1436,7 @@ function ClientConnections({
           </g>
         );
       })}
-    </svg>
+    </PanZoomCanvas>
   );
 }
 
@@ -1435,6 +1451,7 @@ export function Topology({
   const [view, setView] = useState<TopologyView>("cluster");
   const [cellFilter, setCellFilter] = useState<"all" | string>("all");
   const [hover, setHover] = useState<Selection | null>(null);
+  const [viewMemory] = useState<ViewMemory>(() => new Map());
   const chain = useMemo(
     () => buildChain(status, hover ?? selected),
     [status, hover, selected],
@@ -1543,6 +1560,7 @@ export function Topology({
             onOpenConnections={openConnections}
             chain={chain}
             cellMetrics={cellMetrics}
+            viewMemory={viewMemory}
           />
           <div className="topology-legend">
             <span>
@@ -1558,6 +1576,7 @@ export function Topology({
               <i className="legend-dot control" /> {t("topology.legendControl")}
             </span>
             <span className="legend-hint">{t("topology.clusterLegendHint")}</span>
+            <span className="legend-hint">{t("canvas.hint")}</span>
           </div>
         </>
       ) : (
@@ -1569,6 +1588,7 @@ export function Topology({
             onHover={setHover}
             chain={chain}
             cellFilter={effectiveFilter}
+            viewMemory={viewMemory}
           />
           <div className="topology-legend">
             <span>
@@ -1587,6 +1607,7 @@ export function Topology({
               <i className="legend-dot inactive" /> {t("topology.clientsLegendInactive")}
             </span>
             <span className="legend-hint">{t("topology.clientsLegendHint")}</span>
+            <span className="legend-hint">{t("canvas.hint")}</span>
           </div>
         </>
       )}

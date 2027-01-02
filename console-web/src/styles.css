@@ -354,6 +354,7 @@ button {
 }
 
 .topbar-center {
+  flex: 0 1 auto;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -386,6 +387,7 @@ button {
 }
 
 .topbar-actions {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -496,8 +498,6 @@ button {
   flex: 1;
   min-height: 0;
   display: flex;
-  gap: 12px;
-  padding: 13px 16px 15px;
 }
 
 .main-column {
@@ -506,13 +506,14 @@ button {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  container: center / inline-size;
 }
 
 .error-banner {
   display: flex;
   align-items: center;
   gap: 10px;
+  margin: 10px 12px 0;
   padding: 7px 11px;
   border: 1px solid rgba(251, 113, 133, 0.4);
   border-radius: 8px;
@@ -673,6 +674,7 @@ button {
   gap: 6px;
   flex-wrap: wrap;
   justify-content: flex-end;
+  min-width: 0;
 }
 
 .stat-chip {
@@ -700,15 +702,18 @@ button {
 }
 
 .topology-panel {
-  flex: 0 0 auto;
+  position: relative;
+  display: flex;
+  flex-direction: column;
 }
 
 .topology-stage {
   position: relative;
-  height: 372px;
-  margin: 0 9px 8px;
-  border: 1px solid #17263a;
-  border-radius: 10px;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid #17263a;
   background: linear-gradient(180deg, #08111d 0%, #0a1421 100%);
   overflow: hidden;
 }
@@ -717,11 +722,16 @@ button {
   width: 100%;
   height: 100%;
   display: block;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .topology-empty {
   position: absolute;
   inset: 27px 0 0;
+  pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1010,20 +1020,18 @@ button {
   animation: slicePulse 2.4s ease-in-out infinite;
 }
 
+/* A row of the stage, never an overlay: it wraps instead of covering the canvas or being cut off. */
 .topology-legend {
-  position: absolute;
-  left: 11px;
-  bottom: 8px;
+  flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 13px;
-  padding: 4px 9px;
-  border: 1px solid #17263a;
-  border-radius: 6px;
-  background: rgba(8, 14, 23, 0.82);
-  backdrop-filter: blur(4px);
+  gap: 3px 13px;
+  padding: 4px 10px;
+  border-top: 1px solid rgba(23, 38, 58, 0.9);
+  background: rgba(7, 13, 22, 0.78);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 10.5px;
   letter-spacing: 0.08em;
   color: var(--muted);
 }
@@ -1058,24 +1066,14 @@ button {
   background: var(--cyan);
 }
 
-.legend-hint {
+.topology-legend .legend-hint {
   color: #4f6784;
-  padding-left: 4px;
+  padding-left: 9px;
   border-left: 1px solid var(--border);
+  white-space: normal;
 }
 
 /* Dual-view topology */
-
-.topology-stage {
-  display: flex;
-  flex-direction: column;
-}
-
-.topology-stage > .topology-svg {
-  flex: 1 1 auto;
-  min-height: 0;
-  height: auto;
-}
 
 .topology-viewbar {
   flex: 0 0 27px;
@@ -1374,18 +1372,6 @@ button {
   background: #5e6b7d;
 }
 
-.topology-legend {
-  max-width: calc(100% - 22px);
-  overflow: hidden;
-}
-
-.legend-hint {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* ───────────────────────── Metrics charts ───────────────────────── */
 
 .metrics-panel {
@@ -1466,20 +1452,13 @@ button {
 /* ───────────────────────── Inspector ───────────────────────── */
 
 .inspector-panel {
-  flex: 0 0 392px;
-  width: 392px;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border: 1px solid #223750;
-  border-radius: 11px;
   background: linear-gradient(175deg, #101a2b 0%, #0a111c 100%);
-  box-shadow:
-    -18px 0 46px rgba(0, 0, 0, 0.45),
-    0 0 0 1px rgba(56, 189, 248, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04);
   overflow: hidden;
-  animation: drawerIn 230ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .inspector-header {
@@ -2141,17 +2120,9 @@ kbd {
   padding: 0 16px;
 }
 
-.workspace {
-  gap: 10px;
-  padding: 10px 14px 8px;
-}
-
-.main-column {
-  gap: 10px;
-}
-
 .kpi-grid {
   gap: 10px;
+  padding: 10px 12px;
 }
 
 .kpi-card {
@@ -2175,78 +2146,46 @@ kbd {
 }
 
 .topology-panel .panel-header.compact {
-  padding: 8px 12px 7px;
+  flex: 0 0 auto;
+  padding: 6px 12px;
+}
+
+.topology-panel .panel-header.compact > div:first-child {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.topology-panel .panel-header.compact .micro-label {
+  flex: 0 0 auto;
 }
 
 .topology-panel .panel-title {
-  margin-top: 2px;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 15.5px;
 }
 
-.topology-stage {
-  height: 250px;
-  margin: 0 8px 6px;
+.topology-panel .panel-header-stats {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
 }
 
-.topology-stage[data-topology-view="clients"] {
-  height: 300px;
-}
-
-.topology-legend {
-  bottom: 5px;
-  padding: 3px 7px;
-  gap: 10px;
-  font-size: 10.5px;
-}
-
-/* Dense three-column tables */
-
-.dense-grid {
-  flex: 0 0 232px;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
+/* Dense resource tables */
 
 .dense-panel {
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: linear-gradient(180deg, #0f1727 0%, #0b121e 100%);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.025);
-}
-
-.dense-panel.active-panel {
-  border-color: #263e5a;
-}
-
-.dense-head {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 9px 5px;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.dense-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.dense-count {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--dim);
-  white-space: nowrap;
 }
 
 .dense-filter-wrap {
@@ -2405,7 +2344,7 @@ kbd {
 }
 
 .routes-row {
-  grid-template-columns: minmax(0, 1.65fr) minmax(0, 0.85fr) 32px 84px;
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 0.85fr) 72px 84px;
 }
 
 .leases-row {
@@ -2629,63 +2568,7 @@ kbd {
   color: #8794a6;
 }
 
-/* Tabbed workbench */
-
-.workbench-panel {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.workbench-tabs {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px 0;
-  border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(16, 28, 46, 0.7), rgba(11, 18, 30, 0.4));
-}
-
-.tab-buttons {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  min-width: 0;
-}
-
-.wb-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 11px 9px;
-  border: 1px solid transparent;
-  border-bottom: 0;
-  border-radius: 6px 6px 0 0;
-  background: transparent;
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.wb-tab:hover {
-  color: var(--text-soft);
-  background: #0e1a2a;
-}
-
-.wb-tab.active {
-  color: #bfe8ff;
-  background: #0c1727;
-  border-color: #22364f;
-  box-shadow: inset 0 2px 0 var(--cyan);
-}
+/* Workbench views */
 
 .tab-count {
   padding: 1px 4px;
@@ -2695,20 +2578,6 @@ kbd {
   color: #7f97b4;
   font-size: 10.5px;
   font-weight: 500;
-}
-
-.workbench-tools {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 5px;
-  min-width: 0;
-  padding-bottom: 4px;
-}
-
-.workbench-tools .dense-filter-wrap {
-  width: 150px;
-  padding: 2px 6px;
 }
 
 .mini-btn {
@@ -3396,6 +3265,8 @@ kbd {
 /* ───────────────────────── Console v2 extensions (Tailwind v4 / Radix / Electron) ───────────────────────── */
 
 .connection-pill {
+  flex: 0 1 auto;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3436,31 +3307,6 @@ kbd {
   justify-content: center;
   color: var(--accent, var(--cyan));
   opacity: 0.85;
-}
-
-.inspector-sheet-content {
-  width: 464px;
-  max-width: 94vw;
-  filter: drop-shadow(-18px 0 46px rgba(0, 0, 0, 0.5));
-}
-
-.inspector-sheet-content .inspector-panel {
-  width: 100%;
-  flex: 1 1 auto;
-  height: 100%;
-  border-radius: 0;
-  border-top: 0;
-  border-right: 0;
-  border-bottom: 0;
-  animation: none;
-  box-shadow: none;
-}
-
-.wb-tab[data-state="active"] {
-  color: #bfe8ff;
-  background: #0c1727;
-  border-color: #22364f;
-  box-shadow: inset 0 2px 0 var(--cyan);
 }
 
 .desktop-drag-strip {
@@ -3588,7 +3434,7 @@ html[lang="zh-CN"] :is(
     .dense-columns,
     .dense-empty,
     .event-code,
-    .wb-tab,
+    .dock-tab,
     .mini-btn,
     .subview-btn,
     .detail-label,
@@ -3786,10 +3632,6 @@ html[lang="zh-CN"] :is(
 }
 
 @media (max-height: 780px) {
-  .topology-stage {
-    height: 244px;
-  }
-
   .topology-viewbar {
     flex-basis: 24px;
     height: 24px;
@@ -3823,14 +3665,7 @@ html[lang="zh-CN"] :is(
   font-size: 12px;
 }
 
-/* Collapsible dashboard panels */
-
-.dense-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
+/* Dock header buttons */
 
 .collapse-button {
   flex: 0 0 auto;
@@ -3859,58 +3694,365 @@ html[lang="zh-CN"] :is(
   outline-offset: 1px;
 }
 
-.topology-panel.is-collapsed .panel-header.compact {
-  border-bottom: 0;
-  padding-bottom: 8px;
-}
+/* ───────────────────────── Docked layout: stage, bottom dock, inspector ───────────────────────── */
 
-.workbench-panel.is-collapsed {
-  flex: 0 0 auto;
-}
-
-.workbench-panel.is-collapsed .workbench-tabs {
-  border-bottom: 0;
-  padding-bottom: 6px;
-}
-
-.workbench-tabs .workbench-tools {
-  margin-left: auto;
-}
-
-.dense-collapsed-bar {
-  flex: 0 0 auto;
+/* The stage and the bottom dock share this column; whatever the dock gives up, the stage takes. */
+.stage-split {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 0;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
 }
 
-.collapsed-panel-chip {
+.stage-split > .topology-panel {
+  flex: 1 1 var(--stage-min-height);
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.pan-zoom-canvas {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pan-zoom-canvas.is-panning .topology-svg,
+.pan-zoom-canvas.is-panning .topology-svg * {
+  cursor: grabbing;
+}
+
+.canvas-toolbar {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid #2a4462;
+  border-radius: 8px;
+  background: rgba(8, 15, 26, 0.94);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  font-family: var(--mono);
+}
+
+.canvas-tool {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid #22364f;
-  border-radius: 7px;
-  background: #0a1422;
+  justify-content: center;
+  gap: 5px;
+  min-width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
   color: #b4c3d8;
-  font-family: var(--mono);
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.collapsed-panel-chip:hover {
+.canvas-tool.labelled {
+  padding: 0 8px;
+}
+
+.canvas-tool:hover:not(:disabled) {
   color: #e7eefb;
   border-color: #2d6b96;
   background: #0f1e30;
 }
 
-.collapsed-panel-chip.active-chip {
-  border-color: #263e5a;
-  background: #101c2e;
+.canvas-tool:focus-visible {
+  outline: 1px solid #38bdf8;
+  outline-offset: 1px;
+}
+
+.canvas-tool:disabled {
+  color: #3d4e66;
+  cursor: default;
+}
+
+.canvas-tool[aria-pressed="true"] {
   color: #bfe8ff;
+  border-color: #2d6b96;
+  background: #10263e;
+}
+
+.canvas-zoom-badge {
+  min-width: 46px;
+  color: #e7eefb;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.canvas-tool-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: #22364f;
+}
+
+.bottom-dock {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-strong);
+  background: linear-gradient(180deg, #0f1727 0%, #0b121e 100%);
+  container-type: inline-size;
+}
+
+/* A short window takes its height from the dock before it takes any from the stage. */
+.bottom-dock[data-mode="open"] {
+  flex: 0 1000 var(--dock-height);
+  min-height: min(var(--dock-min-height), 45%);
+}
+
+.bottom-dock[data-mode="collapsed"] {
+  flex: 0 0 32px;
+}
+
+.bottom-dock[data-mode="maximized"] {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.dock-header {
+  flex: 0 0 31px;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 0 8px 0 4px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(16, 28, 46, 0.7), rgba(11, 18, 30, 0.4));
+}
+
+.bottom-dock[data-mode="collapsed"] .dock-header {
+  border-bottom: 0;
+}
+
+.dock-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.dock-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.dock-tab:hover {
+  color: var(--text-soft);
+  background: #0e1a2a;
+}
+
+.dock-tab:focus-visible {
+  outline: 1px solid #38bdf8;
+  outline-offset: -1px;
+}
+
+.dock-tab[data-state="active"] {
+  color: #bfe8ff;
+  background: #0c1727;
+  box-shadow: inset 0 2px 0 var(--cyan);
+}
+
+.bottom-dock[data-mode="collapsed"] .dock-tab[data-state="active"] {
+  color: var(--text-soft);
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Right-aligned by its first child's margin so that what does not fit scrolls instead of being cut off. */
+.dock-tools {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.dock-tools > :first-child {
+  margin-left: auto;
+}
+
+.dock-tools > * {
+  flex: 0 0 auto;
+}
+
+.dock-tools .dense-filter-wrap {
+  flex: 0 1 170px;
+  width: 170px;
+  min-width: 96px;
+}
+
+.dock-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.dock-actions .collapse-button {
+  width: 24px;
+  height: 24px;
+}
+
+.dock-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Beside an open inspector the header is narrow: inactive tabs keep their icon and count. */
+@container (max-width: 940px) {
+  .dock-tab:not([data-state="active"]) .dock-tab-label {
+    display: none;
+  }
+}
+
+@container (max-width: 760px) {
+  .dock-tools .stat-chip,
+  .dock-tools .sync-meta {
+    display: none;
+  }
+}
+
+/* The centre column beside an open inspector: the header, KPIs and legend give height back to the canvas. */
+@container center (max-width: 1000px) {
+  .topology-panel .panel-header-stats .stat-chip {
+    display: none;
+  }
+}
+
+@container center (max-width: 560px) {
+  .topology-panel .panel-header.compact .micro-label {
+    display: none;
+  }
+}
+
+@container center (max-width: 900px) {
+  .kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px 10px;
+  }
+
+  .kpi-card {
+    min-height: 0;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px 5px;
+  }
+
+  .kpi-card .kpi-top {
+    min-width: 0;
+  }
+
+  .kpi-card .micro-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .kpi-card .kpi-value {
+    margin-top: 0;
+    font-size: 18px;
+  }
+
+  .kpi-card .kpi-denom {
+    font-size: 13px;
+  }
+
+  .kpi-card .kpi-glyph,
+  .kpi-card .kpi-sub {
+    display: none;
+  }
+
+  .topology-legend .legend-hint {
+    display: none;
+  }
+}
+
+.resize-sash {
+  position: absolute;
+  z-index: 5;
+  background: transparent;
+  touch-action: none;
+  transition: background 120ms ease;
+}
+
+.resize-sash.top {
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  cursor: row-resize;
+}
+
+.resize-sash.left {
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 6px;
+  cursor: col-resize;
+}
+
+.resize-sash:hover,
+.resize-sash:focus-visible,
+[data-resizing] > .resize-sash {
+  background: rgba(56, 189, 248, 0.55);
+  outline: none;
+}
+
+/* Docked beside the stage, never over it: its width comes out of the stage's. */
+.inspector-dock {
+  position: relative;
+  flex: 0 0 auto;
+  width: min(var(--inspector-width), max(340px, 100% - 520px));
+  max-width: 70%;
+  min-height: 0;
+  display: flex;
+  border-left: 1px solid var(--border-strong);
+  animation: drawerIn 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }

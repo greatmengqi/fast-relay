@@ -2,9 +2,35 @@ import type {
   AdminStatusResponse,
   CellView,
   DrainResponse,
+  LeaseKind,
   LeaseView,
   RouteView,
 } from "./generated";
+
+/** Which end of a splice holds a lease. */
+export type LeaseHolder = "dialer" | "host";
+
+/**
+ * `/v1/admin/status` lists a dialer's splice leases together with the control
+ * tickets the Director hands to hosts. Only the first kind is a client
+ * reaching for an endpoint.
+ */
+export function leaseHolder(kind: LeaseKind): LeaseHolder {
+  switch (kind) {
+    case "splice":
+      return "dialer";
+    case "host_assign":
+      return "host";
+  }
+}
+
+export function isDialerLease(lease: LeaseView): boolean {
+  return leaseHolder(lease.kind) === "dialer";
+}
+
+export function dialerLeases(leases: readonly LeaseView[]): LeaseView[] {
+  return leases.filter(isDialerLease);
+}
 
 export interface LeaseLinkInfo {
   cell: CellView | undefined;
@@ -55,6 +81,7 @@ export function isLeaseActive(
 export interface EndpointLinkInfo {
   route: RouteView | undefined;
   hasRoute: boolean;
+  /** Dialer leases for the endpoint on this Cell; a host's own ticket is not a link. */
   leases: LeaseView[];
   activeLeases: LeaseView[];
   inactiveLeases: LeaseView[];
@@ -71,7 +98,7 @@ export function endpointLinkInfo(
   const route = status.routes.find(
     (item) => item.endpoint_id === endpointId && item.cell_id === cellId,
   );
-  const leases = (status.leases ?? []).filter(
+  const leases = dialerLeases(status.leases ?? []).filter(
     (lease) => lease.endpoint_id === endpointId && lease.cell_id === cellId,
   );
   const activeLeases = leases.filter((lease) => isLeaseActive(lease, status));
@@ -85,6 +112,42 @@ export function endpointLinkInfo(
     active: activeLeases.length > 0,
     stale: leases.length > 0 && activeLeases.length === 0,
     estimated: leases.length > 0,
+  };
+}
+
+export interface CellConnections {
+  /** Every endpoint tied to the Cell by a route, a seat or a lease of either kind. */
+  endpointIds: string[];
+  /** The Cell's dialer leases in display order; host control tickets are left out. */
+  dialers: LeaseView[];
+}
+
+/**
+ * The two sides of one Cell in the client connection graph. A host's control
+ * ticket puts its endpoint on the host side and never adds a dialer.
+ */
+export function cellConnections(
+  status: AdminStatusResponse,
+  cellId: string,
+): CellConnections {
+  const cell = status.cells.find((item) => item.cell_id === cellId);
+  const leases = (status.leases ?? []).filter((lease) => lease.cell_id === cellId);
+  return {
+    endpointIds: Array.from(
+      new Set([
+        ...status.routes
+          .filter((route) => route.cell_id === cellId)
+          .map((route) => route.endpoint_id),
+        ...(cell?.endpoints ?? []),
+        ...leases.map((lease) => lease.endpoint_id),
+      ]),
+    ).sort(),
+    dialers: dialerLeases(leases).sort(
+      (a, b) =>
+        a.endpoint_id.localeCompare(b.endpoint_id) ||
+        a.subject.localeCompare(b.subject) ||
+        a.lease_id.localeCompare(b.lease_id),
+    ),
   };
 }
 
@@ -113,8 +176,8 @@ export function cellLeaseSummary(
   response?: DrainResponse | null,
 ): CellLeaseSummary {
   const cell = status?.cells.find((item) => item.cell_id === cellId);
-  const listed = (status?.leases ?? []).filter(
-    (lease) => lease.cell_id === cellId && lease.kind === "splice",
+  const listed = dialerLeases(status?.leases ?? []).filter(
+    (lease) => lease.cell_id === cellId,
   ).length;
   const activeSplices = response?.active_splices ?? cell?.active_splices ?? 0;
   const leaseCount = response?.active_leases ?? listed;
