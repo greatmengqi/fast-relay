@@ -1174,7 +1174,12 @@ export default function App() {
               </div>
             </div>
             {status ? (
-              <Topology status={status} selected={selected} onSelect={setSelected} />
+              <Topology
+                status={status}
+                selected={selected}
+                onSelect={setSelected}
+                nowUnixMs={nowUnixMs}
+              />
             ) : (
               <div className="topology-empty">{t("topology.loading")}</div>
             )}

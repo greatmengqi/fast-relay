@@ -116,12 +116,6 @@ button {
   }
 }
 
-@keyframes edgeFlow {
-  to {
-    stroke-dashoffset: -24;
-  }
-}
-
 @keyframes nodePulse {
   0% {
     transform: scale(0.85);
@@ -695,7 +689,8 @@ button {
   border: 1px solid #17263a;
   border-radius: 9px;
   background:
-    radial-gradient(ellipse 60% 80% at 12% 50%, rgba(14, 165, 233, 0.08), transparent 70%),
+    radial-gradient(ellipse 58% 85% at 50% 10%, rgba(14, 165, 233, 0.1), transparent 68%),
+    radial-gradient(ellipse 55% 75% at 78% 96%, rgba(52, 211, 153, 0.045), transparent 72%),
     #080e17;
   overflow: hidden;
 }
@@ -718,33 +713,161 @@ button {
   color: var(--muted);
 }
 
-.topology-edge {
+.topology-control-edge {
   fill: none;
-  stroke-width: 1.25;
-  stroke-dasharray: 5 6;
-  animation: edgeFlow 3s linear infinite;
+  stroke: #6d8fb5;
+  stroke-width: 1.1;
+  stroke-dasharray: 3 4;
+  stroke-opacity: 0.78;
+  animation: controlFlow 5.2s linear infinite;
   vector-effect: non-scaling-stroke;
 }
 
-.topology-edge.splice-edge {
-  stroke-width: 1.1;
+.topology-control-edge.chain {
+  stroke: #7dd3fc;
+  stroke-opacity: 0.95;
 }
 
-.topology-node {
+.topology-control-edge.dimmed {
+  opacity: 0.22;
+  animation: none;
+}
+
+.topology-flow-base {
+  fill: none;
+  stroke: #38bdf8;
+  stroke-width: 1.6;
+  stroke-opacity: 0.62;
+  vector-effect: non-scaling-stroke;
+}
+
+.topology-flow-pulse {
+  fill: none;
+  stroke: #e0f7ff;
+  stroke-width: 1.8;
+  stroke-dasharray: 3 13;
+  stroke-linecap: round;
+  animation: flowPulse 1.9s linear infinite;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 2px rgba(56, 189, 248, 0.75));
+}
+
+.topology-flow-group {
+  transition: opacity 160ms ease;
+}
+
+.topology-flow-group.in-chain .topology-flow-base {
+  stroke: #7dd3fc;
+  stroke-width: 2.3;
+  stroke-opacity: 1;
+}
+
+.topology-flow-group.in-chain .topology-flow-pulse {
+  stroke: #ffffff;
+  stroke-width: 2.1;
+  animation-duration: 1.35s;
+}
+
+.topology-flow-group.dimmed {
+  opacity: 0.2;
+}
+
+.topology-flow-idle {
+  fill: none;
+  stroke: #2c3f58;
+  stroke-width: 1.25;
+  stroke-opacity: 0.9;
+  vector-effect: non-scaling-stroke;
+  transition: opacity 160ms ease;
+}
+
+.topology-flow-idle.chain {
+  stroke: #7dd3fc;
+  stroke-opacity: 0.75;
+  stroke-width: 1.6;
+}
+
+.topology-flow-idle.dimmed {
+  opacity: 0.25;
+}
+
+.topology-node,
+.lease-card {
   cursor: pointer;
   outline: none;
+  transition: opacity 160ms ease;
 }
 
-.topology-node rect {
-  transition: stroke 140ms ease, fill 140ms ease;
+.node-card,
+.lease-card-bg {
+  transition: stroke 140ms ease, fill 140ms ease, filter 140ms ease;
 }
 
-.topology-node:hover rect {
-  fill: #13203a;
+.topology-node:hover .node-card {
+  stroke: #3d6a91;
 }
 
-.topology-node:focus-visible rect {
+.topology-node:focus-visible .node-card {
   stroke: var(--cyan);
+}
+
+.topology-node.selected .node-card {
+  stroke: #38bdf8;
+  stroke-width: 1.8;
+  filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.45));
+}
+
+.topology-node.in-chain:not(.selected) .node-card {
+  stroke: #2f82ae;
+  stroke-width: 1.4;
+}
+
+.topology-node.dimmed,
+.lease-card.dimmed,
+.topology-overflow-capsule.dimmed {
+  opacity: 0.5;
+}
+
+.lease-card:hover .lease-card-bg {
+  fill: #12243b;
+  stroke: #356b92;
+}
+
+.lease-card:focus-visible .lease-card-bg {
+  stroke: var(--cyan);
+}
+
+.lease-card.selected .lease-card-bg {
+  fill: #102a44;
+  stroke: #38bdf8;
+  stroke-width: 1.7;
+  filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.42));
+}
+
+.lease-card.in-chain:not(.selected) .lease-card-bg {
+  stroke: #2e7ba6;
+  stroke-width: 1.25;
+}
+
+.topology-overflow-capsule {
+  transition: opacity 160ms ease;
+}
+
+.topology-overflow-capsule.in-chain .topology-overflow-bg {
+  stroke: #38bdf8;
+  filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.35));
+}
+
+@keyframes flowPulse {
+  to {
+    stroke-dashoffset: -32;
+  }
+}
+
+@keyframes controlFlow {
+  to {
+    stroke-dashoffset: -16;
+  }
 }
 
 .svg-node-title {
@@ -773,23 +896,98 @@ button {
   letter-spacing: 0.06em;
 }
 
-.svg-splice-label {
-  fill: #a5e3ff;
+.topology-control-kicker {
+  fill: #7dd3fc;
   font-family: var(--mono);
-  font-size: 7.8px;
-  letter-spacing: 0.045em;
+  font-size: 7.4px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.topology-control-sub {
+  fill: #7c98b8;
+  font-family: var(--mono);
+  font-size: 7px;
+  letter-spacing: 0.04em;
+}
+
+.topology-director-sub {
+  fill: #8fb8dd;
+  font-family: var(--mono);
+  font-size: 7.6px;
+  letter-spacing: 0.02em;
+}
+
+.topology-column-label {
+  fill: #a8c2e0;
+  font-family: var(--mono);
+  font-size: 8.3px;
+  font-weight: 650;
+  letter-spacing: 0.07em;
+}
+
+.topology-column-tag {
+  fill: #56718f;
+  font-family: var(--mono);
+  font-size: 6.8px;
+  letter-spacing: 0.05em;
+}
+
+.topology-column-arrow {
+  fill: #3f5d7c;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.topology-lease-subject {
+  fill: #e8f0fb;
+  font-family: var(--mono);
+  font-size: 8.2px;
+  font-weight: 600;
+}
+
+.topology-lease-ttl {
+  fill: #7dd3fc;
+  font-family: var(--mono);
+  font-size: 7.2px;
+  font-weight: 600;
+}
+
+.topology-lease-meta {
+  fill: #7f97b8;
+  font-family: var(--mono);
+  font-size: 6.8px;
+}
+
+.topology-overflow-text {
+  fill: #7dd3fc;
+  font-family: var(--mono);
+  font-size: 6.9px;
+  font-weight: 600;
+}
+
+.topology-endpoint-state {
+  fill: #6d89a8;
+  font-family: var(--mono);
+  font-size: 6.8px;
+  letter-spacing: 0.06em;
+}
+
+.topology-endpoint-state.active {
+  fill: #7dd3fc;
+}
+
+.topology-cell-tag {
+  fill: #6d8fb5;
+  font-family: var(--mono);
+  font-size: 6.6px;
+  letter-spacing: 0.06em;
 }
 
 .node-pulse {
   transform-box: fill-box;
   transform-origin: center;
   animation: nodePulse 2.2s ease-out infinite;
-}
-
-.status-halo {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: nodePulse 2.8s ease-out infinite;
 }
 
 .status-core-pulse {
@@ -1547,17 +1745,10 @@ button {
   color: #fda4af;
 }
 
-.splice-pill {
-  cursor: pointer;
-  outline: none;
-}
-
-.splice-pill.selected rect {
-  filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.45));
-}
-
-.splice-pill:focus-visible rect {
-  stroke: var(--cyan);
+.type-chip.director {
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  color: #bfe9ff;
 }
 
 .palette-trigger {
@@ -1652,7 +1843,7 @@ kbd {
 }
 
 .topology-stage {
-  height: 224px;
+  height: 250px;
   margin: 0 8px 6px;
 }
 
@@ -2936,7 +3127,18 @@ html[lang="zh-CN"] .brand-kicker {
   letter-spacing: 0.12em;
 }
 
-html[lang="zh-CN"] :is(.svg-node-title, .svg-node-sub, .svg-node-micro, .svg-splice-label) {
+html[lang="zh-CN"] :is(
+    .svg-node-title,
+    .svg-node-sub,
+    .svg-node-micro,
+    .topology-control-kicker,
+    .topology-control-sub,
+    .topology-director-sub,
+    .topology-column-label,
+    .topology-column-tag,
+    .topology-endpoint-state,
+    .topology-cell-tag
+  ) {
   letter-spacing: 0;
 }
 
@@ -2971,5 +3173,11 @@ html[lang="zh-CN"] :is(.svg-node-title, .svg-node-sub, .svg-node-micro, .svg-spl
 
   .topbar .topbar-actions {
     gap: 6px;
+  }
+}
+
+@media (max-height: 780px) {
+  .topology-stage {
+    height: 218px;
   }
 }

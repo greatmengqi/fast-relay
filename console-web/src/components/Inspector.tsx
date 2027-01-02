@@ -99,22 +99,31 @@ export function Inspector({
     : selection.kind === "endpoint"
       ? t("common.unrouted")
       : t("common.unknown");
+  const directorHealthy = status.cells.some((cell) => cell.healthy);
   const statusClass =
-    selection.kind === "lease"
-      ? selectedLease
-        ? cellStateClass
+    selection.kind === "director"
+      ? directorHealthy
+        ? "healthy"
         : "unhealthy"
-      : cellStateClass;
+      : selection.kind === "lease"
+        ? selectedLease
+          ? cellStateClass
+          : "unhealthy"
+        : cellStateClass;
   const statusLabel =
-    selection.kind === "lease"
-      ? selectedLease
-        ? selectedCell?.draining
-          ? t("common.draining")
-          : selectedCell && !selectedCell.healthy
-            ? t("common.unhealthy")
-            : t("common.active")
-        : t("common.revoked")
-      : cellStateLabel;
+    selection.kind === "director"
+      ? directorHealthy
+        ? t("inspector.directorOnline")
+        : t("inspector.directorOffline")
+      : selection.kind === "lease"
+        ? selectedLease
+          ? selectedCell?.draining
+            ? t("common.draining")
+            : selectedCell && !selectedCell.healthy
+              ? t("common.unhealthy")
+              : t("common.active")
+          : t("common.revoked")
+        : cellStateLabel;
 
   async function executeDrain(cellIdToDrain: string): Promise<void> {
     const trimmed = deadlineMs.trim();
@@ -165,11 +174,13 @@ export function Inspector({
   }
 
   const title =
-    selection.kind === "cell"
-      ? t("inspector.titleCell")
-      : selection.kind === "endpoint"
-        ? t("inspector.titleEndpoint")
-        : t("inspector.titleLease");
+    selection.kind === "director"
+      ? t("inspector.titleDirector")
+      : selection.kind === "cell"
+        ? t("inspector.titleCell")
+        : selection.kind === "endpoint"
+          ? t("inspector.titleEndpoint")
+          : t("inspector.titleLease");
 
   const revokeFeedbackTarget =
     feedback?.kind === "revoke"
@@ -198,18 +209,30 @@ export function Inspector({
         <div className="inspector-identity">
           <div className="identity-row">
             <span className={`type-chip ${selection.kind}`}>
-              {selection.kind === "cell"
-                ? t("common.cell")
-                : selection.kind === "endpoint"
-                  ? t("common.endpoint")
-                  : t("common.lease")}
+              {selection.kind === "director"
+                ? t("common.director")
+                : selection.kind === "cell"
+                  ? t("common.cell")
+                  : selection.kind === "endpoint"
+                    ? t("common.endpoint")
+                    : t("common.lease")}
             </span>
             <span className={`status-chip ${statusClass}`}>
               <i className="status-dot" />
               {statusLabel}
             </span>
           </div>
-          <div className="identity-name">{selection.id}</div>
+          <div className="identity-name">
+            {selection.kind === "director" ? "DIRECTOR" : selection.id}
+          </div>
+          {selection.kind === "director" && (
+            <div className="identity-sub">
+              {t("inspector.identityDirectorSub", {
+                role: status.role,
+                version: status.version,
+              })}
+            </div>
+          )}
           {selection.kind === "cell" && selectedCell && (
             <div className="identity-sub">
               {t("inspector.identityCellSub", {
@@ -238,6 +261,61 @@ export function Inspector({
             </div>
           )}
         </div>
+
+        {selection.kind === "director" && (
+          <section className="inspector-section">
+            <div className="section-heading">
+              <span>{t("inspector.directorDetails")}</span>
+              <span className="section-meta">
+                {t("topology.controlPlaneTag")}
+              </span>
+            </div>
+            <p className="section-copy">{t("inspector.directorCopy")}</p>
+            <div className="detail-grid">
+              <div className="detail-cell">
+                <span className="detail-label">
+                  {t("inspector.directorHealthyCells")}
+                </span>
+                <span className="detail-value">
+                  {formatCount(status.cells.filter((cell) => cell.healthy).length)}/{formatCount(status.cells.length)}
+                </span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">{t("inspector.directorRoutes")}</span>
+                <span className="detail-value">
+                  {formatCount(status.routes.length)}
+                </span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">{t("inspector.directorLeases")}</span>
+                <span className="detail-value">
+                  {formatCount(status.leases?.length ?? status.active_leases)}
+                </span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">{t("inspector.directorVersion")}</span>
+                <span className="detail-value small">{status.version}</span>
+              </div>
+            </div>
+            <div className="endpoint-listing">
+              <span className="detail-label">
+                {t("inspector.directorCellsList")}
+              </span>
+              <div className="tag-row">
+                {status.cells.length === 0 && (
+                  <span className="muted-text">{t("inspector.directorNoCells")}</span>
+                )}
+                {[...status.cells]
+                  .sort((a, b) => a.cell_id.localeCompare(b.cell_id))
+                  .map((cell) => (
+                    <span className="tag-chip" key={cell.cell_id}>
+                      {cell.cell_id}
+                    </span>
+                  ))}
+              </div>
+            </div>
+          </section>
+        )}
 
         {selection.kind === "cell" && selectedCell && (
           <>

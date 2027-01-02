@@ -1,4 +1,5 @@
 export type Selection =
+  | { kind: "director"; id: string }
   | { kind: "cell"; id: string }
   | { kind: "endpoint"; id: string }
   | { kind: "lease"; id: string };
