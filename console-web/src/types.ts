@@ -14,3 +14,6 @@ export interface CellMetricView {
   controls: number;
   splicesCreatedTotal: number;
 }
+
+export type CollapsiblePanel = "topology" | "cells" | "routes" | "leases" | "workbench";
+export type CollapsedPanels = Record<CollapsiblePanel, boolean>;

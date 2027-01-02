@@ -103,22 +103,22 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
               onValueChange={setQuery}
               autoFocus
               placeholder={t("palette.placeholder")}
-              className="palette-input flex-1 border-0 bg-transparent font-mono text-[12px] text-[#eef5ff] outline-none placeholder:text-[#4f647f]"
+              className="palette-input flex-1 border-0 bg-transparent font-mono text-[14.5px] text-[#eef5ff] outline-none placeholder:text-[#4f647f]"
             />
             <LanguageToggle compact />
-            <kbd className="rounded border border-[#26445f] bg-[#0c1a2a] px-1.5 py-0.5 font-mono text-[8px] text-[#7dd3fc]">
+            <kbd className="rounded border border-[#26445f] bg-[#0c1a2a] px-1.5 py-0.5 font-mono text-[12px] text-[#7dd3fc]">
               ESC
             </kbd>
           </div>
           <Command.List className="palette-results max-h-[430px] flex-1 overflow-y-auto p-1.5">
-            <Command.Empty className="dense-empty flex items-center justify-center px-2 py-6 font-mono text-[9px] tracking-[0.08em] text-[#566780]">
+            <Command.Empty className="dense-empty flex items-center justify-center px-2 py-6 font-mono text-[12px] tracking-[0.08em] text-[#566780]">
               {t("palette.empty")}
             </Command.Empty>
             {grouped.map((group) => (
               <Command.Group
                 key={group.kind}
                 heading={
-                  <span className="flex items-center gap-1.5 px-2 pb-1 pt-2 font-mono text-[8px] font-semibold uppercase tracking-[0.16em] text-[#5f7692]">
+                  <span className="flex items-center gap-1.5 px-2 pb-1 pt-2 font-mono text-[12px] font-semibold uppercase tracking-[0.16em] text-[#5f7692]">
                     <Gauge className="h-2.5 w-2.5" />
                     {t(group.headingKey)}
                     <span className="text-[#3c5068]">· {group.items.length}</span>
@@ -146,14 +146,14 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
                       <KindIcon kind={entry.kind} />
                     </span>
                     <span className="palette-copy flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="palette-label truncate font-mono text-[10.5px] font-medium text-[#e7eefb]">
+                      <span className="palette-label truncate font-mono text-[14px] font-medium text-[#e7eefb]">
                         {entry.label}
                       </span>
-                      <span className="palette-meta truncate font-mono text-[8.5px] text-[#7d8da6]">
+                      <span className="palette-meta truncate font-mono text-[13px] text-[#7d8da6]">
                         {entry.meta}
                       </span>
                     </span>
-                    <span className="palette-kind rounded border border-[#22364f] bg-[#0a1320] px-1.5 py-0.5 font-mono text-[7.5px] font-semibold tracking-[0.1em] text-[#7d8da6]">
+                    <span className="palette-kind rounded border border-[#22364f] bg-[#0a1320] px-1.5 py-0.5 font-mono text-[11px] font-semibold tracking-[0.1em] text-[#7d8da6]">
                       {kindLabel(entry.kind)}
                     </span>
                     <CornerDownLeft className="h-3 w-3 shrink-0 text-[#3c5068] group-data-[selected=true]:text-[#7dd3fc]" />
@@ -162,7 +162,7 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
               </Command.Group>
             ))}
           </Command.List>
-          <div className="palette-footer flex items-center gap-3 border-t border-[#1c2a3d] bg-[#080f19] px-3 py-2 font-mono text-[8px] text-[#5f7692]">
+          <div className="palette-footer flex items-center gap-3 border-t border-[#1c2a3d] bg-[#080f19] px-3 py-2 font-mono text-[12px] text-[#5f7692]">
             <span className="inline-flex items-center gap-1">
               <kbd>↑</kbd>
               <kbd>↓</kbd> {t("palette.navigate")}

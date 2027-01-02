@@ -6,6 +6,7 @@ import {
   Ban,
   Boxes,
   ChevronDown,
+  ChevronUp,
   Command,
   Gauge,
   KeyRound,
@@ -58,10 +59,44 @@ import {
   type MetricSample,
   type PrometheusRow,
 } from "./metrics";
-import type { CellMetricView, LowerTab, Selection, TablePanel } from "./types";
+import type {
+  CellMetricView,
+  CollapsedPanels,
+  CollapsiblePanel,
+  LowerTab,
+  Selection,
+  TablePanel,
+} from "./types";
 
 const API_LOG_LIMIT = 120;
 const EVENT_LIMIT = 240;
+const COLLAPSED_STORAGE_KEY = "fast-relay.console.collapsedPanels.v1";
+const DEFAULT_COLLAPSED_PANELS: CollapsedPanels = {
+  topology: false,
+  cells: false,
+  routes: false,
+  leases: false,
+  workbench: false,
+};
+
+function loadCollapsedPanels(): CollapsedPanels {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    if (!raw) {
+      return { ...DEFAULT_COLLAPSED_PANELS };
+    }
+    const parsed = JSON.parse(raw) as Partial<Record<CollapsiblePanel, unknown>>;
+    const next = { ...DEFAULT_COLLAPSED_PANELS };
+    for (const key of Object.keys(next) as CollapsiblePanel[]) {
+      if (typeof parsed[key] === "boolean") {
+        next[key] = parsed[key];
+      }
+    }
+    return next;
+  } catch {
+    return { ...DEFAULT_COLLAPSED_PANELS };
+  }
+}
 
 function loadInitialBaseUrl(): string {
   const session = loadStoredSession();
@@ -128,6 +163,7 @@ export default function App() {
     leases: "",
   });
   const [activePanel, setActivePanel] = useState<TablePanel>("cells");
+  const [collapsedPanels, setCollapsedPanels] = useState<CollapsedPanels>(loadCollapsedPanels);
   const [lowerTab, setLowerTab] = useState<LowerTab>("events");
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -142,6 +178,18 @@ export default function App() {
   const pushEvent = useCallback((draft: EventDraft) => {
     const event: LiveEvent = { id: eventIdRef.current++, ...draft };
     setEvents((current) => [event, ...current].slice(0, EVENT_LIMIT));
+  }, []);
+
+  const togglePanelCollapsed = useCallback((panel: CollapsiblePanel) => {
+    setCollapsedPanels((current) => {
+      const next = { ...current, [panel]: !current[panel] };
+      try {
+        localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Persisting panel layout is best-effort only.
+      }
+      return next;
+    });
   }, []);
 
   const client = useMemo(() => {
@@ -1058,7 +1106,7 @@ export default function App() {
                       key={environment.id}
                       type="button"
                       onClick={() => handleSelectBaseUrl(environment.baseUrl)}
-                      className={`rounded-md border px-2 py-1 font-mono text-[8px] tracking-[0.06em] transition-colors ${
+                      className={`rounded-md border px-2 py-1 font-mono text-[12px] tracking-[0.06em] transition-colors ${
                         environment.baseUrl === baseUrl
                           ? "border-[#2c5d82] bg-[#10243a] text-[#7dd3fc]"
                           : "border-[#1e3148] bg-[#0a1320] text-[#7d8da6] hover:border-[#2a4664] hover:text-[#bfe0ff]"
@@ -1158,7 +1206,7 @@ export default function App() {
               <circle cx="20" cy="20" r="3" fill="#34d399" className="status-core-pulse" />
             </svg>
           </div>
-          <div>
+          <div className="brand-copy">
             <div className="brand-kicker">{t("login.kicker")}</div>
             <div className="brand-title">{t("login.title")}</div>
           </div>
@@ -1318,7 +1366,11 @@ export default function App() {
             </div>
           </section>
 
-          <section className="panel topology-panel">
+          <section
+            className={`panel topology-panel ${
+              collapsedPanels.topology ? "is-collapsed" : ""
+            }`}
+          >
             <div className="panel-header compact">
               <div>
                 <div className="micro-label accent-cyan">{t("topology.realTimeFabric")}</div>
@@ -1348,19 +1400,37 @@ export default function App() {
                     : t("topology.live", { seconds: pollSeconds })}
                   {lastSync ? ` · ${formatClock(lastSync)}` : ""}
                 </span>
+                <button
+                  type="button"
+                  className="collapse-button"
+                  aria-expanded={!collapsedPanels.topology}
+                  aria-label={t(
+                    collapsedPanels.topology ? "panel.expandAria" : "panel.collapseAria",
+                    { name: t("topology.title") },
+                  )}
+                  title={t(collapsedPanels.topology ? "panel.expand" : "panel.collapse")}
+                  onClick={() => togglePanelCollapsed("topology")}
+                >
+                  {collapsedPanels.topology ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  )}
+                </button>
               </div>
             </div>
-            {status ? (
-              <Topology
-                status={status}
-                selected={selected}
-                onSelect={setSelected}
-                nowUnixMs={nowUnixMs}
-                cellMetrics={cellMetrics}
-              />
-            ) : (
-              <div className="topology-empty">{t("topology.loading")}</div>
-            )}
+            {!collapsedPanels.topology &&
+              (status ? (
+                <Topology
+                  status={status}
+                  selected={selected}
+                  onSelect={setSelected}
+                  nowUnixMs={nowUnixMs}
+                  cellMetrics={cellMetrics}
+                />
+              ) : (
+                <div className="topology-empty">{t("topology.loading")}</div>
+              ))}
           </section>
 
           <DetailTables
@@ -1376,6 +1446,8 @@ export default function App() {
             selected={selected}
             cellMetrics={cellMetrics}
             activePanel={activePanel}
+            collapsedPanels={collapsedPanels}
+            onToggleCollapsed={togglePanelCollapsed}
             filters={filters}
             onFilterChange={(panel, value) =>
               setFilters((current) => ({ ...current, [panel]: value }))
@@ -1389,6 +1461,8 @@ export default function App() {
           />
 
           <Workbench
+            collapsed={collapsedPanels.workbench}
+            onToggleCollapsed={() => togglePanelCollapsed("workbench")}
             tab={lowerTab}
             onTabChange={setLowerTab}
             events={events}

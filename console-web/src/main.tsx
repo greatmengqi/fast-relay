@@ -43,7 +43,7 @@ createRoot(container).render(
                 color: "#a7f3d0",
                 fontFamily:
                   '"JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace',
-                fontSize: "10px",
+                fontSize: "13.5px",
                 boxShadow: "0 16px 40px rgba(0, 0, 0, 0.5)",
               },
             }}

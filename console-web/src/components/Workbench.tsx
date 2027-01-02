@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Activity, LineChart, TerminalSquare } from "lucide-react";
+import { Activity, ChevronDown, ChevronUp, LineChart, TerminalSquare } from "lucide-react";
 import type { ApiCall } from "../api";
 import type { LiveEvent } from "../events";
 import { formatAge, formatBytesRate, formatCompact, formatCount, formatEventTime } from "../format";
@@ -18,6 +18,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 import { cn } from "../lib/utils";
 
 interface WorkbenchProps {
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
   tab: LowerTab;
   onTabChange: (tab: LowerTab) => void;
   events: LiveEvent[];
@@ -39,6 +41,8 @@ const METRIC_VIEWS: Array<[MetricsView, MessageKey]> = [
 ];
 
 export function Workbench({
+  collapsed,
+  onToggleCollapsed,
   tab,
   onTabChange,
   events,
@@ -110,7 +114,7 @@ export function Workbench({
     <Tabs
       value={tab}
       onValueChange={(value) => onTabChange(value as LowerTab)}
-      className="panel workbench-panel"
+      className={cn("panel workbench-panel", collapsed && "is-collapsed")}
     >
       <div className="workbench-tabs">
         <TabsList className="tab-buttons">
@@ -195,8 +199,26 @@ export function Workbench({
             </>
           )}
         </div>
+        <button
+          type="button"
+          className="collapse-button"
+          aria-expanded={!collapsed}
+          aria-label={t(collapsed ? "panel.expandAria" : "panel.collapseAria", {
+            name: t("workbench.tabEvents"),
+          })}
+          title={t(collapsed ? "panel.expand" : "panel.collapse")}
+          onClick={onToggleCollapsed}
+        >
+          {collapsed ? (
+            <ChevronDown className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronUp className="h-3.5 w-3.5" />
+          )}
+        </button>
       </div>
 
+      {!collapsed && (
+        <>
       <TabsContent value="events" className="workbench-body">
         <div className="event-feed" aria-label={t("workbench.eventFeedAria")}>
           {filteredEvents.length === 0 && (
@@ -386,6 +408,8 @@ export function Workbench({
           </div>
         </div>
       </TabsContent>
+        </>
+      )}
     </Tabs>
   );
 }

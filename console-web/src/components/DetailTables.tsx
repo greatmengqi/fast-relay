@@ -1,3 +1,4 @@
+import { ChevronDown, ChevronUp } from "lucide-react";
 import type { CellView, LeaseView, RouteView } from "../generated";
 import { formatBytesRate, formatClock, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type I18nContextValue } from "../i18n";
@@ -17,6 +18,8 @@ interface DetailTablesProps {
   selected: Selection | null;
   cellMetrics?: Record<string, CellMetricView>;
   activePanel: TablePanel;
+  collapsedPanels: Record<TablePanel, boolean>;
+  onToggleCollapsed: (panel: TablePanel) => void;
   filters: Record<TablePanel, string>;
   onFilterChange: (panel: TablePanel, value: string) => void;
   onActivatePanel: (panel: TablePanel) => void;
@@ -58,6 +61,8 @@ export function DetailTables({
   selected,
   cellMetrics,
   activePanel,
+  collapsedPanels,
+  onToggleCollapsed,
   filters,
   onFilterChange,
   onActivatePanel,
@@ -71,8 +76,51 @@ export function DetailTables({
   const hasEstimatedLease = leases.some(
     (lease) => leaseLinkInfo(lease, allCells, allRoutes).estimated,
   );
+  const panelLabels: Record<TablePanel, string> = {
+    cells: t("detail.cells"),
+    routes: t("detail.routes"),
+    leases: t("detail.activeLeases"),
+  };
+  const panelCounts: Record<TablePanel, string> = {
+    cells: `${cells.length}/${totalCells}`,
+    routes: `${routes.length}/${totalRoutes}`,
+    leases: `${leases.length}/${totalLeases}`,
+  };
+  const collapsedList = (["cells", "routes", "leases"] as TablePanel[]).filter(
+    (panel) => collapsedPanels[panel],
+  );
+  const expandedCount = 3 - collapsedList.length;
   return (
-    <section className="dense-grid" aria-label={t("detail.aria")}>
+    <>
+      {collapsedList.length > 0 && (
+        <div className="dense-collapsed-bar" role="group" aria-label={t("panel.collapsedBar")}>
+          {collapsedList.map((panel) => (
+            <button
+              key={panel}
+              type="button"
+              className={`collapsed-panel-chip ${activePanel === panel ? "active-chip" : ""}`}
+              aria-expanded={false}
+              aria-label={t("panel.expandAria", { name: panelLabels[panel] })}
+              title={t("panel.expand")}
+              onClick={() => {
+                onActivatePanel(panel);
+                onToggleCollapsed(panel);
+              }}
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+              <span>{panelLabels[panel]}</span>
+              <span className="dense-count">{panelCounts[panel]}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {expandedCount > 0 && (
+        <section
+          className="dense-grid"
+          style={{ gridTemplateColumns: `repeat(${expandedCount}, minmax(0, 1fr))` }}
+          aria-label={t("detail.aria")}
+        >
+      {!collapsedPanels.cells && (
       <div className={`dense-panel ${activePanel === "cells" ? "active-panel" : ""}`}>
         <div className="dense-head">
           <div className="dense-title">
@@ -81,7 +129,8 @@ export function DetailTables({
               {cells.length}/{totalCells}
             </span>
           </div>
-          <label className="dense-filter-wrap">
+          <div className="dense-head-actions">
+<label className="dense-filter-wrap">
             <span>/</span>
             <input
               id="filter-cells"
@@ -93,6 +142,21 @@ export function DetailTables({
               onChange={(event) => onFilterChange("cells", event.target.value)}
             />
           </label>
+
+            <button
+              type="button"
+              className="collapse-button"
+              aria-expanded={true}
+              aria-label={t("panel.collapseAria", { name: panelLabels["cells"] })}
+              title={t("panel.collapse")}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleCollapsed("cells");
+              }}
+            >
+              <ChevronUp className="h-3 w-3" />
+            </button>
+            </div>
         </div>
         <div className="dense-columns cells-row">
           <span>{t("detail.colCellState")}</span>
@@ -197,6 +261,8 @@ export function DetailTables({
         </div>
       </div>
 
+      )}
+      {!collapsedPanels.routes && (
       <div className={`dense-panel ${activePanel === "routes" ? "active-panel" : ""}`}>
         <div className="dense-head">
           <div className="dense-title">
@@ -205,7 +271,8 @@ export function DetailTables({
               {routes.length}/{totalRoutes}
             </span>
           </div>
-          <label className="dense-filter-wrap">
+          <div className="dense-head-actions">
+<label className="dense-filter-wrap">
             <span>/</span>
             <input
               id="filter-routes"
@@ -217,6 +284,21 @@ export function DetailTables({
               onChange={(event) => onFilterChange("routes", event.target.value)}
             />
           </label>
+
+            <button
+              type="button"
+              className="collapse-button"
+              aria-expanded={true}
+              aria-label={t("panel.collapseAria", { name: panelLabels["routes"] })}
+              title={t("panel.collapse")}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleCollapsed("routes");
+              }}
+            >
+              <ChevronUp className="h-3 w-3" />
+            </button>
+            </div>
         </div>
         <div className="dense-columns routes-row">
           <span>{t("detail.colEndpoint")}</span>
@@ -267,6 +349,8 @@ export function DetailTables({
         </div>
       </div>
 
+      )}
+      {!collapsedPanels.leases && (
       <div className={`dense-panel ${activePanel === "leases" ? "active-panel" : ""}`}>
         <div className="dense-head">
           <div className="dense-title">
@@ -275,7 +359,8 @@ export function DetailTables({
               {leases.length}/{totalLeases}
             </span>
           </div>
-          <label className="dense-filter-wrap">
+          <div className="dense-head-actions">
+<label className="dense-filter-wrap">
             <span>/</span>
             <input
               id="filter-leases"
@@ -287,6 +372,21 @@ export function DetailTables({
               onChange={(event) => onFilterChange("leases", event.target.value)}
             />
           </label>
+
+            <button
+              type="button"
+              className="collapse-button"
+              aria-expanded={true}
+              aria-label={t("panel.collapseAria", { name: panelLabels["leases"] })}
+              title={t("panel.collapse")}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleCollapsed("leases");
+              }}
+            >
+              <ChevronUp className="h-3 w-3" />
+            </button>
+            </div>
         </div>
         <div className="dense-columns leases-row">
           <span>{t("detail.colLeaseRoute")}</span>
@@ -336,28 +436,33 @@ export function DetailTables({
                     })}
                   </span>
                 </div>
-                <button
-                  className="inline-action rose"
-                  aria-label={t("detail.revokeLeaseAria", { id: lease.lease_id })}
-                  onClick={(event) => {
-                    onActivatePanel("leases");
-                    stopAndRun(event, () => onRevokeLease(lease.lease_id));
-                  }}
-                >
-                  {t("detail.revoke")}
-                </button>
-                <span
-                  className={`lease-row-state ${linkClass}`}
-                  title={link.estimated ? t("detail.leaseEstimateNote") : linkLabel}
-                >
-                  <i className={`status-dot ${link.active ? "healthy" : "inactive"}`} />
-                  {linkLabel}
-                </span>
+                <div className="lease-action-col">
+                  <button
+                    className="inline-action rose"
+                    aria-label={t("detail.revokeLeaseAria", { id: lease.lease_id })}
+                    onClick={(event) => {
+                      onActivatePanel("leases");
+                      stopAndRun(event, () => onRevokeLease(lease.lease_id));
+                    }}
+                  >
+                    {t("detail.revoke")}
+                  </button>
+                  <span
+                    className={`lease-row-state ${linkClass}`}
+                    title={link.estimated ? t("detail.leaseEstimateNote") : linkLabel}
+                  >
+                    <i className={`status-dot ${link.active ? "healthy" : "inactive"}`} />
+                    <span className="lease-row-state-label">{linkLabel}</span>
+                  </span>
+                </div>
               </div>
             );
           })}
         </div>
       </div>
-    </section>
+      )}
+        </section>
+      )}
+    </>
   );
 }

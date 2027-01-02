@@ -72,32 +72,32 @@ export function ConnectionDialog({
         <DialogHeader>
           <div className="flex items-center gap-2">
             <Server className="h-4 w-4 text-[#38bdf8]" />
-            <DialogTitle className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-[#bfe0ff]">
+            <DialogTitle className="font-mono text-[15px] font-semibold uppercase tracking-[0.16em] text-[#bfe0ff]">
               {t("connection.title")}
             </DialogTitle>
           </div>
-          <DialogDescription className="font-mono text-[9px] leading-relaxed tracking-[0.04em] text-[#7d8da6]">
+          <DialogDescription className="font-mono text-[12px] leading-relaxed tracking-[0.04em] text-[#7d8da6]">
             {t("connection.description")}
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 px-5 py-4">
           <div className="rounded-lg border border-[#1c2a3d] bg-[#070d16] px-3 py-2.5">
-            <div className="font-mono text-[8px] uppercase tracking-[0.14em] text-[#5f7692]">
+            <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-[#5f7692]">
               {t("connection.currentLink")}
             </div>
-            <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] text-[#d7e6f8]">
+            <div className="mt-1 flex items-center gap-2 font-mono text-[14px] text-[#d7e6f8]">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
               {describeBaseUrl(currentBaseUrl, t("common.sameOrigin"))}
             </div>
           </div>
 
           <div className="space-y-2">
-            <div className="font-mono text-[8px] uppercase tracking-[0.14em] text-[#5f7692]">
+            <div className="font-mono text-[12px] uppercase tracking-[0.14em] text-[#5f7692]">
               {t("connection.savedEnvironments")}
             </div>
             {environments.length === 0 && (
-              <div className="rounded-lg border border-dashed border-[#1f3148] px-3 py-4 text-center font-mono text-[9px] text-[#566780]">
+              <div className="rounded-lg border border-dashed border-[#1f3148] px-3 py-4 text-center font-mono text-[12px] text-[#566780]">
                 {t("connection.empty")}
               </div>
             )}
@@ -122,15 +122,15 @@ export function ConnectionDialog({
                       )}
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate font-mono text-[10px] font-medium text-[#e7eefb]">
+                      <div className="truncate font-mono text-[13.5px] font-medium text-[#e7eefb]">
                         {displayName}
                       </div>
-                      <div className="truncate font-mono text-[8.5px] text-[#7d8da6]">
+                      <div className="truncate font-mono text-[13px] text-[#7d8da6]">
                         {describeBaseUrl(environment.baseUrl, t("common.sameOrigin"))}
                       </div>
                     </div>
                     {active ? (
-                      <span className="inline-flex items-center gap-1 rounded border border-emerald-400/35 bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[7.5px] font-semibold uppercase tracking-[0.08em] text-emerald-300">
+                      <span className="inline-flex items-center gap-1 rounded border border-emerald-400/35 bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-emerald-300">
                         <Check className="h-2.5 w-2.5" /> {t("connection.active")}
                       </span>
                     ) : (
@@ -161,7 +161,7 @@ export function ConnectionDialog({
           </div>
 
           <div className="rounded-lg border border-[#1c2a3d] bg-[#0a1320] p-3">
-            <div className="mb-2 font-mono text-[8px] uppercase tracking-[0.14em] text-[#5f7692]">
+            <div className="mb-2 font-mono text-[12px] uppercase tracking-[0.14em] text-[#5f7692]">
               {t("connection.addEnvironment")}
             </div>
             <div className="grid grid-cols-[1fr_1.5fr_auto] gap-2">
@@ -182,7 +182,7 @@ export function ConnectionDialog({
               </Button>
             </div>
             {error && (
-              <div className="mt-2 font-mono text-[9px] text-rose-300">{error}</div>
+              <div className="mt-2 font-mono text-[12px] text-rose-300">{error}</div>
             )}
           </div>
         </div>

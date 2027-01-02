@@ -20,12 +20,12 @@ const VIEW_W = 1320;
 const DIR_W = 360;
 const DIR_H = 56;
 const DIR_X = (VIEW_W - DIR_W) / 2;
-const DIR_Y = 36;
+const DIR_Y = 28;
 const DIR_CX = VIEW_W / 2;
 
 const CLUSTER_PAD_X = 32;
-const CLUSTER_PAD_BOTTOM = 36;
-const CLUSTER_GAP_Y = 82;
+const CLUSTER_PAD_BOTTOM = 24;
+const CLUSTER_GAP_Y = 52;
 const CLUSTER_TOP = DIR_Y + DIR_H + CLUSTER_GAP_Y;
 const CLUSTER_CARD_H = 112;
 const CLUSTER_GAP_X = 112;
@@ -34,29 +34,29 @@ const CLUSTER_ROW_GAP = 28;
 const CLUSTER_CARD_W_2 = 480;
 const CLUSTER_MIN_H = CLUSTER_TOP + CLUSTER_CARD_H + CLUSTER_PAD_BOTTOM;
 
-const FLOW_TOP_TAG_Y = 36;
-const FLOW_HEAD_Y = 66;
-const FLOW_HEAD_SUB_Y = 82;
-const FLOW_DATA_TOP = 102;
-const FLOW_BOTTOM = 38;
+const FLOW_TOP_TAG_Y = 24;
+const FLOW_HEAD_Y = 48;
+const FLOW_HEAD_SUB_Y = 64;
+const FLOW_DATA_TOP = 80;
+const FLOW_BOTTOM = 48;
 
 const FLOW_LEFT_X = 48;
 const FLOW_LEFT_W = 372;
-const FLOW_CELL_X = 540;
-const FLOW_CELL_W = 240;
-const FLOW_CELL_H = 86;
+const FLOW_CELL_X = 520;
+const FLOW_CELL_W = 280;
+const FLOW_CELL_H = 82;
 const FLOW_MIN_H = FLOW_DATA_TOP + FLOW_CELL_H + FLOW_BOTTOM;
 const FLOW_RIGHT_X = 900;
 const FLOW_RIGHT_W = 372;
-const FLOW_END_H = 34;
-const FLOW_END_GAP = 9;
-const FLOW_CLIENT_H = 42;
-const FLOW_CLIENT_GAP = 10;
-const FLOW_ENDPOINT_GROUP_GAP = 14;
+const FLOW_END_H = 32;
+const FLOW_END_GAP = 7;
+const FLOW_CLIENT_H = 36;
+const FLOW_CLIENT_GAP = 6;
+const FLOW_ENDPOINT_GROUP_GAP = 10;
 const FLOW_MAX_VISIBLE_PER_ENDPOINT = 3;
-const FLOW_OVERFLOW_H = 22;
-const FLOW_OVERFLOW_GAP = 8;
-const FLOW_BLOCK_GAP = 34;
+const FLOW_OVERFLOW_H = 20;
+const FLOW_OVERFLOW_GAP = 6;
+const FLOW_BLOCK_GAP = 22;
 
 type NodeStatus = "healthy" | "draining" | "unhealthy";
 
@@ -364,7 +364,7 @@ function ClusterTopology({
         const badgeText = t(CELL_BADGE_KEYS[statusKind]);
         const metric = cellMetrics?.[cell.cell_id];
         const linkText = t("topology.openConnections");
-        const linkFont = 7.8;
+        const linkFont = 13.5;
         const linkW = estimateTextWidth(linkText, linkFont) + 8;
         const linkX = item.x + item.w - 20 - linkW;
         const sep = item.w >= 420 ? "  ·  " : " · ";
@@ -1104,14 +1104,14 @@ function ClientConnections({
                   />
                   <text
                     x={card.x + 32}
-                    y={card.y + 16}
+                    y={card.y + 14}
                     className={`topology-lease-subject ${card.active ? "" : "stale"}`}
                   >
                     {subject}
                   </text>
                   <text
                     x={card.x + card.w - 18}
-                    y={card.y + 16}
+                    y={card.y + 14}
                     textAnchor="end"
                     className={`topology-lease-ttl ${card.active ? "" : "stale"}`}
                   >
@@ -1119,14 +1119,14 @@ function ClientConnections({
                   </text>
                   <text
                     x={card.x + 32}
-                    y={card.y + 30.5}
+                    y={card.y + 27.5}
                     className={`topology-lease-meta ${card.active ? "" : "stale"}`}
                   >
                     {meta}
                   </text>
                   <text
                     x={card.x + card.w - 18}
-                    y={card.y + 30.5}
+                    y={card.y + 27.5}
                     textAnchor="end"
                     className={`topology-lease-state ${card.active ? "active" : "stale"}`}
                   >
@@ -1183,7 +1183,7 @@ function ClientConnections({
                   />
                   <text
                     x={group.x + group.w / 2}
-                    y={group.y + 14.5}
+                    y={group.y + 13.5}
                     textAnchor="middle"
                     className={`topology-overflow-text ${group.active ? "" : "stale"}`}
                   >
