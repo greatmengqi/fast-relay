@@ -535,7 +535,7 @@ export default function App() {
     () =>
       (status?.cells ?? []).filter((cell) =>
         matchesFilter(
-          `${cell.cell_id} ${cell.advertise_url} ${cell.internal_url} ${cell.endpoints.join(" ")} ${cell.healthy ? "healthy 健康" : "unhealthy 异常"} ${cell.draining ? "draining 排空" : ""} epoch 代次 ${cell.epoch}`,
+          `${cell.cell_id} ${cell.advertise_url} ${cell.internal_url} ${cell.endpoints.join(" ")} ${cell.healthy ? "healthy 健康" : "unhealthy 异常"} ${cell.draining ? "draining Drain 排空" : ""} epoch Epoch ${cell.epoch} endpoint Endpoint`,
           filters.cells,
         ),
       ),
@@ -545,7 +545,7 @@ export default function App() {
     () =>
       (status?.routes ?? []).filter((route) =>
         matchesFilter(
-          `${route.endpoint_id} ${route.cell_id} epoch 代次 ${route.epoch} route 路由`,
+          `${route.endpoint_id} ${route.cell_id} epoch Epoch ${route.epoch} route Route 路由`,
           filters.routes,
         ),
       ),
@@ -555,7 +555,7 @@ export default function App() {
     () =>
       (status?.leases ?? []).filter((lease) =>
         matchesFilter(
-          `${lease.lease_id} ${lease.endpoint_id} ${lease.subject} ${lease.cell_id} epoch 代次 ${lease.epoch} lease 租约`,
+          `${lease.lease_id} ${lease.endpoint_id} ${lease.subject} ${lease.cell_id} epoch Epoch ${lease.epoch} lease Lease 租约 endpoint Endpoint`,
           filters.leases,
         ),
       ),
