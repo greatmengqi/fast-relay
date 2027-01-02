@@ -1,0 +1,6 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fast-relay-config
+data:
+  FAST_RELAY_CORS_ORIGINS: "fast-relay-console://app,http://localhost:30080,http://127.0.0.1:30080,http://localhost:30800,http://127.0.0.1:30800"

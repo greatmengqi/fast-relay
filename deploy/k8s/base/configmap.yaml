@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fast-relay-config
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/part-of: fast-relay
+data:
+  FAST_RELAY_LOG_FORMAT: "json"
+  FAST_RELAY_CELL_TIMEOUT_MS: "10000"
+  FAST_RELAY_HEARTBEAT_INTERVAL_MS: "500"
+  FAST_RELAY_DRAIN_DEFAULT_GRACE_MS: "15000"
+  FAST_RELAY_SHUTDOWN_GRACE_MS: "10000"
+  FAST_RELAY_MAX_SPLICES_PER_ENDPOINT: "64"
+  FAST_RELAY_CORS_ORIGINS: "fast-relay-console://app"
+  # Console Web reverse-proxy target; override with a patch or a ConfigMap overlay.
+  DIRECTOR_UPSTREAM: "http://fast-relay-director:8080"
+  # Cell preStop drain hook timing. The hook marks the Cell draining, waits for the
+  # Director to move active Hosts, then lets Kubernetes send SIGTERM.
+  CELL_DRAIN_GRACE_MS: "15000"
+  CELL_DRAIN_WAIT_SECONDS: "12"

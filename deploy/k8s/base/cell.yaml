@@ -1,0 +1,195 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: fast-relay-cell-headless
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: cell
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: cell
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cell
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: cell
+spec:
+  serviceName: fast-relay-cell-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  revisionHistoryLimit: 5
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-relay
+      app.kubernetes.io/instance: fast-relay
+      app.kubernetes.io/component: cell
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fast-relay
+        app.kubernetes.io/instance: fast-relay
+        app.kubernetes.io/component: cell
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cell
+          image: fast-relay:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              ordinal="${POD_NAME##*-}"
+              export FAST_RELAY_CELL_ID="${CELL_ID}"
+              export FAST_RELAY_INTERNAL_URL="http://${POD_NAME}.fast-relay-cell-headless.${POD_NAMESPACE}.svc.cluster.local:8080"
+              if [ -n "${CELL_ADVERTISE_HOST:-}" ]; then
+                port=$(( ${CELL_ADVERTISE_PORT_BASE:-30201} + ordinal ))
+                export FAST_RELAY_ADVERTISE_URL="ws://${CELL_ADVERTISE_HOST}:${port}"
+              elif [ -z "${FAST_RELAY_ADVERTISE_URL:-}" ]; then
+                export FAST_RELAY_ADVERTISE_URL="ws://${POD_NAME}.fast-relay-cell-headless.${POD_NAMESPACE}.svc.cluster.local:8080"
+              fi
+              exec /usr/local/bin/fast-relay serve
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: fast-relay-config
+          env:
+            - name: FAST_RELAY_ROLE
+              value: cell
+            - name: FAST_RELAY_LISTEN_ADDR
+              value: 0.0.0.0:8080
+            - name: FAST_RELAY_DATA_DIR
+              value: /var/lib/fast-relay
+            - name: FAST_RELAY_DIRECTOR_URL
+              value: http://fast-relay-director:8080
+            - name: FAST_RELAY_INTERNAL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: fast-relay-secrets
+                  key: internal-secret
+            - name: ADMIN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: fast-relay-secrets
+                  key: admin-secret
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CELL_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CELL_ADVERTISE_PORT_BASE
+              value: "30201"
+            - name: CELL_DRAIN_GRACE_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: fast-relay-config
+                  key: CELL_DRAIN_GRACE_MS
+            - name: CELL_DRAIN_WAIT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: fast-relay-config
+                  key: CELL_DRAIN_WAIT_SECONDS
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -ec
+                  - |
+                    curl -fsS --max-time 5 -X POST \
+                      -H "Content-Type: application/json" \
+                      -H "x-fast-relay-admin-secret: ${ADMIN_SECRET}" \
+                      -d "{\"grace_ms\": ${CELL_DRAIN_GRACE_MS:-15000}}" \
+                      "http://fast-relay-director:8080/v1/admin/cells/${CELL_ID}/drain" >/dev/null || true
+                    sleep "${CELL_DRAIN_WAIT_SECONDS:-12}"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /var/lib/fast-relay
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fast-relay-cell
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: cell
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-relay
+      app.kubernetes.io/instance: fast-relay
+      app.kubernetes.io/component: cell

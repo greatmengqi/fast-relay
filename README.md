@@ -239,6 +239,10 @@ flowchart LR
 Directors hold no state of their own. Run as many as you like behind a load
 balancer; they must share the database, the signing key and the internal secret.
 
+Kubernetes manifests (PostgreSQL 16 + 2 stateless Directors + 3 drained Cells +
+Console Web, with Kustomize base/dev/demo overlays and a production checklist)
+live in [deploy/k8s/README.md](./deploy/k8s/README.md).
+
 ```sh
 fast-relay keygen signing-key --out /etc/fast-relay/signing-key.pem
 

@@ -1,0 +1,183 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: fast-relay-director
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: director
+spec:
+  selector:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: director
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: director
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: director
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-relay
+      app.kubernetes.io/instance: fast-relay
+      app.kubernetes.io/component: director
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fast-relay
+        app.kubernetes.io/instance: fast-relay
+        app.kubernetes.io/component: director
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - until pg_isready -h fast-relay-postgres -p 5432 -U relay -d fast_relay; do sleep 1; done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: director
+          image: fast-relay:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/fast-relay"]
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: fast-relay-config
+          env:
+            - name: FAST_RELAY_ROLE
+              value: director
+            - name: FAST_RELAY_LISTEN_ADDR
+              value: 0.0.0.0:8080
+            - name: FAST_RELAY_DATA_DIR
+              value: /var/lib/fast-relay
+            - name: FAST_RELAY_SIGNING_KEY_PATH
+              value: /etc/fast-relay/signing-key.pem
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: fast-relay-secrets
+                  key: postgres-password
+            - name: FAST_RELAY_DATABASE_URL
+              value: postgres://relay:$(POSTGRES_PASSWORD)@fast-relay-postgres:5432/fast_relay
+            - name: FAST_RELAY_INTERNAL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: fast-relay-secrets
+                  key: internal-secret
+            - name: FAST_RELAY_ADMIN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: fast-relay-secrets
+                  key: admin-secret
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: signing-key
+              mountPath: /etc/fast-relay
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /var/lib/fast-relay
+      volumes:
+        - name: signing-key
+          secret:
+            secretName: fast-relay-secrets
+            defaultMode: 0440
+            items:
+              - key: signing-key.pem
+                path: signing-key.pem
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: fast-relay-director
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: director
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-relay
+      app.kubernetes.io/instance: fast-relay
+      app.kubernetes.io/component: director
