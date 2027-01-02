@@ -1652,6 +1652,10 @@ button {
   background: #08101a;
 }
 
+.detail-cell.span-2 {
+  grid-column: 1 / -1;
+}
+
 .detail-label {
   font-family: var(--mono);
   font-size: 7.5px;
@@ -2317,7 +2321,55 @@ kbd {
 }
 
 .cells-row {
-  grid-template-columns: minmax(0, 1.45fr) 46px 24px 88px;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.dense-row.cells-row {
+  row-gap: 3px;
+  align-items: center;
+  padding: 4px 5px;
+}
+
+.cell-row-head-metrics {
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cell-row-stats {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 9px;
+  min-width: 0;
+}
+
+.cell-row-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.cell-row-stat-label {
+  font-family: var(--mono);
+  font-size: 6.5px;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+}
+
+.cell-row-stat-value {
+  font-family: var(--mono);
+  font-size: 7.5px;
+  color: #cfe4f8;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell-row-stat.primary .cell-row-stat-label,
+.cell-row-stat.primary .cell-row-stat-value {
+  color: #7dd3fc;
 }
 
 .routes-row {

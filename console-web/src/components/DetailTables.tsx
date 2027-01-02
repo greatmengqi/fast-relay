@@ -1,8 +1,8 @@
 import type { CellView, LeaseView, RouteView } from "../generated";
-import { formatClock, formatCount, formatTtl, tailId } from "../format";
+import { formatBytesRate, formatClock, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type I18nContextValue } from "../i18n";
 import { leaseLinkInfo } from "../linkState";
-import type { Selection, TablePanel } from "../types";
+import type { CellMetricView, Selection, TablePanel } from "../types";
 
 interface DetailTablesProps {
   cells: CellView[];
@@ -15,6 +15,7 @@ interface DetailTablesProps {
   totalLeases: number;
   nowUnixMs: number;
   selected: Selection | null;
+  cellMetrics?: Record<string, CellMetricView>;
   activePanel: TablePanel;
   filters: Record<TablePanel, string>;
   onFilterChange: (panel: TablePanel, value: string) => void;
@@ -54,6 +55,7 @@ export function DetailTables({
   totalLeases,
   nowUnixMs,
   selected,
+  cellMetrics,
   activePanel,
   filters,
   onFilterChange,
@@ -89,15 +91,14 @@ export function DetailTables({
         </div>
         <div className="dense-columns cells-row">
           <span>{t("detail.colCellState")}</span>
-          <span>{t("detail.colLoad")}</span>
-          <span>{t("detail.colEp")}</span>
-          <span />
+          <span className="cell-row-head-metrics">{t("detail.colCellMetrics")}</span>
         </div>
         <div className="dense-body">
           {cells.length === 0 && <div className="dense-empty">{t("detail.emptyCells")}</div>}
           {cells.map((cell) => {
             const state = cellState(cell, t);
             const isSelected = selected?.kind === "cell" && selected.id === cell.cell_id;
+            const metric = cellMetrics?.[cell.cell_id];
             return (
               <div
                 key={cell.cell_id}
@@ -115,14 +116,11 @@ export function DetailTables({
                   <div className="row-stack">
                     <span className="row-title">{cell.cell_id}</span>
                     <span className="row-sub">
-                      {state.label} · {t("common.epochShort", { epoch: cell.epoch })}
+                      {state.label} · {t("common.epochShort", { epoch: cell.epoch })} ·{" "}
+                      {t("topology.endpointCount", { count: cell.endpoints.length })}
                     </span>
                   </div>
                 </div>
-                <span className="row-metric">
-                  {formatCount(cell.active_splices)}/{formatCount(cell.capacity)}
-                </span>
-                <span className="row-metric muted">{cell.endpoints.length}</span>
                 {cell.draining ? (
                   <span
                     className="drain-badge draining"
@@ -144,6 +142,38 @@ export function DetailTables({
                     {t("detail.drain")}
                   </button>
                 )}
+                <div className="cell-row-stats">
+                  <span className="cell-row-stat primary">
+                    <span className="cell-row-stat-label">{t("metrics.activeSplices")}</span>
+                    <span className="cell-row-stat-value">
+                      {formatCount(cell.active_splices)} / {formatCount(cell.capacity)} Splice
+                    </span>
+                  </span>
+                  <span className="cell-row-stat">
+                    <span className="cell-row-stat-label">{t("metrics.splicesTotal")}</span>
+                    <span className="cell-row-stat-value">
+                      {metric ? formatCount(metric.splicesCreatedTotal) : "—"}
+                    </span>
+                  </span>
+                  <span className="cell-row-stat">
+                    <span className="cell-row-stat-label">{t("metrics.controls")}</span>
+                    <span className="cell-row-stat-value">
+                      {metric ? formatCount(metric.controls) : "—"}
+                    </span>
+                  </span>
+                  <span className="cell-row-stat">
+                    <span className="cell-row-stat-label">{t("metrics.bytesTotal")}</span>
+                    <span className="cell-row-stat-value">
+                      {metric ? `${formatCompact(metric.bytesTotal)} B` : "—"}
+                    </span>
+                  </span>
+                  <span className="cell-row-stat">
+                    <span className="cell-row-stat-label">{t("metrics.bytesRate")}</span>
+                    <span className="cell-row-stat-value">
+                      {metric ? formatBytesRate(metric.bytesRate) : "—"}
+                    </span>
+                  </span>
+                </div>
               </div>
             );
           })}

@@ -3,13 +3,7 @@ import type { AdminStatusResponse, CellView, LeaseView } from "../generated";
 import { formatBytesRate, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
 import { endpointLinkInfo, isLeaseActive, leaseLinkInfo } from "../linkState";
-import type { Selection } from "../types";
-
-export interface CellMetricView {
-  bytesTotal: number;
-  bytesRate: number;
-  controls: number;
-}
+import type { CellMetricView, Selection } from "../types";
 
 interface TopologyProps {
   status: AdminStatusResponse;
@@ -488,9 +482,13 @@ function ClusterTopology({
         const barW = item.w - 32;
         const fillW = cell.active_splices > 0 ? Math.max(3, barW * ratio) : 0;
         const metric = cellMetrics?.[cell.cell_id];
-        const statGap = 10;
-        const statW = (item.w - 32 - statGap * 3) / 4;
+        const statGap = 6;
+        const statW = (item.w - 32 - statGap * 4) / 5;
         const stats = [
+          {
+            label: t("topology.statSplicesTotal"),
+            value: metric ? formatCount(metric.splicesCreatedTotal) : "—",
+          },
           {
             label: t("topology.statControls"),
             value: metric ? formatCount(metric.controls) : "—",

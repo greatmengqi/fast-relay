@@ -25,7 +25,7 @@ import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DetailTables } from "./components/DetailTables";
 import { Inspector } from "./components/Inspector";
 import { LanguageToggle } from "./components/LanguageToggle";
-import { Topology, type CellMetricView } from "./components/Topology";
+import { Topology } from "./components/Topology";
 import { Workbench } from "./components/Workbench";
 import { Sheet, SheetContent } from "./components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
@@ -56,7 +56,7 @@ import {
   type MetricSample,
   type PrometheusRow,
 } from "./metrics";
-import type { LowerTab, Selection, TablePanel } from "./types";
+import type { CellMetricView, LowerTab, Selection, TablePanel } from "./types";
 
 const API_LOG_LIMIT = 120;
 const EVENT_LIMIT = 240;
@@ -294,6 +294,7 @@ export default function App() {
         bytesTotal: parsed.bytesTotal,
         bytesRate,
         controls: parsed.controls,
+        splicesCreatedTotal: parsed.splicesCreatedTotal,
       };
     }
     cellMetricsPrevRef.current = { at: now, totals };
@@ -1270,6 +1271,7 @@ export default function App() {
             totalLeases={status?.leases?.length ?? 0}
             nowUnixMs={nowUnixMs}
             selected={selected}
+            cellMetrics={cellMetrics}
             activePanel={activePanel}
             filters={filters}
             onFilterChange={(panel, value) =>
@@ -1315,6 +1317,7 @@ export default function App() {
               <Inspector
                 status={status}
                 selection={selected}
+                cellMetrics={cellMetrics}
                 onClose={() => setSelected(null)}
                 onDrain={handleDrain}
                 onRevoke={handleRevoke}

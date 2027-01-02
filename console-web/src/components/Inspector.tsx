@@ -7,10 +7,10 @@ import type {
   LeaseView,
   RevokeResponse,
 } from "../generated";
-import { formatAge, formatClock, formatCount, formatTtl, tailId } from "../format";
+import { formatAge, formatBytesRate, formatClock, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
 import { leaseLinkInfo } from "../linkState";
-import type { Selection } from "../types";
+import type { CellMetricView, Selection } from "../types";
 
 type ActionFeedback =
   | { kind: "drain"; cellId: string; response: DrainResponse }
@@ -31,6 +31,7 @@ interface RevokeTargetRequest {
 interface InspectorProps {
   status: AdminStatusResponse;
   selection: Selection;
+  cellMetrics?: Record<string, CellMetricView>;
   onClose: () => void;
   onDrain: (cellId: string, deadlineMs?: number) => Promise<DrainResponse>;
   onRevoke: (target: RevokeTargetRequest) => Promise<RevokeResponse>;
@@ -41,6 +42,7 @@ const DEFAULT_REASON = "operator_requested";
 export function Inspector({
   status,
   selection,
+  cellMetrics,
   onClose,
   onDrain,
   onRevoke,
@@ -82,6 +84,9 @@ export function Inspector({
           : undefined;
   const selectedCell: CellView | undefined = cellId
     ? status.cells.find((cell) => cell.cell_id === cellId)
+    : undefined;
+  const selectedCellMetric = selectedCell
+    ? cellMetrics?.[selectedCell.cell_id]
     : undefined;
   const selectedLeaseLink = selectedLease
     ? leaseLinkInfo(selectedLease, status.cells, status.routes)
@@ -333,13 +338,42 @@ export function Inspector({
                 </span>
               </div>
               <div className="detail-grid">
-                <div className="detail-cell">
-                  <span className="detail-label">{t("inspector.activeSplices")}</span>
-                  <span className="detail-value">{formatCount(selectedCell.active_splices)}</span>
+                <div className="detail-cell span-2">
+                  <span className="detail-label">{t("metrics.activeSplices")}</span>
+                  <span className="detail-value">
+                    {formatCount(selectedCell.active_splices)} /{" "}
+                    {formatCount(selectedCell.capacity)} Splice
+                  </span>
                 </div>
                 <div className="detail-cell">
-                  <span className="detail-label">{t("inspector.capacity")}</span>
-                  <span className="detail-value">{formatCount(selectedCell.capacity)}</span>
+                  <span className="detail-label">{t("metrics.splicesTotal")}</span>
+                  <span className="detail-value">
+                    {selectedCellMetric
+                      ? formatCount(selectedCellMetric.splicesCreatedTotal)
+                      : "—"}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("metrics.controls")}</span>
+                  <span className="detail-value">
+                    {selectedCellMetric ? formatCount(selectedCellMetric.controls) : "—"}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("metrics.bytesTotal")}</span>
+                  <span className="detail-value">
+                    {selectedCellMetric
+                      ? `${formatCompact(selectedCellMetric.bytesTotal)} B`
+                      : "—"}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("metrics.bytesRate")}</span>
+                  <span className="detail-value">
+                    {selectedCellMetric
+                      ? formatBytesRate(selectedCellMetric.bytesRate)
+                      : "—"}
+                  </span>
                 </div>
                 <div className="detail-cell">
                   <span className="detail-label">{t("inspector.endpoints")}</span>

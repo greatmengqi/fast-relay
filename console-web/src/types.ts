@@ -7,3 +7,10 @@ export type Selection =
 export type TablePanel = "cells" | "routes" | "leases";
 export type LowerTab = "events" | "metrics" | "api";
 export type MetricsView = "trends" | "parsed" | "raw";
+
+export interface CellMetricView {
+  bytesTotal: number;
+  bytesRate: number;
+  controls: number;
+  splicesCreatedTotal: number;
+}
