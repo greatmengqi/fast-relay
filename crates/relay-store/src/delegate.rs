@@ -152,6 +152,53 @@ macro_rules! delegate_store {
             ) -> $crate::StoreFuture<'a, $crate::MaintenanceReport> {
                 self.engine.maintain(policy)
             }
+            fn create_pairing_invite<'a>(
+                &'a self,
+                input: &'a $crate::PairingInviteInput,
+            ) -> $crate::StoreFuture<'a, $crate::PairingInviteRecord> {
+                self.engine.create_pairing_invite(input)
+            }
+            fn list_pairing_invites(
+                &self,
+            ) -> $crate::StoreFuture<'_, Vec<$crate::PairingInviteRecord>> {
+                self.engine.list_pairing_invites()
+            }
+            fn redeem_pairing_invite<'a>(
+                &'a self,
+                input: &'a $crate::RedeemInput,
+            ) -> $crate::StoreFuture<'a, $crate::PairedDeviceRecord> {
+                self.engine.redeem_pairing_invite(input)
+            }
+            fn refresh_pairing<'a>(
+                &'a self,
+                input: &'a $crate::RefreshInput,
+            ) -> $crate::StoreFuture<'a, $crate::RefreshOutcome> {
+                self.engine.refresh_pairing(input)
+            }
+            fn revoke_paired_device<'a>(
+                &'a self,
+                device_id: &'a str,
+                now_ms: u64,
+            ) -> $crate::StoreFuture<'a, Option<bool>> {
+                self.engine.revoke_paired_device(device_id, now_ms)
+            }
+            fn get_paired_device<'a>(
+                &'a self,
+                device_id: &'a str,
+            ) -> $crate::StoreFuture<'a, Option<$crate::PairedDeviceRecord>> {
+                self.engine.get_paired_device(device_id)
+            }
+            fn list_paired_devices(
+                &self,
+            ) -> $crate::StoreFuture<'_, Vec<$crate::PairedDeviceRecord>> {
+                self.engine.list_paired_devices()
+            }
+            fn get_endpoint_host_pin<'a>(
+                &'a self,
+                endpoint_id: &'a str,
+            ) -> $crate::StoreFuture<'a, Option<String>> {
+                self.engine.get_endpoint_host_pin(endpoint_id)
+            }
         }
     };
 }

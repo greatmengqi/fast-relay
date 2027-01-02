@@ -4,7 +4,7 @@ use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use relay_proto::{ErrorResponse, ProtoError};
-use relay_store::{AdmissionError, StoreError};
+use relay_store::{AdmissionError, PairingError, StoreError};
 
 use crate::auth::AuthError;
 
@@ -150,6 +150,23 @@ impl From<StoreError> for ApiError {
                 "cell_not_admitted",
                 format!("cell {cell:?} is not admitted"),
             ),
+            StoreError::Pairing(refusal) => match refusal {
+                PairingError::InviteUnavailable => {
+                    Self::unauthorized("invalid_invite", refusal.to_string())
+                }
+                PairingError::Unauthorized => {
+                    Self::unauthorized("invalid_resume", refusal.to_string())
+                }
+                PairingError::HostPubkeyConflict => {
+                    Self::conflict("host_pubkey_conflict", refusal.to_string())
+                }
+                PairingError::HostPubkeyMismatch => {
+                    Self::conflict("host_pubkey_mismatch", refusal.to_string())
+                }
+                PairingError::InvalidRequest(_) => {
+                    Self::bad_request("invalid_pairing_request", refusal.to_string())
+                }
+            },
             other @ (StoreError::Database(_)
             | StoreError::Migration(_)
             | StoreError::Io(_)

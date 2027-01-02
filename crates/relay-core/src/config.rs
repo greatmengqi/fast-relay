@@ -301,6 +301,17 @@ config_schema! {
         lease_ttl_secs: u64 = 30;
         /// Lifetime of a host control ticket issued by /v1/assign, in seconds.
         host_ticket_ttl_secs: u64 = 3_600;
+        /// Lifetime of a one-time pairing invite, in seconds.
+        pair_invite_ttl_secs: u64 = 900;
+        /// Lifetime of a paired device's short-lived capability JWT, in seconds.
+        pair_token_ttl_secs: u64 = 900;
+        /// Minimum interval between scheduled rolling resume rotations, in milliseconds.
+        pair_rotation_interval_ms: u64 = 86_400_000;
+        /// How long a rotated-out resume key stays usable for recovery, in milliseconds.
+        pair_grace_window_ms: u64 = 86_400_000;
+        /// Lifetime of a rolling resume key, in milliseconds. Must be longer than
+        /// `pair_rotation_interval_ms` and at least `pair_grace_window_ms`.
+        pair_resume_ttl_ms: u64 = 2_592_000_000;
         /// How long a Cell waits for a host to join a splice, in milliseconds.
         host_timeout_ms: u64 = 5_000;
         /// How long a new Control connection has to say hello and prove its key.
@@ -480,6 +491,7 @@ fn store_setting(error: relay_store::StoreError) -> CoreError {
         | StoreError::Io(_)
         | StoreError::Admission(_)
         | StoreError::CellNotAdmitted(_)
+        | StoreError::Pairing(_)
         | StoreError::Corrupt(_)) => CoreError::Config(other.to_string()),
     }
 }
@@ -747,10 +759,37 @@ impl ServerConfig {
                 65_536 * MIB,
             ),
         ];
+        bounds.extend(self.pairing_bounds());
         if let Some(grace) = self.drain_default_grace_ms {
             bounds.push(("drain_default_grace_ms", grace, 0, 7 * DAY_MS));
         }
         bounds
+    }
+
+    fn pairing_bounds(&self) -> [(&'static str, u64, u64, u64); 5] {
+        const DAY_MS: u64 = 86_400_000;
+        [
+            ("pair_invite_ttl_secs", self.pair_invite_ttl_secs, 1, 86_400),
+            ("pair_token_ttl_secs", self.pair_token_ttl_secs, 1, 86_400),
+            (
+                "pair_rotation_interval_ms",
+                self.pair_rotation_interval_ms,
+                1,
+                365 * DAY_MS,
+            ),
+            (
+                "pair_grace_window_ms",
+                self.pair_grace_window_ms,
+                1,
+                365 * DAY_MS,
+            ),
+            (
+                "pair_resume_ttl_ms",
+                self.pair_resume_ttl_ms,
+                1,
+                3_650 * DAY_MS,
+            ),
+        ]
     }
 
     fn validate_bounds(&self) -> Result<(), CoreError> {
@@ -763,6 +802,16 @@ impl ServerConfig {
         {
             return Err(CoreError::Config(
                 "rate limit bursts must be at least the per-second rates".into(),
+            ));
+        }
+        if self.pair_rotation_interval_ms >= self.pair_resume_ttl_ms {
+            return Err(CoreError::Config(
+                "pair_rotation_interval_ms must be less than pair_resume_ttl_ms".into(),
+            ));
+        }
+        if self.pair_grace_window_ms > self.pair_resume_ttl_ms {
+            return Err(CoreError::Config(
+                "pair_grace_window_ms must not exceed pair_resume_ttl_ms".into(),
             ));
         }
         Ok(())

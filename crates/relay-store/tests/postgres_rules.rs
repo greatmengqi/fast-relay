@@ -976,9 +976,10 @@ async fn directors_starting_together_migrate_one_after_another() {
             .unwrap();
     }
     let mut admin = admin(&url).await;
+    // Both migration files were applied once, even with six Directors racing.
     assert_eq!(
         scalar(&mut admin, "SELECT count(*) FROM _sqlx_migrations").await,
-        1
+        2
     );
 }
 

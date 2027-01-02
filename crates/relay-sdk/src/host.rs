@@ -9,8 +9,8 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use relay_proto::{
     AssignRequest, AssignResponse, AuthRefreshOutcome, CapabilityClaims, ConnTicket,
-    ControlMessage, PROTOCOL_VERSION, SeatState, TokenScope, close_codes, headers, now_unix_ms,
-    validate_endpoint_id, validate_http_url, validate_ws_url,
+    ControlMessage, DeviceRole, PROTOCOL_VERSION, SeatState, TokenScope, close_codes, headers,
+    now_unix_ms, validate_endpoint_id, validate_http_url, validate_ws_url,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -20,8 +20,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, checked, http_client};
-use crate::e2ee::HostIdentity;
+use crate::e2ee::{HostIdentity, HostIdentityPin};
 use crate::error::SdkError;
+use crate::profile::{ProfileSession, with_profile_token};
 use crate::proof::{self, Challenge};
 use crate::reconnect::{Jitter, Loss, Pacing, Peer, TerminationReason, Verdict, judge};
 use crate::transport::{
@@ -79,6 +80,8 @@ pub struct HostConfig {
     pub control_silence_timeout: Duration,
     /// Extra root certificate (PEM) trusted for the Director and Cells.
     pub ca_cert_pem: Option<Vec<u8>>,
+    /// Paired-device profile that supplies short-lived JWTs.
+    pub profile: Option<Arc<ProfileSession>>,
 }
 
 impl HostConfig {
@@ -93,6 +96,7 @@ impl HostConfig {
             ping_interval: DEFAULT_PING_INTERVAL,
             control_silence_timeout: DEFAULT_CONTROL_SILENCE_TIMEOUT,
             ca_cert_pem: None,
+            profile: None,
         }
     }
 
@@ -159,6 +163,13 @@ impl HostConfig {
         self
     }
 
+    /// Uses a paired-device profile for Director credentials.
+    #[must_use]
+    pub fn with_profile(mut self, profile: Arc<ProfileSession>) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
     fn validate(&self) -> Result<(), SdkError> {
         validate_endpoint_id(&self.endpoint_id)?;
         match &self.target {
@@ -174,6 +185,28 @@ impl HostConfig {
             return Err(SdkError::Config(
                 "connect_timeout and handshake_timeout must be greater than zero".into(),
             ));
+        }
+        if let Some(profile) = &self.profile {
+            let HostTarget::Director { url } = &self.target else {
+                return Err(SdkError::Config(
+                    "a paired host profile requires a Director target, not a fixed Cell".into(),
+                ));
+            };
+            profile.ensure_matches(DeviceRole::Host, &self.endpoint_id, url)?;
+            match profile.host_pin() {
+                HostIdentityPin::Pinned(expected)
+                    if expected == self.identity.public_key_bytes() => {}
+                HostIdentityPin::Pinned(_) => {
+                    return Err(SdkError::Config(
+                        "host identity does not match the profile's pinned host public key".into(),
+                    ));
+                }
+                HostIdentityPin::Unpinned => {
+                    return Err(SdkError::Config(
+                        "host profile has no pinned host public key".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -478,19 +511,29 @@ impl Agent {
         http: reqwest::Client,
         director_url: String,
         token: String,
+        profile: Option<Arc<ProfileSession>>,
         endpoint_id: String,
         reconnect: bool,
     ) -> Result<AssignResponse, SdkError> {
-        let response = http
-            .post(format!("{}/v1/assign", director_url.trim_end_matches('/')))
-            .bearer_auth(token)
-            .json(&AssignRequest {
-                endpoint_id,
-                reconnect,
-            })
-            .send()
-            .await?;
-        Ok(checked(response).await?.json().await?)
+        let url = format!("{}/v1/assign", director_url.trim_end_matches('/'));
+        with_profile_token(profile.as_ref(), &token, |bearer| {
+            let http = http.clone();
+            let url = url.clone();
+            let endpoint_id = endpoint_id.clone();
+            async move {
+                let response = http
+                    .post(url)
+                    .bearer_auth(bearer)
+                    .json(&AssignRequest {
+                        endpoint_id,
+                        reconnect,
+                    })
+                    .send()
+                    .await?;
+                Ok(checked(response).await?.json().await?)
+            }
+        })
+        .await
     }
 
     /// The Director call that renews a ticket without moving a seated host.
@@ -501,6 +544,7 @@ impl Agent {
                 self.http.clone(),
                 url.clone(),
                 self.config.token.clone(),
+                self.config.profile.clone(),
                 self.config.endpoint_id.clone(),
                 false,
             ))),
@@ -520,6 +564,7 @@ impl Agent {
                 self.http.clone(),
                 url.clone(),
                 self.config.token.clone(),
+                self.config.profile.clone(),
                 self.config.endpoint_id.clone(),
                 reconnect,
             )

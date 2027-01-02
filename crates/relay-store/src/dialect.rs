@@ -11,6 +11,7 @@ use crate::admission::{Intent, Selector};
 use crate::models::{
     CellHeartbeat, CellRecord, LeaseRecord, MaintenancePolicy, MaintenanceReport, RouteRecord,
 };
+use crate::pairing::{PairedDeviceRecord, PairingInviteRecord};
 use crate::seat::SeatCursor;
 use crate::txn::{DbError, TxBackend};
 
@@ -281,6 +282,93 @@ pub(crate) trait Dialect: TxBackend + 'static {
         attempt_id: &str,
         now_ms: u64,
     ) -> impl Future<Output = Sql<()>> + Send;
+
+    // Pairing invites, host pins and paired devices.
+    fn insert_invite(
+        &self,
+        c: &mut Self::Conn,
+        invite: &PairingInviteRecord,
+    ) -> impl Future<Output = Sql<()>> + Send;
+    fn invites(
+        &self,
+        c: &mut Self::Conn,
+    ) -> impl Future<Output = Sql<Vec<PairingInviteRecord>>> + Send;
+    /// Marks an unused, unexpired invite as used. `false` when no row matched.
+    fn redeem_invite(
+        &self,
+        c: &mut Self::Conn,
+        code_hash: &str,
+        now_ms: u64,
+    ) -> impl Future<Output = Sql<bool>> + Send;
+    fn invite(
+        &self,
+        c: &mut Self::Conn,
+        code_hash: &str,
+    ) -> impl Future<Output = Sql<Option<PairingInviteRecord>>> + Send;
+    fn endpoint_pin(
+        &self,
+        c: &mut Self::Conn,
+        endpoint: &str,
+    ) -> impl Future<Output = Sql<Option<String>>> + Send;
+    /// Pins `host_pubkey` unless another key is already pinned. `false` on conflict.
+    fn pin_host(
+        &self,
+        c: &mut Self::Conn,
+        endpoint: &str,
+        host_pubkey: &str,
+    ) -> impl Future<Output = Sql<bool>> + Send;
+    fn insert_device(
+        &self,
+        c: &mut Self::Conn,
+        device: &PairedDeviceRecord,
+    ) -> impl Future<Output = Sql<()>> + Send;
+    fn device(
+        &self,
+        c: &mut Self::Conn,
+        device_id: &str,
+    ) -> impl Future<Output = Sql<Option<PairedDeviceRecord>>> + Send;
+    fn devices(
+        &self,
+        c: &mut Self::Conn,
+    ) -> impl Future<Output = Sql<Vec<PairedDeviceRecord>>> + Send;
+    /// Scheduled rotation on the current key. `false` when a guard missed.
+    #[allow(clippy::too_many_arguments)]
+    fn rotate_current(
+        &self,
+        c: &mut Self::Conn,
+        device_id: &str,
+        presented_hash: &str,
+        new_hash: &str,
+        new_exp_ms: u64,
+        grace_exp_ms: u64,
+        now_ms: u64,
+        threshold_ms: u64,
+    ) -> impl Future<Output = Sql<bool>> + Send;
+    /// Recovery on the grace key. `false` when a guard missed.
+    fn recover_grace(
+        &self,
+        c: &mut Self::Conn,
+        device_id: &str,
+        presented_hash: &str,
+        new_hash: &str,
+        new_exp_ms: u64,
+        now_ms: u64,
+    ) -> impl Future<Output = Sql<bool>> + Send;
+    /// Records a successful token-only refresh on a live current key.
+    fn touch_current(
+        &self,
+        c: &mut Self::Conn,
+        device_id: &str,
+        presented_hash: &str,
+        now_ms: u64,
+    ) -> impl Future<Output = Sql<bool>> + Send;
+    /// Irreversible revocation. Returns whether this call revoked the device.
+    fn revoke_device(
+        &self,
+        c: &mut Self::Conn,
+        device_id: &str,
+        now_ms: u64,
+    ) -> impl Future<Output = Sql<bool>> + Send;
 
     // Maintenance. The lock is held until the transaction ends.
     fn try_maintenance_lock(&self, c: &mut Self::Conn) -> impl Future<Output = Sql<bool>> + Send;

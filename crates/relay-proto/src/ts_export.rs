@@ -8,6 +8,12 @@ use ts_rs::TS;
 
 use crate::claims::{CapabilityClaims, TokenScope};
 use crate::e2ee::{HandshakeFrame, HandshakeMode};
+use crate::pairing::{
+    AdminCreatePairInviteRequest, DeviceListResponse, DeviceRevokeResponse, DeviceRole, DeviceView,
+    HostCreatePairInviteRequest, PairInviteCreatedResponse, PairInviteListResponse,
+    PairInviteState, PairInviteView, PairRedeemRequest, PairRedeemResponse, PairRefreshRequest,
+    PairRefreshResponse,
+};
 use crate::protocol::{
     ActiveLease, AddMigrationCellsRequest, AdminStatusResponse, AdmissionMembership,
     AdmissionResponse, AdmissionSelectorView, ApplyAdmissionRequest, AssignRequest, AssignResponse,
@@ -103,6 +109,20 @@ pub fn export_typescript(out_dir: &Path) -> Result<(), TsExportError> {
         TokenScope,
         HandshakeMode,
         HandshakeFrame,
+        DeviceRole,
+        PairRedeemRequest,
+        PairRedeemResponse,
+        PairRefreshRequest,
+        PairRefreshResponse,
+        AdminCreatePairInviteRequest,
+        HostCreatePairInviteRequest,
+        PairInviteCreatedResponse,
+        PairInviteState,
+        PairInviteView,
+        PairInviteListResponse,
+        DeviceView,
+        DeviceListResponse,
+        DeviceRevokeResponse,
     );
     let mut index = String::from(GENERATED_HEADER);
     for stem in &stems {

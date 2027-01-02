@@ -118,6 +118,18 @@ impl Fixture {
         }
     }
 
+    /// A combined node with short pairing windows for HTTP tests.
+    pub fn combined_with_pairing(&self) -> ServerConfig {
+        ServerConfig {
+            pair_invite_ttl_secs: 5,
+            pair_token_ttl_secs: 2,
+            pair_rotation_interval_ms: 200,
+            pair_grace_window_ms: 1_000,
+            pair_resume_ttl_ms: 10_000,
+            ..self.combined()
+        }
+    }
+
     pub fn director(&self) -> ServerConfig {
         ServerConfig {
             signing_key_path: Some(self.key_path.clone()),

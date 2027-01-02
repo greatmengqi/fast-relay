@@ -17,10 +17,10 @@ use crate::args::{
 };
 
 /// Bound on one operator request.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A Director an operator command talks to.
-struct Director {
+pub(crate) struct Director {
     base_url: String,
     http: reqwest::Client,
     admin_token: Option<String>,
@@ -35,8 +35,54 @@ pub(crate) fn read_ca(client: &ClientArgs) -> anyhow::Result<Option<Vec<u8>>> {
         .transpose()
 }
 
+pub(crate) fn http_client(client: &ClientArgs) -> anyhow::Result<reqwest::Client> {
+    relay_sdk::init_crypto_provider();
+    let mut builder = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(pem) = read_ca(client)? {
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::pem::PemObject as _;
+        let certificates = CertificateDer::pem_slice_iter(&pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| anyhow::anyhow!("--ca-cert: {error}"))?;
+        // A bundle without a certificate would otherwise be ignored without a word.
+        if certificates.is_empty() {
+            anyhow::bail!("--ca-cert: the file contains no certificate");
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(reqwest::Certificate::from_der(&certificate)?);
+        }
+    }
+    Ok(builder.build()?)
+}
+
+pub(crate) async fn response_json<R: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> anyhow::Result<R> {
+    let status = response.status();
+    if status.is_success() {
+        return response
+            .json()
+            .await
+            .context("the Director's answer could not be read");
+    }
+    let body = response
+        .text()
+        .await
+        .unwrap_or_else(|error| format!("unreadable error body: {error}"));
+    match serde_json::from_str::<ErrorResponse>(&body) {
+        Ok(error) => anyhow::bail!(
+            "the Director answered {status}: {} ({})",
+            error.message,
+            error.error
+        ),
+        Err(_) => anyhow::bail!("the Director answered {status}: {body}"),
+    }
+}
+
 impl Director {
-    fn new(client: &ClientArgs) -> anyhow::Result<Self> {
+    pub(crate) fn new(client: &ClientArgs) -> anyhow::Result<Self> {
         let base_url = director_url(
             client.director_url.as_deref(),
             std::env::var(DIRECTOR_VAR).ok().as_deref(),
@@ -44,28 +90,10 @@ impl Director {
         if client.admin_token.is_none() && client.admin_secret.is_none() {
             anyhow::bail!("an admin credential is required: --admin-token or --admin-secret");
         }
-        relay_sdk::init_crypto_provider();
-        let mut builder = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(pem) = read_ca(client)? {
-            use rustls::pki_types::CertificateDer;
-            use rustls::pki_types::pem::PemObject as _;
-            let certificates = CertificateDer::pem_slice_iter(&pem)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| anyhow::anyhow!("--ca-cert: {error}"))?;
-            // A bundle without a certificate would otherwise be ignored without a word.
-            if certificates.is_empty() {
-                anyhow::bail!("--ca-cert: the file contains no certificate");
-            }
-            for certificate in certificates {
-                builder =
-                    builder.add_root_certificate(reqwest::Certificate::from_der(&certificate)?);
-            }
-        }
+        let http = http_client(client)?;
         Ok(Self {
             base_url,
-            http: builder.build()?,
+            http,
             admin_token: client.admin_token.clone(),
             admin_secret: client.admin_secret.clone(),
         })
@@ -84,33 +112,18 @@ impl Director {
             .send()
             .await
             .with_context(|| format!("cannot reach the Director at {}", self.base_url))?;
-        let status = response.status();
-        if status.is_success() {
-            return response
-                .json()
-                .await
-                .context("the Director's answer could not be read");
-        }
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|error| format!("unreadable error body: {error}"));
-        match serde_json::from_str::<ErrorResponse>(&body) {
-            Ok(error) => anyhow::bail!(
-                "the Director answered {status}: {} ({})",
-                error.message,
-                error.error
-            ),
-            Err(_) => anyhow::bail!("the Director answered {status}: {body}"),
-        }
+        response_json(response).await
     }
 
-    async fn get<R: serde::de::DeserializeOwned>(&self, path: &str) -> anyhow::Result<R> {
+    pub(crate) async fn get<R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<R> {
         self.send(self.http.get(format!("{}{path}", self.base_url)))
             .await
     }
 
-    async fn post<B: serde::Serialize + Sync, R: serde::de::DeserializeOwned>(
+    pub(crate) async fn post<B: serde::Serialize + Sync, R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: &B,
@@ -124,7 +137,7 @@ impl Director {
     }
 }
 
-fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
+pub(crate) fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }

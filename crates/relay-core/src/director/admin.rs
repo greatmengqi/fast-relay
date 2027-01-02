@@ -45,7 +45,7 @@ pub(super) fn routes() -> Router<Arc<DirectorState>> {
 type PushFailure = &'static str;
 
 impl DirectorState {
-    fn require_admin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+    pub(super) fn require_admin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
         let secret = headers
             .get(headers::ADMIN_SECRET)
             .and_then(|value| value.to_str().ok());

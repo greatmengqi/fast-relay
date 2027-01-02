@@ -54,9 +54,9 @@ them share one PostgreSQL database, one signing key and one internal secret.
 |---|---|
 | `relay-proto` | `claims` (token scopes), `protocol` (HTTP and Control DTOs), `e2ee` and `mux` (frames), `host_proof` (transcript), `seat` (seat feed), `ticket`, `ts_export`. Data and pure validation only. |
 | `relay-store` | `txn` (transaction runner), `dialect` + `engine` (one implementation of the rules over SQL primitives), `postgres`, `sqlite`, `seat` and `admission` (pure planners), `url`. |
-| `relay-core` | `auth` (authority, key follower), `control_auth` (seat authorization over time), `cell` (`control`, `splice`), `director` (`admin`), `forwarder`, `tls`, `rate_limit`, `ingress`, `readiness`, `config`, `metrics`, `server`. |
-| `relay-sdk` | `host`, `client`, `reconnect` (pacing and termination), `proof`, `e2ee`, `transport`, `mux`, `tunnel`. |
-| `relay-cli` | `args`, `serve`, `admin`, `tunnel`. |
+| `relay-core` | `auth` (authority, key follower), `control_auth` (seat authorization over time), `cell` (`control`, `splice`), `director` (`admin`, `pairing`), `forwarder`, `tls`, `rate_limit`, `ingress`, `readiness`, `config`, `metrics`, `server`. |
+| `relay-sdk` | `host`, `client`, `profile` (paired-device profiles and rolling resume), `reconnect` (pacing and termination), `proof`, `e2ee`, `transport`, `mux`, `tunnel`. |
+| `relay-cli` | `args`, `serve`, `admin`, `pairing`, `tunnel`. |
 
 ## 3. Credentials
 
@@ -99,6 +99,26 @@ owner-only permissions. Cells follow the published set (`JwksVerifier`):
   (`keys_unavailable`, 503): callers retry instead of discarding a credential.
 - An answer that is not a well-formed, non-empty ES256 key set never replaces
   the last good one. Concurrent verifications share one fetch.
+
+**Device pairing and rolling resume.** In front of the JWT core, a device can
+be paired with a one-time invite and then renew short-lived scoped JWTs without
+another operator-issued token. `POST /v1/pair/redeem` consumes a Host or Client
+invite and returns the device record, an initial resume secret at version 1 and
+a short-lived JWT. `POST /v1/pair/refresh` accepts only `device_id` and the
+resume secret (never a JWT) and returns a fresh JWT, plus a new resume secret
+and version whenever the Store rotated the current key or recovered from the
+grace key. Paired Hosts can issue Client invites for their own endpoint
+(`POST /v1/pair/invites`); operators manage invites and devices through
+`POST/GET /v1/admin/pair/invites`, `GET /v1/admin/devices` and
+`POST /v1/admin/devices/{device_id}/revoke`. Store tables `pairing_invites`,
+`endpoint_hosts` and `paired_devices` hold only SHA-256 hashes of invite codes
+and resume secrets, never JWTs or plaintext secrets. Presenting a retired key
+older than the grace window is refused with `401` and does not mutate or revoke
+the device. Clients and the SDK keep a local profile
+(`~/.fast-relay/profiles/<name>.json`, mode `0600`) with the current resume key
+and the fallback key it was obtained with; a `401` retries with the fallback,
+and a lower or equal version is never adopted. `--profile <name>` on `expose`
+and `dial` enables automatic renewal; `--token` still works unchanged.
 
 ## 4. Seating a host
 
@@ -360,8 +380,9 @@ an idempotent attempt id. A retired Cell is never reopened by a later change.
 ## 8. Storage (`relay-store`)
 
 Tables: `cells`, `seats`, `route_epochs`, `routes`, `leases`, `revocations`,
-`revoked_tokens`, `admission_selector`, `admission_intents`. Migrations are
-applied by `sqlx::migrate!` for each backend.
+`revoked_tokens`, `admission_selector`, `admission_intents`,
+`pairing_invites`, `endpoint_hosts`, `paired_devices`. Migrations are applied
+by `sqlx::migrate!` for each backend (pairing adds `0002_pairing.sql`).
 
 The rules are written once, in `engine`, over the SQL primitives of a `Dialect`.
 PostgreSQL and SQLite implement the primitives; a contract suite runs every rule
@@ -456,8 +477,7 @@ not on every attempt.
 ## 13. Formal models
 
 `spec/tla/` holds TLA+ models of placement and fencing, Cell evacuation,
-revocation, the admission selector and the key follower, written against the
-functions named above and checked by TLC in CI. Its README maps each model onto
-the code, lists what each proves and assumes, and names the tests that hold the
-code to them. A sixth model, of device pairing by one-time invite with a rolling
-resume key, is written ahead of its code: that front door is not implemented.
+revocation, the admission selector, the key follower, and device pairing by
+one-time invite with a rolling resume key, written against the functions named
+above and checked by TLC in CI. Its README maps each model onto the code, lists
+what each proves and assumes, and names the tests that hold the code to them.

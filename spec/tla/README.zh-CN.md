@@ -5,8 +5,8 @@
 六个可执行的 TLA+ 模型，覆盖多个无状态 Director 共享一个 Store、Cell 会故障、
 排空与重启时，保证 fast-relay 正确性的控制面协议。其中五个对照 Rust 代码写成：
 文件头列出它依据的函数，变量就是这些函数读写的行与字段，它依赖的每条协议规则都是
-一个可以关掉的开关。第六个 `DevicePairingAndRollingResume` 先于它的代码写成。TLC 在
-有界配置内穷举检查每个模型，并检查 38 个变异体：关掉一条规则后的同一模型，TLC 必须
+一个可以关掉的开关。TLC 在有界配置内穷举检查每个模型，并检查 38 个变异体：关掉一条
+规则后的同一模型，TLC 必须
 给出反例拒绝它。
 
 | 模型 | 协议 | 不同状态数 | 抓到的变异体 |
@@ -72,6 +72,7 @@ Temurin JDK 17 运行同一个脚本。
 | … `drain_decisions_keep_the_generation_order_of_cell_evacuation` | 每个决定一个 generation，每次心跳都以最新决定应答 |
 | … `reconciliation_keeps_the_invariants_of_revoke_convergence` | 时钟偏差下的 `NoFalseEvictionOfUnrevokedSplice` 与 `RevokedLeaseEventuallyClosed` 的安全性部分 |
 | … `selector_changes_keep_the_invariants_of_admission_selector_cas` | `AdmissionSelectorCAS` 的全部性质 |
+| `relay-store/tests/pairing.rs` `randomized_walk_keeps_tla_invariants` | SQLite 与 PostgreSQL 上 `DevicePairingAndRollingResume` 的全部不变式与单步规则；`relay-core/tests/pairing.rs`、`pairing_postgres.rs`、`relay-sdk/tests/profile.rs` 与 `relay-cli/tests/cli_pairing.rs` 覆盖 HTTP、双 Director 与双槽位客户端路径 |
 | `relay-store/tests/store_contract.rs` `concurrent_placements_of_different_hosts_never_exceed_max_hosts` | 并发下的 `ExactCapacityAccounting` |
 | … `revocation_reconcile_trusts_the_lease_row_over_clocks` | 规则 `ReconcileReadsLeaseRow` 与 `PurgeKeepsJudgedRows` |
 | `relay-core/tests/drain_ordering.rs`（4 个测试） | `ApplyDecision`、`NoPostUndrainEviction` |
@@ -81,8 +82,11 @@ Temurin JDK 17 运行同一个脚本。
 store 的测试始终在 SQLite 上运行；设置了 `FAST_RELAY_TEST_POSTGRES_URL` 时（CI 即
 如此）也在 PostgreSQL 上运行。
 
-`DevicePairingAndRollingResume` 还没有可以被约束的代码。它那一节列出各条规则对应的
-Store 语句，每条规则的测试随实现一起补上。
+`DevicePairingAndRollingResume` 由 `relay-store/tests/pairing.rs` 中的随机游走约束到
+Store 与 API 代码上（SQLite 与 PostgreSQL 都会运行），并由
+`relay-core/tests/pairing.rs`、`pairing_postgres.rs` 的 HTTP 测试以及
+`relay-sdk/tests/profile.rs`、`relay-cli/tests/cli_pairing.rs` 的双槽位客户端测试覆盖。
+它那一节把每条规则对应到 Store 语句与承载它的 Rust 函数。
 
 ## RouteEpochFencing
 
@@ -335,20 +339,19 @@ Director 用一把密钥签名，并分两步轮换：先把新签名密钥与�
 ## DevicePairingAndRollingResume
 
 JWT 核心之前的一道可选前门：设备用一次性邀请码配对一次，此后用滚动的 resume 密钥换取
-短时效 JWT。这个模型还没有对应的代码；它定下实现必须遵守的规则，下表列出有待编写的
-部分。
+短时效 JWT。下表把模型对应到遵循它的 Rust 代码。
 
-| 模型 | 有待编写的 Store 与 API |
+| 模型 | 代码 |
 |---|---|
-| `hostPk` | endpoint 被钉住的 Host 公钥 |
-| `invite[i]` | `pairing_invites` 的一行：`used_at`、`expires_at`、`pinned_pubkey` |
-| `device[i]` | `paired_devices` 的一行：`revoked_at`、`pinned_pubkey`、`current_ver`、`grace_ver`；`age` 即 `now - last_rotated_at`，`graceTtl` 即 `grace_exp - now` |
-| `client[i]` | 持有者持久化的内容：最新的密钥与为换取它而出示的密钥，以及只放在内存里的 JWT |
-| `RedeemStart`、`RedeemCommit` | 兑换：先读邀请码，再执行事务 |
-| `RefreshStart`、`RefreshCommit` | 刷新：先读设备行，再执行事务 |
-| `Replay` | 同一个刷新被第二次处理 |
-| `ReplyDelivered`、`ReplyLost` | 携带新铸造的密钥、其版本与一个 JWT 的应答 |
-| `RevokeDevice` | Admin 吊销 |
+| `hostPk` | `endpoint_hosts.host_pubkey`，由 `relay-store/src/portable.rs` 的 `pin_host` 钉住；迁移 `migrations/{sqlite,postgres}/0002_pairing.sql` |
+| `invite[i]` | `pairing_invites` 的一行（`relay-store/src/pairing.rs` 的 `PairingInviteRecord`）：`used_at`、`expires_at`、`pinned_pubkey`；由 `create_invite_tx` 创建，由 `redeem_tx` 与 `redeem_invite` 消费；`hash_secret` 只保存邀请码哈希 |
+| `device[i]` | `paired_devices` 的一行（`relay-store/src/pairing.rs` 的 `PairedDeviceRecord`）：`revoked_at`、`pinned_pubkey`、`current_ver`、`grace_ver`；`age` 即 `now - last_rotated_at`，`graceTtl` 即 `grace_exp - now`；`portable.rs` 中的 `rotate_current`、`recover_grace` 与 `touch_current` |
+| `client[i]` | `relay-sdk/src/profile.rs` 的 `DeviceProfile` 与 `ResumeKey`：最新的密钥、为换取它而出示的 fallback 密钥，以及只放在内存里的 JWT；`ProfileSession::apply_refresh` 只在版本更高时采纳，请求路径在 `401` 时用 fallback 重试 |
+| `RedeemStart`、`RedeemCommit` | `relay-store/src/engine.rs` 中 `redeem_pairing_invite` -> `redeem_tx`；`relay-core/src/director/pairing.rs` 的 `redeem`；`relay-sdk/src/profile.rs` 的 `redeem_pairing_invite` |
+| `RefreshStart`、`RefreshCommit` | `relay-store/src/engine.rs` 中 `refresh_pairing` -> `refresh_tx`；`relay-core/src/director/pairing.rs` 的 `refresh` 与 `mint_device_token`；`relay-sdk/src/profile.rs` 的 `ProfileSession::refresh_now` 与 `with_profile_token` |
+| `Replay` | `refresh_tx` 第二次处理同一个刷新；由 store 一致性游走与 `relay-core/tests/pairing.rs` 覆盖 |
+| `ReplyDelivered`、`ReplyLost` | `relay-store/src/pairing.rs` 的 `RefreshOutcome` 与 `RefreshKind`；应答携带新版本与密钥，而 Store 只保存哈希；`ProfileSession` 把出示过的密钥保留为 fallback |
+| `RevokeDevice` | 管理端吊销：`relay-store` 中 `revoke_paired_device` -> `revoke_tx` 与 `revoke_device`；`relay-core/src/director/pairing.rs` 的 `admin_revoke_device`；`admin_list_devices`、`admin_list_invites` 与 `host_invite` 提供管理与已配对 Host 的接口 |
 
 两个 Director 竞争兑换同一个邀请码。提交时邀请码从未使用变为已使用，插入密钥版本为 1
 的设备行；如果是 Host 邀请码，还会钉住 endpoint 的 Host 公钥。Client 邀请码从 Admin
@@ -469,8 +472,6 @@ UPDATE paired_devices SET revoked_at = :now
 
 - 检查对上述边界是穷举的，对边界之外不作任何断言。一致性测试是游走，不是证明。
 - 活性只在各模型声明的公平性下成立；没有任何模型假设推送会送达。
-- 设备配对与滚动 resume 密钥尚未实现，所以还没有测试把代码约束到
-  `DevicePairingAndRollingResume` 上。
 - 重启后的 Cell 已经忘记它应用过的 drain generation。在收到第一次心跳应答之前，
   无论什么决定到达它都会被接受，所以跨越重启仍在途的推送可以让它排空一个心跳周期。
 - 吊销推送会关闭它到达时该 Cell 上这个 endpoint 的每一条 splice，包括吊销提交之后

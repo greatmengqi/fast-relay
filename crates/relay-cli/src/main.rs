@@ -3,6 +3,7 @@
 
 mod admin;
 mod args;
+mod pairing;
 mod serve;
 mod tunnel;
 
@@ -11,7 +12,8 @@ use std::process::ExitCode;
 use clap::Parser as _;
 
 use crate::args::{
-    CellCommand, Cli, Command, ConfigCommand, KeygenCommand, LogFormat, TokenCommand,
+    CellCommand, Cli, Command, ConfigCommand, DevicesCommand, KeygenCommand, LogFormat,
+    PairCommand, TokenCommand,
 };
 
 /// Environment variable holding the log filter (for example `info,relay_core=debug`).
@@ -67,6 +69,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             tracing::info!(out = %generate.out.display(), "wrote TypeScript bindings");
             Ok(())
         }
+        Command::Pair { command } => match command {
+            PairCommand::Redeem(redeem) => pairing::redeem(client, &redeem).await,
+            PairCommand::Invite(invite) => pairing::create_invite(client, &invite).await,
+            PairCommand::HostInvite(invite) => pairing::host_invite(client, &invite).await,
+            PairCommand::Invites => pairing::list_invites(client).await,
+        },
+        Command::Devices { command } => match command {
+            DevicesCommand::List => pairing::list_devices(client).await,
+            DevicesCommand::Revoke(revoke) => pairing::revoke_device(client, &revoke).await,
+        },
     }
 }
 
