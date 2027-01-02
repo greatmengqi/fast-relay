@@ -1,27 +1,32 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
+import type { LeaseKind } from "./LeaseKind";
 
 /**
- * A lease grant created by the Director.
+ * A lease recorded by the Director.
  */
 export type LeaseGrant = { 
 /**
- * Unique lease id (also the token `jti`).
+ * Unique lease id.
  */
 lease_id: string, 
+/**
+ * What the lease authorizes.
+ */
+kind: LeaseKind, 
 /**
  * Endpoint authorized by this lease.
  */
 endpoint_id: string, 
 /**
- * Cell that must receive the splice.
+ * Cell the lease is bound to.
  */
 cell_id: string, 
 /**
- * Original client subject from the capability token.
+ * Subject of the credential the lease was issued to.
  */
 subject: string, 
 /**
- * Routing epoch at issue time.
+ * Route epoch at issue time.
  */
 epoch: number, 
 /**

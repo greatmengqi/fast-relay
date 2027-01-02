@@ -5,499 +5,506 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
-use axum::{Json, Router};
-use relay_proto::{HealthResponse, ids::random_id, now_unix_ms, validate_cell_id};
-use relay_store::{CellHeartbeat, RelayStore, SqliteStore};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
-use crate::auth::{JwksVerifier, TokenAuthority, TokenVerifier};
+use crate::auth::{JwksSettings, JwksVerifier, TokenAuthority, TokenVerifier};
 use crate::cell::{
-    CellConfig, CellState, build_cell_state, cell_api_routes, cell_health,
-    cell_http_heartbeat_loop, cell_metrics, combined_heartbeat_loop,
+    CellSettings, CellState, DirectorLink, cell_api_routes, cell_health, cell_metrics, cell_ready,
 };
 use crate::config::{Role, ServerConfig};
-use crate::cors::{CorsConfig, cors_middleware};
+use crate::control_auth::AuthLimits;
+use crate::cors::CorsConfig;
 use crate::director::{
-    DirectorConfig, DirectorState, director_api_routes, director_health, director_metrics,
-    director_reaper_loop, metrics_response,
+    DirectorSettings, DirectorState, director_api_routes, director_health, director_metrics,
+    director_ready,
 };
 use crate::error::CoreError;
-use crate::metrics::{Metrics, TrafficObserver, TrafficSnapshot};
+use crate::forwarder::ForwardLimits;
+use crate::metrics::Metrics;
 use crate::rate_limit::{RateLimitState, rate_limit_middleware};
-use crate::tls::{ClientAddr, RelayListener, init_crypto_provider, load_tls_acceptor};
+use crate::readiness::{Readiness, ReadinessSettings};
+use crate::tls::{ClientAddr, RelayListener, TlsSettings, init_crypto_provider, load_tls_acceptor};
 use crate::ui::ui_routes;
 
-const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How often idle per-address rate limit buckets are forgotten.
+const RATE_LIMIT_SWEEP: Duration = Duration::from_secs(60);
 
-/// A running server process context with handles for tests and graceful shutdown.
+/// A running server, with handles for tests and graceful shutdown.
 pub struct RunningServer {
     /// Role this server was started with.
     pub role: Role,
-    /// Bound listen address (with the real port when `0` was requested).
+    /// Bound listen address, with the real port when `0` was requested.
     pub addr: SocketAddr,
-    /// Base HTTP URL (`http://host:port` or `https://host:port`).
+    /// Base HTTP URL.
     pub http_url: String,
-    /// Base WebSocket URL (`ws://host:port` or `wss://host:port`).
+    /// Base WebSocket URL.
     pub ws_url: String,
-    authority: Option<Arc<TokenAuthority>>,
-    director: Option<Arc<DirectorState>>,
-    cell: Option<Arc<CellState>>,
-    shutdown: Option<CancellationToken>,
+    cancel: CancellationToken,
     tracker: TaskTracker,
+    shutdown_grace: Duration,
+}
+
+impl std::fmt::Debug for RunningServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningServer")
+            .field("role", &self.role)
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RunningServer {
-    /// Returns the ES256 token authority (combined and director roles).
-    #[must_use]
-    pub fn authority(&self) -> Option<Arc<TokenAuthority>> {
-        self.authority.clone()
+    /// Resolves once the server has been told to stop.
+    pub async fn stopped(&self) {
+        self.cancel.cancelled().await;
     }
 
-    /// Returns the Director state handle (combined and director roles).
-    #[must_use]
-    pub fn director_state(&self) -> Option<Arc<DirectorState>> {
-        self.director.clone()
-    }
-
-    /// Returns the Cell state handle (combined and cell roles).
-    #[must_use]
-    pub fn cell_state(&self) -> Option<Arc<CellState>> {
-        self.cell.clone()
-    }
-
-    /// Returns a snapshot of ciphertext frames observed on the Cell, if any.
-    #[must_use]
-    pub fn traffic_snapshot(&self) -> Option<TrafficSnapshot> {
-        self.cell.as_ref().map(|cell| cell.traffic_snapshot())
-    }
-
-    /// Signals shutdown and waits (with a bounded grace period) for background tasks.
-    pub async fn shutdown(mut self) {
-        if let Some(token) = self.shutdown.take() {
-            token.cancel();
-        }
+    /// Stops the server and waits, up to the configured grace, for its tasks.
+    pub async fn shutdown(self) {
+        self.cancel.cancel();
         self.tracker.close();
-        if tokio::time::timeout(SERVER_SHUTDOWN_GRACE, self.tracker.wait())
+        if tokio::time::timeout(self.shutdown_grace, self.tracker.wait())
             .await
             .is_err()
         {
-            tracing::warn!("server shutdown timed out waiting for background tasks");
+            tracing::warn!("shutdown grace elapsed with tasks still running");
         }
     }
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        if let Some(token) = self.shutdown.take() {
-            token.cancel();
-        }
+        self.cancel.cancel();
         self.tracker.close();
     }
 }
 
-fn base_host(addr: SocketAddr) -> String {
+fn base_urls(addr: SocketAddr, tls: bool) -> (String, String) {
     let ip = if addr.ip().is_unspecified() {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else {
         addr.ip()
     };
-    match ip {
-        IpAddr::V4(v4) => format!("{v4}:{}", addr.port()),
-        IpAddr::V6(v6) => format!("[{v6}]:{}", addr.port()),
-    }
-}
-
-fn build_http_client(trust_cert_path: Option<&Path>) -> Result<reqwest::Client, CoreError> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(15));
-    if let Some(path) = trust_cert_path {
-        let pem = std::fs::read(path).map_err(|err| {
-            CoreError::Config(format!(
-                "failed to read TLS certificate {} for internal HTTP trust: {err}",
-                path.display()
-            ))
-        })?;
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
-            .collect::<Result<_, _>>()
-            .map_err(|err| CoreError::Config(format!("invalid TLS certificate PEM: {err}")))?;
-        for cert in certs {
-            builder = builder.add_root_certificate(reqwest::Certificate::from_der(cert.as_ref())?);
-        }
-    }
-    Ok(builder.build()?)
-}
-
-fn tls_acceptor(config: &ServerConfig) -> Result<Option<TlsAcceptor>, CoreError> {
-    match (&config.tls_cert_path, &config.tls_key_path) {
-        (Some(cert), Some(key)) => Ok(Some(load_tls_acceptor(cert, key)?)),
-        (None, None) => Ok(None),
-        _ => Err(CoreError::Config(
-            "tls_cert_path and tls_key_path must be configured together".into(),
-        )),
-    }
-}
-
-fn scheme_urls(addr: SocketAddr, tls_enabled: bool) -> (String, String) {
-    let host = base_host(addr);
-    if tls_enabled {
+    let host = SocketAddr::new(ip, addr.port());
+    if tls {
         (format!("https://{host}"), format!("wss://{host}"))
     } else {
         (format!("http://{host}"), format!("ws://{host}"))
     }
 }
 
-fn with_http_layers(
-    router: Router,
-    config: &ServerConfig,
-    metrics: Arc<Metrics>,
-) -> Result<Router, CoreError> {
-    let rate_state = Arc::new(RateLimitState::new(config, metrics));
-    let timeout = Duration::from_millis(config.request_timeout_ms.max(1));
-    let router = router
-        .layer(DefaultBodyLimit::disable())
-        .layer(TraceLayer::new_for_http())
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            timeout,
-        ))
-        .layer(RequestBodyLimitLayer::new(config.max_request_body_bytes))
-        .layer(from_fn_with_state(rate_state, rate_limit_middleware));
-    let cors = CorsConfig::new(&config.cors_origins)?;
-    if cors.is_enabled() {
-        Ok(router.layer(from_fn_with_state(Arc::new(cors), cors_middleware)))
-    } else {
-        Ok(router)
+/// Client for Director and Cell calls. A configured TLS certificate is trusted,
+/// so a deployment using its own CA can reach its own nodes.
+fn internal_http_client(config: &ServerConfig) -> Result<reqwest::Client, CoreError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_millis(config.internal_request_timeout_ms));
+    if let Some(path) = &config.tls_cert_path {
+        let pem = std::fs::read(path).map_err(|error| {
+            CoreError::Config(format!("cannot read {}: {error}", path.display()))
+        })?;
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            let cert = cert
+                .map_err(|error| CoreError::Config(format!("invalid TLS certificate: {error}")))?;
+            builder = builder.add_root_certificate(reqwest::Certificate::from_der(&cert)?);
+        }
     }
+    Ok(builder.build()?)
 }
 
-fn spawn_serve(
+/// Everything the three roles set up the same way.
+struct Foundation {
     listener: TcpListener,
-    tls: Option<TlsAcceptor>,
-    app: Router,
+    tls: Option<TlsSettings>,
+    addr: SocketAddr,
+    http_url: String,
+    ws_url: String,
+    metrics: Arc<Metrics>,
+    http: reqwest::Client,
     cancel: CancellationToken,
-    tracker: &TaskTracker,
-) {
-    let listener = RelayListener::new(listener, tls);
+    tracker: TaskTracker,
+}
+
+async fn foundation(config: &ServerConfig) -> Result<Foundation, CoreError> {
+    config.validate()?;
+    init_crypto_provider();
+    let tls = match (&config.tls_cert_path, &config.tls_key_path) {
+        (Some(cert), Some(key)) => Some(TlsSettings {
+            acceptor: load_tls_acceptor(cert, key)?,
+            handshake_timeout: Duration::from_millis(config.tls_handshake_timeout_ms),
+            max_handshakes: config.max_tls_handshakes.get() as usize,
+        }),
+        (None, None) | (Some(_), None) | (None, Some(_)) => None,
+    };
+    let listener = TcpListener::bind(config.listen_addr).await?;
+    let addr = listener.local_addr()?;
+    let (http_url, ws_url) = base_urls(addr, tls.is_some());
+    Ok(Foundation {
+        listener,
+        tls,
+        addr,
+        http_url,
+        ws_url,
+        metrics: Arc::new(Metrics::new(config.role.as_str())),
+        http: internal_http_client(config)?,
+        cancel: CancellationToken::new(),
+        tracker: TaskTracker::new(),
+    })
+}
+
+fn serve(
+    app: Router,
+    config: &ServerConfig,
+    foundation: Foundation,
+) -> Result<(CancellationToken, TaskTracker), CoreError> {
+    let Foundation {
+        listener,
+        tls,
+        metrics,
+        cancel,
+        tracker,
+        ..
+    } = foundation;
+    let limits = Arc::new(RateLimitState::new(config, Arc::clone(&metrics)));
+    let app = app
+        .layer(DefaultBodyLimit::max(
+            usize::try_from(config.max_request_body_bytes).unwrap_or(usize::MAX),
+        ))
+        // The per-request span is enough; a second ERROR line for every 5xx answer would drown real failures.
+        .layer(TraceLayer::new_for_http().on_failure(()))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_millis(config.request_timeout_ms),
+        ))
+        .layer(from_fn_with_state(
+            Arc::clone(&limits),
+            rate_limit_middleware,
+        ));
+    let cors = CorsConfig::new(&config.cors_origins)?;
+    let app = if cors.is_enabled() {
+        app.layer(cors.layer())
+    } else {
+        app
+    };
+
+    let listener = RelayListener::new(listener, tls, &cancel, &tracker, &metrics)?;
+    let stop = cancel.clone();
     tracker.spawn(async move {
-        let shutdown = async move {
-            cancel.cancelled().await;
-        };
-        if let Err(err) = axum::serve(
+        let served = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<ClientAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
-        .await
-        {
-            tracing::error!(error = %err, "server exited with error");
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await;
+        if let Err(error) = served {
+            tracing::error!(error = %error, "server stopped with an error");
         }
     });
+    let stop = cancel.clone();
+    tracker.spawn(async move {
+        let mut sweep = tokio::time::interval(RATE_LIMIT_SWEEP);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = sweep.tick() => limits.forget_idle(),
+            }
+        }
+    });
+    Ok((cancel, tracker))
 }
 
-async fn open_store(data_dir: &Path) -> Result<Arc<dyn RelayStore>, CoreError> {
-    tokio::fs::create_dir_all(data_dir).await?;
-    let store = SqliteStore::open(data_dir.join("fast-relay.sqlite")).await?;
-    Ok(Arc::new(store))
+fn director_settings(config: &ServerConfig, internal_secret: String) -> DirectorSettings {
+    DirectorSettings {
+        role: config.role,
+        internal_secret,
+        admin_secret: config.admin_secret.clone(),
+        cell_timeout_ms: config.cell_timeout_ms,
+        lease_ttl_secs: config.lease_ttl_secs,
+        host_ticket_ttl_secs: config.host_ticket_ttl_secs,
+        push_concurrency: config.revoke_concurrency,
+        push_timeout: Duration::from_millis(config.revoke_cell_timeout_ms),
+        push_budget: Duration::from_millis(config.revoke_budget_ms),
+        maintenance_interval: Duration::from_millis(config.maintenance_interval_ms),
+        dead_cell_retention_ms: config.dead_cell_retention_ms,
+        revocation_retention_ms: config.revocation_retention_ms,
+        heartbeat_body_bytes: usize::try_from(config.heartbeat_body_bytes).unwrap_or(usize::MAX),
+        drain_default_grace_ms: config.drain_default_grace_ms,
+    }
 }
 
-/// Starts a single-process combined Director + Cell server.
+fn cell_settings(
+    config: &ServerConfig,
+    advertise_url: String,
+    internal_url: String,
+    internal_secret: String,
+) -> CellSettings {
+    CellSettings {
+        role: config.role,
+        cell_id: config.cell_id.clone(),
+        advertise_url,
+        internal_url,
+        internal_secret,
+        capacity: config.cell_capacity,
+        max_hosts: config.cell_max_hosts,
+        max_splices_per_endpoint: config.max_splices_per_endpoint,
+        host_timeout: Duration::from_millis(config.host_timeout_ms),
+        hello_timeout: Duration::from_millis(config.control_hello_timeout_ms),
+        control_idle_timeout: Duration::from_millis(config.control_idle_timeout_ms),
+        heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms),
+        auth_limits: AuthLimits {
+            expired_grace_ms: config.expired_auth_grace_ms,
+            keys_unavailable_grace_ms: config.keys_unavailable_grace_ms,
+        },
+        forward: ForwardLimits {
+            queue_frames: config.splice_queue_frames.get() as usize,
+            queue_bytes: config.splice_queue_bytes,
+            max_frame_bytes: relay_proto::MAX_SPLICE_FRAME_BYTES,
+            wedged_timeout: Duration::from_millis(config.splice_wedged_timeout_ms),
+            min_drain_bytes_per_sec: config.splice_min_drain_bytes_per_sec,
+        },
+    }
+}
+
+async fn open_director(
+    config: &ServerConfig,
+    internal_secret: String,
+    foundation: &Foundation,
+) -> Result<(Arc<DirectorState>, Arc<TokenAuthority>), CoreError> {
+    let target = config.database_target()?;
+    if !target.is_shared() {
+        tokio::fs::create_dir_all(&config.data_dir).await?;
+    }
+    let store = relay_store::open_store(&target, &config.pool_settings()).await?;
+    let authority = Arc::new(TokenAuthority::load(
+        config.signing_key_path.as_deref(),
+        Path::new(&config.data_dir),
+        &config.verify_key_paths,
+    )?);
+    let readiness = Readiness::new(ReadinessSettings {
+        timeout: Duration::from_millis(config.readiness_timeout_ms),
+        cache: Duration::from_millis(config.readiness_cache_ms),
+        grace: Duration::from_millis(config.readiness_grace_ms),
+    });
+    let director = DirectorState::new(
+        director_settings(config, internal_secret),
+        store,
+        Arc::clone(&authority),
+        Arc::clone(&foundation.metrics),
+        foundation.http.clone(),
+        readiness,
+        foundation.tracker.clone(),
+    );
+    Ok((director, authority))
+}
+
+fn with_ui<S: Clone + Send + Sync + 'static>(
+    app: Router<S>,
+    config: &ServerConfig,
+) -> Result<Router<S>, CoreError> {
+    match &config.ui_dir {
+        Some(dir) => Ok(app.merge(ui_routes(dir)?)),
+        None => Ok(app),
+    }
+}
+
+/// Starts a Director and a Cell in one process.
 ///
 /// # Errors
-/// Returns [`CoreError`] when configuration, key material, storage or binding fails.
+/// Returns [`CoreError`] when the configuration, key material, store or listener cannot be used.
 pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreError> {
-    init_crypto_provider();
-    let tls = tls_acceptor(&config)?;
-    let store = open_store(&config.data_dir).await?;
-    let authority = Arc::new(TokenAuthority::load_or_generate(&config.data_dir)?);
-    let listener = TcpListener::bind(config.listen_addr).await?;
-    let addr = listener.local_addr()?;
-    let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
-
-    let internal_secret = if config.internal_secret.trim().is_empty() {
-        random_id("internal")
-    } else {
-        config.internal_secret.clone()
-    };
-    let cell_id = if config.cell_id.trim().is_empty() {
-        "cell-local".to_owned()
-    } else {
-        config.cell_id.clone()
-    };
-    validate_cell_id(&cell_id)?;
+    let foundation = foundation(&config).await?;
+    // Nothing outside this process needs the secret of a single node.
+    let internal_secret = config
+        .internal_secret
+        .clone()
+        .unwrap_or_else(|| relay_proto::ids::random_id("internal"));
+    let (director, authority) =
+        open_director(&config, internal_secret.clone(), &foundation).await?;
     let advertise_url = config
         .advertise_url
         .clone()
-        .unwrap_or_else(|| ws_url.clone());
+        .unwrap_or_else(|| foundation.ws_url.clone());
     let internal_url = config
         .internal_url
         .clone()
-        .unwrap_or_else(|| http_url.clone());
-
-    let metrics = Arc::new(Metrics::default());
-    let observer = Arc::new(TrafficObserver::default());
-    let http = build_http_client(config.tls_cert_path.as_deref())?;
-    let cancel = CancellationToken::new();
-    let tracker = TaskTracker::new();
-
-    let director = Arc::new(DirectorState {
-        config: DirectorConfig {
-            role_label: Role::Combined.as_str().to_owned(),
-            internal_secret: internal_secret.clone(),
-            admin_secret: config.admin_secret.clone(),
-            cell_timeout_ms: config.cell_timeout_ms,
-            lease_ttl_secs: config.lease_ttl_secs,
-        },
-        store: store.clone(),
-        authority: authority.clone(),
-        metrics: metrics.clone(),
-        http: http.clone(),
-    });
-    let cell = build_cell_state(
-        CellConfig {
-            role_label: Role::Combined.as_str().to_owned(),
-            cell_id: cell_id.clone(),
-            advertise_url: advertise_url.clone(),
-            internal_url: internal_url.clone(),
-            internal_secret: internal_secret.clone(),
-            capacity: config.cell_capacity,
-            max_splices_per_endpoint: config.max_splices_per_endpoint,
-            host_timeout_ms: config.host_timeout_ms,
-            heartbeat_interval_ms: config.heartbeat_interval_ms,
-            director_url: http_url.clone(),
-            control_idle_timeout_ms: config.control_idle_timeout_ms,
-        },
-        TokenVerifier::Local(authority.clone()),
-        Some(store.clone()),
-        metrics.clone(),
-        observer,
-        http,
-        cancel.clone(),
-        tracker.clone(),
+        .unwrap_or_else(|| foundation.http_url.clone());
+    let cell = CellState::new(
+        cell_settings(&config, advertise_url, internal_url, internal_secret),
+        TokenVerifier::Local(Arc::clone(&authority)),
+        DirectorLink::Local(Arc::clone(&director)),
+        Arc::clone(&foundation.metrics),
+        config.process_queued_bytes,
+        foundation.cancel.clone(),
+        foundation.tracker.clone(),
     );
-
-    // Register the local cell immediately so /v1/resolve works as soon as we return.
-    store
-        .upsert_cell_heartbeat(&CellHeartbeat {
-            cell_id,
-            advertise_url,
-            internal_url,
-            capacity: config.cell_capacity,
-            active_splices: 0,
-            endpoints: Vec::new(),
-            draining: false,
-            now_unix_ms: now_unix_ms(),
-        })
-        .await?;
-
-    let metrics_for_handler = metrics.clone();
-    let mut app = Router::new()
-        .merge(director_api_routes().with_state(director.clone()))
-        .merge(cell_api_routes().with_state(cell.clone()))
-        .route(
-            "/healthz",
-            get(move || async move {
-                Json(HealthResponse {
-                    status: "ok".to_owned(),
-                    role: Role::Combined.as_str().to_owned(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                })
-            }),
-        )
-        .route(
-            "/metrics",
-            get(move || {
-                let metrics = metrics_for_handler.clone();
-                async move { metrics_response(&metrics) }
-            }),
-        );
-    if let Some(ui_dir) = &config.ui_dir {
-        app = app.merge(ui_routes(ui_dir)?);
+    director.attach_local_cell(&cell);
+    // Registered before the first request, so the node is usable as soon as this returns.
+    if let Err(down) = cell.heartbeat_once().await {
+        return Err(CoreError::Config(format!(
+            "the local cell could not register: {}",
+            down.0
+        )));
     }
-    let app = with_http_layers(app, &config, metrics)?;
 
-    spawn_serve(listener, tls, app, cancel.clone(), &tracker);
-    tracker.spawn(director_reaper_loop(director.clone(), cancel.clone()));
-    tracker.spawn(combined_heartbeat_loop(cell.clone(), store, cancel.clone()));
+    let director_routes = director_api_routes(director.settings.heartbeat_body_bytes)
+        .route("/healthz", get(director_health))
+        .route("/readyz", get(director_ready));
+    // Both halves write to one registry; the Cell's handler also refreshes its gauges.
+    let app = with_ui(director_routes, &config)?
+        .with_state(Arc::clone(&director))
+        .merge(
+            cell_api_routes()
+                .route("/metrics", get(cell_metrics))
+                .with_state(Arc::clone(&cell)),
+        );
 
+    let (addr, http_url, ws_url) = (
+        foundation.addr,
+        foundation.http_url.clone(),
+        foundation.ws_url.clone(),
+    );
+    let (cancel, tracker) = serve(app, &config, foundation)?;
+    tracker.spawn(Arc::clone(&director).run_maintenance(cancel.clone()));
+    tracker.spawn(Arc::clone(&cell).run_heartbeats());
     Ok(RunningServer {
         role: Role::Combined,
         addr,
         http_url,
         ws_url,
-        authority: Some(authority),
-        director: Some(director),
-        cell: Some(cell),
-        shutdown: Some(cancel),
+        cancel,
         tracker,
+        shutdown_grace: Duration::from_millis(config.shutdown_grace_ms),
     })
 }
 
-/// Starts a standalone Director control plane.
+/// Starts a standalone Director.
 ///
 /// # Errors
-/// Returns [`CoreError`] when configuration, key material, storage or binding fails.
+/// Returns [`CoreError`] when the configuration, key material, store or listener cannot be used.
 pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreError> {
-    init_crypto_provider();
-    if config.internal_secret.trim().is_empty() {
-        return Err(CoreError::Config(
-            "director role requires a non-empty internal_secret".into(),
-        ));
-    }
-    let tls = tls_acceptor(&config)?;
-    let store = open_store(&config.data_dir).await?;
-    let authority = Arc::new(TokenAuthority::load_or_generate(&config.data_dir)?);
-    let listener = TcpListener::bind(config.listen_addr).await?;
-    let addr = listener.local_addr()?;
-    let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
-    let metrics = Arc::new(Metrics::default());
-    let http = build_http_client(config.tls_cert_path.as_deref())?;
-    let cancel = CancellationToken::new();
-    let tracker = TaskTracker::new();
-
-    let director = Arc::new(DirectorState {
-        config: DirectorConfig {
-            role_label: Role::Director.as_str().to_owned(),
-            internal_secret: config.internal_secret.clone(),
-            admin_secret: config.admin_secret.clone(),
-            cell_timeout_ms: config.cell_timeout_ms,
-            lease_ttl_secs: config.lease_ttl_secs,
-        },
-        store,
-        authority: authority.clone(),
-        metrics: metrics.clone(),
-        http,
-    });
-
-    let mut app = Router::new()
-        .merge(director_api_routes())
+    let foundation = foundation(&config).await?;
+    let internal_secret = config
+        .internal_secret
+        .clone()
+        .ok_or_else(|| CoreError::Config("director role: internal_secret is required".into()))?;
+    let (director, _authority) = open_director(&config, internal_secret, &foundation).await?;
+    let routes = director_api_routes(director.settings.heartbeat_body_bytes)
         .route("/healthz", get(director_health))
+        .route("/readyz", get(director_ready))
         .route("/metrics", get(director_metrics));
-    if let Some(ui_dir) = &config.ui_dir {
-        app = app.merge(ui_routes(ui_dir)?);
-    }
-    let app = app.with_state(director.clone());
-    let app = with_http_layers(app, &config, metrics)?;
+    let app = with_ui(routes, &config)?.with_state(Arc::clone(&director));
 
-    spawn_serve(listener, tls, app, cancel.clone(), &tracker);
-    tracker.spawn(director_reaper_loop(director.clone(), cancel.clone()));
-
+    let (addr, http_url, ws_url) = (
+        foundation.addr,
+        foundation.http_url.clone(),
+        foundation.ws_url.clone(),
+    );
+    let (cancel, tracker) = serve(app, &config, foundation)?;
+    tracker.spawn(Arc::clone(&director).run_maintenance(cancel.clone()));
     Ok(RunningServer {
         role: Role::Director,
         addr,
         http_url,
         ws_url,
-        authority: Some(authority),
-        director: Some(director),
-        cell: None,
-        shutdown: Some(cancel),
+        cancel,
         tracker,
+        shutdown_grace: Duration::from_millis(config.shutdown_grace_ms),
     })
 }
 
-/// Starts a standalone Cell data plane that heartbeats to a Director.
+/// Starts a standalone Cell that reports to a Director.
 ///
 /// # Errors
-/// Returns [`CoreError`] when configuration, storage or binding fails.
+/// Returns [`CoreError`] when the configuration or listener cannot be used.
 pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError> {
-    init_crypto_provider();
+    let foundation = foundation(&config).await?;
+    let missing = |setting: &str| CoreError::Config(format!("cell role: {setting} is required"));
     let director_url = config
         .director_url
         .clone()
-        .ok_or_else(|| CoreError::Config("cell role requires director_url".into()))?;
-    if config.internal_secret.trim().is_empty() {
-        return Err(CoreError::Config(
-            "cell role requires a non-empty internal_secret".into(),
-        ));
-    }
-    let cell_id = if config.cell_id.trim().is_empty() {
-        return Err(CoreError::Config("cell role requires cell_id".into()));
-    } else {
-        config.cell_id.clone()
-    };
-    validate_cell_id(&cell_id)?;
-    let tls = tls_acceptor(&config)?;
-    let listener = TcpListener::bind(config.listen_addr).await?;
-    let addr = listener.local_addr()?;
-    let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
+        .ok_or_else(|| missing("director_url"))?;
+    let internal_secret = config
+        .internal_secret
+        .clone()
+        .ok_or_else(|| missing("internal_secret"))?;
+    let verifier = Arc::new(JwksVerifier::new(
+        &director_url,
+        foundation.http.clone(),
+        JwksSettings {
+            max_stale: Duration::from_millis(config.jwks_max_stale_ms),
+            retry_cooldown: Duration::from_millis(config.jwks_retry_cooldown_ms),
+            refresh_interval: Duration::from_millis(config.jwks_refresh_interval_ms),
+            initial_backoff_min: Duration::from_millis(config.jwks_initial_backoff_min_ms),
+            initial_backoff_max: Duration::from_millis(config.jwks_initial_backoff_max_ms),
+            request_timeout: Duration::from_millis(config.jwks_request_timeout_ms),
+            min_refetch_interval: Duration::from_millis(config.jwks_min_refetch_interval_ms),
+        },
+    ));
     let advertise_url = config
         .advertise_url
         .clone()
-        .unwrap_or_else(|| ws_url.clone());
+        .unwrap_or_else(|| foundation.ws_url.clone());
     let internal_url = config
         .internal_url
         .clone()
-        .unwrap_or_else(|| http_url.clone());
-    let metrics = Arc::new(Metrics::default());
-    let observer = Arc::new(TrafficObserver::default());
-    let http = build_http_client(config.tls_cert_path.as_deref())?;
-    let cancel = CancellationToken::new();
-    let tracker = TaskTracker::new();
-    let verifier = TokenVerifier::Jwks(Arc::new(JwksVerifier::new(&director_url, http.clone())));
-
-    let cell = build_cell_state(
-        CellConfig {
-            role_label: Role::Cell.as_str().to_owned(),
-            cell_id,
+        .unwrap_or_else(|| foundation.http_url.clone());
+    let cell = CellState::new(
+        cell_settings(
+            &config,
             advertise_url,
             internal_url,
-            internal_secret: config.internal_secret.clone(),
-            capacity: config.cell_capacity,
-            max_splices_per_endpoint: config.max_splices_per_endpoint,
-            host_timeout_ms: config.host_timeout_ms,
-            heartbeat_interval_ms: config.heartbeat_interval_ms,
-            director_url,
-            control_idle_timeout_ms: config.control_idle_timeout_ms,
+            internal_secret.clone(),
+        ),
+        TokenVerifier::Jwks(Arc::clone(&verifier)),
+        DirectorLink::Remote {
+            http: foundation.http.clone(),
+            base_url: director_url,
+            secret: internal_secret,
         },
-        verifier,
-        None,
-        metrics.clone(),
-        observer,
-        http,
-        cancel.clone(),
-        tracker.clone(),
+        Arc::clone(&foundation.metrics),
+        config.process_queued_bytes,
+        foundation.cancel.clone(),
+        foundation.tracker.clone(),
     );
-
-    let app = Router::new()
-        .merge(cell_api_routes())
+    let app = cell_api_routes()
         .route("/healthz", get(cell_health))
+        .route("/readyz", get(cell_ready))
         .route("/metrics", get(cell_metrics))
-        .with_state(cell.clone());
-    let app = with_http_layers(app, &config, metrics)?;
+        .with_state(Arc::clone(&cell));
 
-    spawn_serve(listener, tls, app, cancel.clone(), &tracker);
-    tracker.spawn(cell_http_heartbeat_loop(cell.clone(), cancel.clone()));
-
+    let (addr, http_url, ws_url) = (
+        foundation.addr,
+        foundation.http_url.clone(),
+        foundation.ws_url.clone(),
+    );
+    let (cancel, tracker) = serve(app, &config, foundation)?;
+    tracker.spawn(verifier.run_refresher(cancel.clone()));
+    tracker.spawn(Arc::clone(&cell).run_heartbeats());
     Ok(RunningServer {
         role: Role::Cell,
         addr,
         http_url,
         ws_url,
-        authority: None,
-        director: None,
-        cell: Some(cell),
-        shutdown: Some(cancel),
+        cancel,
         tracker,
+        shutdown_grace: Duration::from_millis(config.shutdown_grace_ms),
     })
 }
 
 /// Starts the server for the configured role.
 ///
 /// # Errors
-/// Returns [`CoreError`] when configuration, storage or binding fails.
+/// Returns [`CoreError`] when the configuration, key material, store or listener cannot be used.
 pub async fn start_server(config: ServerConfig) -> Result<RunningServer, CoreError> {
     match config.role {
         Role::Combined => start_combined(config).await,

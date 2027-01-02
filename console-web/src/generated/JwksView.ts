@@ -6,6 +6,6 @@ import type { JwkView } from "./JwkView";
  */
 export type JwksView = { 
 /**
- * Published public keys.
+ * Published public keys: the signing key first, then keys still accepted.
  */
 keys: Array<JwkView>, };

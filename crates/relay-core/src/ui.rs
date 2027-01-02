@@ -1,211 +1,71 @@
-//! Optional static file serving for a prebuilt `console-web` bundle.
+//! Optional static serving of a prebuilt console bundle.
 //!
-//! The Rust binary never embeds frontend assets at compile time. Operators can
-//! opt in at runtime with `--ui-dir <path>`; otherwise no UI routes are mounted.
+//! The binary embeds no frontend assets. An operator opts in at runtime with a
+//! directory; without one no UI route exists.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 use axum::Router;
-use axum::extract::Path as AxumPath;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::{HeaderValue, header};
+use axum::response::{Redirect, Response};
 use axum::routing::get;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::error::CoreError;
 
-// The Director address is operator-configurable (browsers may connect to
-// another host/port), so connect-src permits http(s)/ws(s) origins. The
-// standalone HTML shell also forbids framing and referrer leakage.
-const UI_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:";
+// The Director address is operator-configurable (a browser may talk to another
+// origin), so connect-src permits http(s) and ws(s) origins.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; \
+     frame-ancestors 'none'; base-uri 'self'";
 
-#[derive(Clone)]
-struct UiRoot {
-    dir: Arc<PathBuf>,
+/// The application shell must always be revalidated; fingerprinted assets never change.
+fn cache_control<B>(response: &Response<B>) -> Option<HeaderValue> {
+    let html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|content_type| content_type.starts_with("text/html"));
+    Some(HeaderValue::from_static(if html {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    }))
 }
 
-/// Builds static UI routes that serve `ui_dir` at `/ui` and redirect `/` to `/ui`.
+/// Routes serving `ui_dir` at `/ui`, with `/` redirecting there.
 ///
 /// # Errors
-/// Returns [`CoreError::Config`] when `ui_dir` is missing, not a directory, or
-/// does not contain `index.html`.
-pub fn ui_routes<S>(ui_dir: &Path) -> Result<Router<S>, CoreError>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    let dir = std::fs::canonicalize(ui_dir).map_err(|err| {
-        CoreError::Config(format!(
-            "ui_dir {} is not accessible: {err}",
-            ui_dir.display()
-        ))
-    })?;
-    if !dir.is_dir() {
-        return Err(CoreError::Config(format!(
-            "ui_dir {} is not a directory",
-            ui_dir.display()
-        )));
+/// Returns [`CoreError::Config`] when `ui_dir` is not a directory holding `index.html`.
+pub fn ui_routes<S: Clone + Send + Sync + 'static>(ui_dir: &Path) -> Result<Router<S>, CoreError> {
+    let unusable = |why: &str| CoreError::Config(format!("ui_dir {}: {why}", ui_dir.display()));
+    let root = std::fs::canonicalize(ui_dir).map_err(|error| unusable(&error.to_string()))?;
+    if !root.is_dir() {
+        return Err(unusable("not a directory"));
     }
-    if !dir.join("index.html").is_file() {
-        return Err(CoreError::Config(format!(
-            "ui_dir {} does not contain index.html",
-            ui_dir.display()
-        )));
+    let index = root.join("index.html");
+    if !index.is_file() {
+        return Err(unusable("does not contain index.html"));
     }
-    let state = UiRoot { dir: Arc::new(dir) };
-    let index_state = state.clone();
-    let slash_state = state.clone();
-    let path_state = state;
+    // Paths that are not files are client-side routes: hand back the application shell.
+    let bundle = ServeDir::new(&root)
+        .append_index_html_on_directories(true)
+        .fallback(ServeFile::new(index));
+    let fixed =
+        |name, value| SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value));
     Ok(Router::new()
-        .route("/", get(redirect_to_ui))
-        .route(
-            "/ui",
-            get(move || {
-                let state = index_state.clone();
-                async move { serve_index(&state).await }
-            }),
-        )
-        .route(
-            "/ui/",
-            get(move || {
-                let state = slash_state.clone();
-                async move { serve_index(&state).await }
-            }),
-        )
-        .route(
-            "/ui/{*path}",
-            get(move |AxumPath(path): AxumPath<String>| {
-                let state = path_state.clone();
-                async move { serve_relative(&state, &path).await }
-            }),
+        .route("/", get(|| async { Redirect::to("/ui") }))
+        .nest_service("/ui", bundle)
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            cache_control,
         ))
-}
-
-async fn redirect_to_ui() -> Redirect {
-    Redirect::to("/ui")
-}
-
-fn content_type_for(path: &Path) -> &'static str {
-    let extension = match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) => ext.to_ascii_lowercase(),
-        None => return "application/octet-stream",
-    };
-    match extension.as_str() {
-        "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" | "map" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "txt" | "md" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
-}
-
-fn cache_control_for(path: &Path) -> &'static str {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("html") => "no-cache",
-        _ => "public, max-age=31536000, immutable",
-    }
-}
-
-async fn serve_index(state: &UiRoot) -> Response {
-    let index = state.dir.join("index.html");
-    serve_file(&index).await
-}
-
-fn safe_relative_path(raw: &str) -> Option<PathBuf> {
-    let mut relative = PathBuf::new();
-    for segment in raw.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => return None,
-            other => {
-                if other.contains('\\') || other.contains('\0') {
-                    return None;
-                }
-                relative.push(other);
-            }
-        }
-    }
-    Some(relative)
-}
-
-fn has_extension(raw: &str) -> bool {
-    match raw.rsplit('/').next() {
-        Some(last) => last.contains('.'),
-        None => false,
-    }
-}
-
-async fn serve_relative(state: &UiRoot, raw: &str) -> Response {
-    let Some(relative) = safe_relative_path(raw) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let candidate = state.dir.join(&relative);
-    match tokio::fs::canonicalize(&candidate).await {
-        Ok(resolved) if resolved.starts_with(state.dir.as_path()) => {
-            match tokio::fs::metadata(&resolved).await {
-                Ok(metadata) if metadata.is_file() => serve_file(&resolved).await,
-                Ok(_) => spa_fallback_or_404(state, raw).await,
-                Err(_) => spa_fallback_or_404(state, raw).await,
-            }
-        }
-        Ok(_) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => spa_fallback_or_404(state, raw).await,
-    }
-}
-
-async fn spa_fallback_or_404(state: &UiRoot, raw: &str) -> Response {
-    if has_extension(raw) {
-        StatusCode::NOT_FOUND.into_response()
-    } else {
-        serve_index(state).await
-    }
-}
-
-async fn serve_file(path: &Path) -> Response {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "failed to read ui asset");
-            return StatusCode::NOT_FOUND.into_response();
-        }
-    };
-    let mut response = bytes.into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type_for(path)),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(cache_control_for(path)),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
-    {
-        headers.insert(
+        .layer(fixed(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(UI_CONTENT_SECURITY_POLICY),
-        );
-        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-        headers.insert(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
-    }
-    response
+            CONTENT_SECURITY_POLICY,
+        ))
+        .layer(fixed(header::X_FRAME_OPTIONS, "DENY"))
+        .layer(fixed(header::REFERRER_POLICY, "no-referrer"))
+        .layer(fixed(header::X_CONTENT_TYPE_OPTIONS, "nosniff")))
 }

@@ -1,18 +1,27 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
+import type { LeaseKind } from "./LeaseKind";
 
 /**
- * Director-internal lease verification request (`POST /v1/internal/leases/verify`).
+ * Cell → Director lease check (`POST /v1/internal/leases/verify`).
  */
 export type LeaseVerifyRequest = { 
 /**
- * Lease id to verify.
+ * Lease to check.
  */
 lease_id: string, 
 /**
- * Endpoint the splice claims to target.
+ * Kind the caller expects.
+ */
+kind: LeaseKind, 
+/**
+ * Endpoint the splice targets.
  */
 endpoint_id: string, 
 /**
- * Cell asking for verification.
+ * Cell asking.
  */
-cell_id: string, };
+cell_id: string, 
+/**
+ * Route epoch carried by the lease token.
+ */
+route_epoch: number, };

@@ -1,7 +1,7 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 /**
- * Strict request body for `POST /v1/resolve`.
+ * Request body for `POST /v1/resolve`.
  */
 export type ResolveRequest = { 
 /**

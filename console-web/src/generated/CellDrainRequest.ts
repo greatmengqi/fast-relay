@@ -5,6 +5,14 @@
  */
 export type CellDrainRequest = { 
 /**
- * Optional deadline in milliseconds after which active splices are closed.
+ * `true` drains the Cell, `false` lifts a drain.
  */
-deadline_ms?: number, };
+draining: boolean, 
+/**
+ * Absolute time after which remaining splices are closed.
+ */
+deadline_unix_ms?: number | null, 
+/**
+ * Which drain decision this is. It only grows.
+ */
+generation: number, };

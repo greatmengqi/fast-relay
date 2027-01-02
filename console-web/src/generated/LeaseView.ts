@@ -1,27 +1,32 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
+import type { LeaseKind } from "./LeaseKind";
 
 /**
- * Active lease summary exposed by `/v1/admin/status` for operator consoles.
+ * Active lease summary exposed by `/v1/admin/status`.
  */
 export type LeaseView = { 
 /**
- * Unique lease id (token `jti`).
+ * Unique lease id.
  */
 lease_id: string, 
+/**
+ * What the lease authorizes.
+ */
+kind: LeaseKind, 
 /**
  * Endpoint authorized by the lease.
  */
 endpoint_id: string, 
 /**
- * Cell that must receive the splice.
+ * Cell the lease is bound to.
  */
 cell_id: string, 
 /**
- * Original client subject.
+ * Subject the lease was issued to.
  */
 subject: string, 
 /**
- * Routing epoch at issue time.
+ * Route epoch at issue time.
  */
 epoch: number, 
 /**

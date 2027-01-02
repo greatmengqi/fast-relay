@@ -1,754 +1,482 @@
-//! SQLite implementation of [`RelayStore`] built on `sqlx`.
+//! SQLite backend for a single node.
 
 use std::future::Future;
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
-use relay_proto::LeaseGrant;
-use sqlx::Row;
-use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
-    SqliteSynchronous,
+use relay_proto::{
+    ActiveLease, CellAdmissionState, FencedSeat, LeaseGrant, LeaseKind, SeatState, SeatView,
 };
+use sqlx::pool::PoolConnection;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Sqlite, SqlitePool};
 
-use crate::models::{CellHeartbeat, CellRecord, LeaseRecord, RouteRecord, RouteResolution};
-use crate::{RelayStore, StoreError, StoreFuture, WalCheckpointMode};
+use crate::StoreError;
+use crate::admission::{Intent, Selector};
+use crate::delegate::delegate_store;
+use crate::dialect::{
+    Candidate, CellPulse, Dialect, PlacementCell, PlacementRow, Sql, StoredIntent,
+};
+use crate::engine::Engine;
+use crate::models::{
+    CellHeartbeat, CellRecord, LeaseRecord, MaintenancePolicy, MaintenanceReport, RouteRecord,
+};
+use crate::portable::impl_dialect;
+use crate::seat::SeatCursor;
+use crate::txn::{ConnFate, DbError, FailureClass, SavepointStep, TxBackend, TxVerb};
 
-const SQLITE_BUSY: i64 = 5;
-const BUSY_RETRY_MAX_ATTEMPTS: u32 = 6;
-const BUSY_RETRY_BASE_MS: u64 = 10;
-const BUSY_RETRY_MAX_MS: u64 = 200;
+const STATEMENT_LIMIT: Duration = Duration::from_secs(30);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Expired leases are kept this long so a late check still answers "expired".
+pub(crate) const EXPIRED_LEASE_GRACE_MS: u64 = 60_000;
 
-/// SQLite-backed [`RelayStore`].
-#[derive(Debug, Clone)]
-pub struct SqliteStore {
+/// Transaction backend of [`SqliteStore`], for callers that run their own
+/// statements under the store's retry and lost-reply rules.
+pub struct SqliteBackend {
     pool: SqlitePool,
+    operations: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for SqliteBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteBackend").finish_non_exhaustive()
+    }
+}
+
+impl SqliteBackend {
+    fn limit(&self) -> Duration {
+        self.operations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        STATEMENT_LIMIT
+    }
+
+    /// Number of store primitives issued so far. Each is a fixed number of
+    /// statements, so this counts round trips up to a constant factor.
+    #[must_use]
+    pub fn operations(&self) -> u64 {
+        self.operations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Awaits one caller statement under the store's reply deadline and
+    /// classifies its failure.
+    ///
+    /// # Errors
+    /// Returns the classified failure, or a lost-reply failure when no reply
+    /// arrived in time.
+    pub async fn guard<T>(
+        &self,
+        statement: impl Future<Output = Result<T, sqlx::Error>> + Send,
+    ) -> Result<T, DbError> {
+        timed(STATEMENT_LIMIT, statement).await
+    }
+
+    /// Classifies a driver error the way the store does.
+    #[must_use]
+    pub fn classify(error: &sqlx::Error) -> DbError {
+        let (class, code) = match error {
+            sqlx::Error::Database(database) => {
+                let code = database.code().map(|code| code.into_owned());
+                let primary = code
+                    .as_deref()
+                    .and_then(|code| code.parse::<u32>().ok())
+                    .map(|code| code & 0xff);
+                let class = match primary {
+                    // SQLITE_BUSY and SQLITE_LOCKED: another writer holds the database.
+                    Some(5 | 6) => FailureClass::Retryable,
+                    // SQLITE_CONSTRAINT.
+                    Some(19) => FailureClass::Conflict,
+                    Some(_) | None => FailureClass::Fatal,
+                };
+                (class, code)
+            }
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
+                (FailureClass::Unavailable, None)
+            }
+            sqlx::Error::Io(_) | sqlx::Error::WorkerCrashed => (FailureClass::LostReply, None),
+            // The driver's error type is open-ended; anything it adds later is fatal until classified.
+            sqlx::Error::Configuration(_)
+            | sqlx::Error::InvalidArgument(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::Protocol(_)
+            | sqlx::Error::RowNotFound
+            | sqlx::Error::TypeNotFound { .. }
+            | sqlx::Error::ColumnIndexOutOfBounds { .. }
+            | sqlx::Error::ColumnNotFound(_)
+            | sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::Encode(_)
+            | sqlx::Error::Decode(_)
+            | sqlx::Error::AnyDriverError(_)
+            | sqlx::Error::Migrate(_)
+            | sqlx::Error::InvalidSavePointStatement
+            | sqlx::Error::BeginFailed
+            | _ => (FailureClass::Fatal, None),
+        };
+        DbError::new(class, code.as_deref(), error.to_string())
+    }
+}
+
+fn json_list(items: &[String]) -> String {
+    serde_json::Value::from(items).to_string()
+}
+
+async fn plain(conn: &mut PoolConnection<Sqlite>, sql: &'static str) -> Sql<()> {
+    timed(STATEMENT_LIMIT, async move {
+        sqlx::query(sql).execute(&mut **conn).await.map(|_| ())
+    })
+    .await
+}
+
+impl TxBackend for SqliteBackend {
+    type Conn = PoolConnection<Sqlite>;
+
+    async fn acquire(&self) -> Sql<Self::Conn> {
+        self.pool
+            .acquire()
+            .await
+            .map_err(|error| Self::classify(&error))
+    }
+
+    async fn control(&self, conn: &mut Self::Conn, verb: TxVerb) -> Sql<()> {
+        plain(
+            conn,
+            match verb {
+                // IMMEDIATE takes the write lock up front, so two writers queue
+                // instead of deadlocking on a lock upgrade.
+                TxVerb::Begin => "BEGIN IMMEDIATE",
+                TxVerb::Commit => "COMMIT",
+                TxVerb::Rollback => "ROLLBACK",
+            },
+        )
+        .await
+    }
+
+    async fn savepoint(&self, conn: &mut Self::Conn, step: SavepointStep) -> Sql<()> {
+        match step {
+            SavepointStep::Open => plain(conn, "SAVEPOINT step").await,
+            SavepointStep::Release => plain(conn, "RELEASE SAVEPOINT step").await,
+            SavepointStep::Undo => {
+                plain(conn, "ROLLBACK TO SAVEPOINT step").await?;
+                plain(conn, "RELEASE SAVEPOINT step").await
+            }
+        }
+    }
+
+    async fn reset_plans(&self, _conn: &mut Self::Conn) {}
+
+    fn release(&self, mut conn: Self::Conn, fate: ConnFate) {
+        match fate {
+            ConnFate::Reuse => {}
+            ConnFate::Destroy => conn.close_on_drop(),
+        }
+    }
+}
+
+impl_dialect! {
+    dialect = SqliteBackend,
+    row = sqlx::sqlite::SqliteRow,
+    for_update = "",
+    list = "json_each($1)",
+    bind_list = json_list,
+    specific = {
+        fn insert_placeholder_cells(&self, c: &mut Self::Conn, cell_ids: &[String], now_ms: u64) -> impl Future<Output = Sql<()>> + Send {
+            timed(self.limit(), async move {
+                for cell_id in cell_ids {
+                    sqlx::query(
+                        "INSERT INTO cells (cell_id, advertise_url, internal_url, capacity, max_hosts, active_splices,
+                            incarnation, incarnations_seen, ready, draining, drain_deadline_ms, admission,
+                            last_heartbeat_ms, seat_incarnation, seat_seq, created_at_ms, updated_at_ms)
+                         VALUES ($1, '', '', 1, 1, 0, '', 0, FALSE, FALSE, NULL, 'migration_only', 0, NULL, 0, $2, $2)",
+                    )
+                    .bind(cell_id)
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                }
+                Ok(())
+            })
+        }
+
+        fn set_admissions(&self, c: &mut Self::Conn, states: &[(String, CellAdmissionState)], now_ms: u64) -> impl Future<Output = Sql<()>> + Send {
+            timed(self.limit(), async move {
+                for (cell_id, state) in states {
+                    sqlx::query("UPDATE cells SET admission = $2, updated_at_ms = $3 WHERE cell_id = $1")
+                        .bind(cell_id)
+                        .bind(state.as_str())
+                        .bind(db(now_ms))
+                        .execute(&mut **c)
+                        .await?;
+                }
+                Ok(())
+            })
+        }
+
+        fn lock_endpoints(&self, c: &mut Self::Conn, endpoints: &[String]) -> impl Future<Output = Sql<Vec<(String, u64)>>> + Send {
+            timed(self.limit(), async move {
+                let list = json_list(endpoints);
+                sqlx::query(
+                    "INSERT INTO route_epochs (endpoint_id, epoch) SELECT value, 0 FROM json_each($1) WHERE TRUE
+                     ON CONFLICT (endpoint_id) DO NOTHING",
+                )
+                .bind(&list)
+                .execute(&mut **c)
+                .await?;
+                sqlx::query(
+                    "SELECT endpoint_id, epoch FROM route_epochs
+                     WHERE endpoint_id IN (SELECT value FROM json_each($1)) ORDER BY endpoint_id",
+                )
+                .bind(&list)
+                .fetch_all(&mut **c)
+                .await?
+                .iter()
+                .map(|row| Ok((row.try_get("endpoint_id")?, num(row, "epoch")?)))
+                .collect()
+            })
+        }
+
+        fn raise_epochs(&self, c: &mut Self::Conn, epochs: &[(String, u64)]) -> impl Future<Output = Sql<()>> + Send {
+            timed(self.limit(), async move {
+                for (endpoint_id, epoch) in epochs {
+                    sqlx::query("UPDATE route_epochs SET epoch = MAX(epoch, $2) WHERE endpoint_id = $1")
+                        .bind(endpoint_id)
+                        .bind(db(*epoch))
+                        .execute(&mut **c)
+                        .await?;
+                }
+                Ok(())
+            })
+        }
+
+        fn write_seats(&self, c: &mut Self::Conn, cell_id: &str, upserts: &[SeatView], removals: &[String], now_ms: u64) -> impl Future<Output = Sql<()>> + Send {
+            timed(self.limit(), async move {
+                for seat in upserts {
+                    sqlx::query(
+                        "INSERT INTO seats (cell_id, endpoint_id, route_epoch, generation, state, joined_at_ms,
+                            host_public_key, fenced_at_ms, updated_at_ms)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8)
+                         ON CONFLICT (cell_id, endpoint_id) DO UPDATE SET
+                            route_epoch = excluded.route_epoch, state = excluded.state,
+                            joined_at_ms = excluded.joined_at_ms, host_public_key = excluded.host_public_key,
+                            updated_at_ms = excluded.updated_at_ms,
+                            fenced_at_ms = CASE WHEN seats.generation = excluded.generation THEN seats.fenced_at_ms ELSE NULL END,
+                            generation = excluded.generation",
+                    )
+                    .bind(cell_id)
+                    .bind(&seat.endpoint_id)
+                    .bind(seat.route_epoch.map(db))
+                    .bind(db(seat.generation))
+                    .bind(seat.state.as_str())
+                    .bind(db(seat.joined_at_unix_ms))
+                    .bind(&seat.host_public_key)
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                }
+                if !removals.is_empty() {
+                    sqlx::query("DELETE FROM seats WHERE cell_id = $2 AND endpoint_id IN (SELECT value FROM json_each($1))")
+                        .bind(json_list(removals))
+                        .bind(cell_id)
+                        .execute(&mut **c)
+                        .await?;
+                }
+                Ok(())
+            })
+        }
+
+        fn fence_seats(&self, c: &mut Self::Conn, targets: &[(String, String)], now_ms: u64) -> impl Future<Output = Sql<()>> + Send {
+            timed(self.limit(), async move {
+                for (cell_id, endpoint_id) in targets {
+                    sqlx::query(
+                        "UPDATE seats SET fenced_at_ms = COALESCE(fenced_at_ms, $3) WHERE cell_id = $1 AND endpoint_id = $2",
+                    )
+                    .bind(cell_id)
+                    .bind(endpoint_id)
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                }
+                Ok(())
+            })
+        }
+
+        fn write_routes(&self, c: &mut Self::Conn, routes: &[(String, String, u64)], now_ms: u64) -> impl Future<Output = Sql<()>> + Send {
+            timed(self.limit(), async move {
+                for (endpoint_id, cell_id, epoch) in routes {
+                    sqlx::query(
+                        "INSERT INTO routes (endpoint_id, cell_id, epoch, updated_at_ms) VALUES ($1, $2, $3, $4)
+                         ON CONFLICT (endpoint_id) DO UPDATE SET cell_id = excluded.cell_id, epoch = excluded.epoch,
+                            updated_at_ms = excluded.updated_at_ms",
+                    )
+                    .bind(endpoint_id)
+                    .bind(cell_id)
+                    .bind(db(*epoch))
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                }
+                Ok(())
+            })
+        }
+
+        fn revoked_among(&self, c: &mut Self::Conn, active: &[ActiveLease]) -> impl Future<Output = Sql<Vec<String>>> + Send {
+            timed(self.limit(), async move {
+                let rows: Vec<serde_json::Value> = active
+                    .iter()
+                    .map(|lease| serde_json::json!([lease.lease_id, lease.endpoint_id, db(lease.issued_at_unix_ms)]))
+                    .collect();
+                sqlx::query(
+                    "SELECT a.lease_id FROM (
+                        SELECT json_extract(value, '$[0]') AS lease_id, json_extract(value, '$[1]') AS endpoint_id,
+                               json_extract(value, '$[2]') AS issued_at_ms
+                        FROM json_each($1)) a
+                     WHERE EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id = a.lease_id)
+                        OR EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id IS NULL
+                                   AND r.endpoint_id = a.endpoint_id AND r.revoked_at_ms >= a.issued_at_ms)
+                     ORDER BY a.lease_id",
+                )
+                .bind(serde_json::Value::from(rows).to_string())
+                .fetch_all(&mut **c)
+                .await?
+                .iter()
+                .map(|row| row.try_get("lease_id"))
+                .collect()
+            })
+        }
+
+        fn try_maintenance_lock(&self, _c: &mut Self::Conn) -> impl Future<Output = Sql<bool>> + Send {
+            // The transaction already holds SQLite's single write lock.
+            std::future::ready(Ok(true))
+        }
+
+        fn purge(&self, c: &mut Self::Conn, policy: &MaintenancePolicy) -> impl Future<Output = Sql<MaintenanceReport>> + Send {
+            timed(self.limit(), async move {
+                let now = policy.now_ms;
+                let dead_before = db(now.saturating_sub(policy.dead_cell_retention_ms));
+                let dead = "SELECT cell_id FROM cells WHERE last_heartbeat_ms > 0 AND last_heartbeat_ms < $1";
+                sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE cells SET seat_incarnation = NULL, seat_seq = 0 WHERE cell_id IN ({dead})")))
+                    .bind(dead_before)
+                    .execute(&mut **c)
+                    .await?;
+                let seats = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM seats WHERE cell_id IN ({dead})")))
+                    .bind(dead_before)
+                    .execute(&mut **c)
+                    .await?;
+                let routes = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM routes WHERE cell_id IN ({dead})")))
+                    .bind(dead_before)
+                    .execute(&mut **c)
+                    .await?;
+                let leases = sqlx::query("DELETE FROM leases WHERE expires_at_ms < $1")
+                    .bind(db(now.saturating_sub(EXPIRED_LEASE_GRACE_MS)))
+                    .execute(&mut **c)
+                    .await?;
+                let revocations = sqlx::query("DELETE FROM revocations WHERE revoked_at_ms < $1")
+                    .bind(db(now.saturating_sub(policy.revocation_retention_ms)))
+                    .execute(&mut **c)
+                    .await?;
+                let tokens = sqlx::query("DELETE FROM revoked_tokens WHERE expires_at_ms < $1")
+                    .bind(db(now))
+                    .execute(&mut **c)
+                    .await?;
+                Ok(MaintenanceReport {
+                    ran: true,
+                    leases: leases.rows_affected(),
+                    revocations: revocations.rows_affected(),
+                    revoked_tokens: tokens.rows_affected(),
+                    routes: routes.rows_affected(),
+                    seats: seats.rows_affected(),
+                })
+            })
+        }
+    }
+}
+
+/// SQLite-backed store for a single node.
+pub struct SqliteStore {
+    engine: Engine<SqliteBackend>,
+}
+
+impl std::fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteStore").finish_non_exhaustive()
+    }
 }
 
 impl SqliteStore {
-    /// Opens (or creates) a SQLite database file and applies the embedded migration.
+    /// Opens (creating it if needed) the database file at `path`.
     ///
     /// # Errors
     /// Returns [`StoreError`] when the file cannot be opened or migrated.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-        Self::connect(options, 5).await
+            .busy_timeout(BUSY_TIMEOUT);
+        Self::with_options(options, 8).await
     }
 
-    /// Opens an in-memory SQLite database (intended for lightweight unit tests).
+    /// Opens a private in-memory database.
     ///
     /// # Errors
-    /// Returns [`StoreError`] when the database cannot be created or migrated.
-    pub async fn open_in_memory() -> Result<Self, StoreError> {
-        let options = SqliteConnectOptions::new()
-            .in_memory(true)
-            .busy_timeout(Duration::from_secs(5));
-        Self::connect(options, 1).await
+    /// Returns [`StoreError`] when the database cannot be created.
+    pub async fn in_memory() -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .map_err(|error| StoreError::Config(error.to_string()))?;
+        // One connection: every connection to `:memory:` is its own database.
+        Self::with_options(options, 1).await
     }
 
-    async fn connect(
+    async fn with_options(
         options: SqliteConnectOptions,
-        max_connections: u32,
+        connections: u32,
     ) -> Result<Self, StoreError> {
         let pool = SqlitePoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(Duration::from_secs(10))
+            .max_connections(connections)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(options)
-            .await?;
-        sqlx::migrate!("./migrations")
-            .run(&pool)
             .await
-            .map_err(|err| StoreError::Migration(err.to_string()))?;
-        Ok(Self { pool })
+            .map_err(|error| SqliteBackend::classify(&error))?;
+        migrate(&pool).await?;
+        Ok(Self {
+            engine: Engine::new(SqliteBackend {
+                pool,
+                operations: std::sync::atomic::AtomicU64::new(0),
+            }),
+        })
     }
 
-    /// Returns a reference to the underlying pool (for diagnostics/tests).
+    /// Transaction backend of this store.
     #[must_use]
-    pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+    pub const fn backend(&self) -> &SqliteBackend {
+        self.engine.dialect()
+    }
+
+    /// Closes every pooled connection.
+    pub async fn close(&self) {
+        self.engine.dialect().pool.close().await;
     }
 }
 
-async fn with_busy_retry<T, F, Fut>(mut operation: F) -> Result<T, StoreError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, StoreError>>,
-{
-    let mut retries = 0_u32;
-    loop {
-        match operation().await {
-            Ok(value) => return Ok(value),
-            Err(err) if is_busy_error(&err) && retries < BUSY_RETRY_MAX_ATTEMPTS => {
-                let delay_ms = BUSY_RETRY_BASE_MS
-                    .saturating_mul(1_u64 << retries.min(5))
-                    .min(BUSY_RETRY_MAX_MS);
-                retries = retries.saturating_add(1);
-                tracing::debug!(attempt = retries, delay_ms, "sqlite write busy; retrying");
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn is_busy_error(err: &StoreError) -> bool {
-    match err {
-        StoreError::Database(database_error) => {
-            database_error.as_database_error().is_some_and(|error| {
-                let busy_code = error
-                    .code()
-                    .and_then(|code| code.parse::<i64>().ok())
-                    .is_some_and(|code| (code & 0xff) == SQLITE_BUSY);
-                busy_code || error.message().contains("database is locked")
-            })
-        }
-        StoreError::Migration(_) | StoreError::Io(_) | StoreError::Config(_) => false,
-    }
-}
-
-fn to_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-fn to_u64(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
-}
-
-fn opt_to_u64(value: Option<i64>) -> Option<u64> {
-    value.map(to_u64)
-}
-
-fn as_u32(value: i64) -> u32 {
-    u32::try_from(value).unwrap_or(0)
-}
-
-fn row_to_cell(row: &SqliteRow, endpoints: Vec<String>) -> Result<CellRecord, StoreError> {
-    Ok(CellRecord {
-        cell_id: row.try_get("cell_id")?,
-        advertise_url: row.try_get("advertise_url")?,
-        internal_url: row.try_get("internal_url")?,
-        capacity: as_u32(row.try_get("capacity")?),
-        active_splices: as_u32(row.try_get("active_splices")?),
-        epoch: to_u64(row.try_get("epoch")?),
-        draining: row.try_get::<i64, _>("draining")? != 0,
-        healthy: row.try_get::<i64, _>("healthy")? != 0,
-        last_heartbeat_unix_ms: to_u64(row.try_get("last_heartbeat_ms")?),
-        endpoints,
-    })
-}
-
-fn row_to_route(row: &SqliteRow) -> Result<RouteRecord, StoreError> {
-    Ok(RouteRecord {
-        endpoint_id: row.try_get("endpoint_id")?,
-        cell_id: row.try_get("cell_id")?,
-        epoch: to_u64(row.try_get("epoch")?),
-        updated_at_unix_ms: to_u64(row.try_get("updated_at_ms")?),
-    })
-}
-
-fn row_to_lease(row: &SqliteRow) -> Result<LeaseRecord, StoreError> {
-    Ok(LeaseRecord {
-        lease_id: row.try_get("lease_id")?,
-        endpoint_id: row.try_get("endpoint_id")?,
-        cell_id: row.try_get("cell_id")?,
-        subject: row.try_get("subject")?,
-        epoch: to_u64(row.try_get("epoch")?),
-        issued_at_unix_ms: to_u64(row.try_get("issued_at_ms")?),
-        expires_at_unix_ms: to_u64(row.try_get("expires_at_ms")?),
-        revoked_at_unix_ms: opt_to_u64(row.try_get("revoked_at_ms")?),
-    })
-}
-
-async fn fetch_endpoints(
-    conn: &mut sqlx::SqliteConnection,
-    cell_id: &str,
-) -> Result<Vec<String>, StoreError> {
-    let rows = sqlx::query(
-        "SELECT endpoint_id FROM cell_endpoints WHERE cell_id = ? ORDER BY endpoint_id",
-    )
-    .bind(cell_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut endpoints = Vec::with_capacity(rows.len());
-    for row in rows {
-        endpoints.push(row.try_get::<String, _>("endpoint_id")?);
-    }
-    Ok(endpoints)
-}
-
-async fn fetch_cell(
-    conn: &mut sqlx::SqliteConnection,
-    cell_id: &str,
-) -> Result<Option<CellRecord>, StoreError> {
-    let row = sqlx::query("SELECT * FROM cells WHERE cell_id = ?")
-        .bind(cell_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let endpoints = fetch_endpoints(&mut *conn, cell_id).await?;
-    Ok(Some(row_to_cell(&row, endpoints)?))
-}
-
-async fn sync_cell_routes_tx(
-    conn: &mut sqlx::SqliteConnection,
-    cell_id: &str,
-    endpoints: &[String],
-    now_ms: i64,
-) -> Result<(), StoreError> {
-    let existing_rows = sqlx::query("SELECT endpoint_id FROM cell_endpoints WHERE cell_id = ?")
-        .bind(cell_id)
-        .fetch_all(&mut *conn)
-        .await?;
-    let mut existing = Vec::with_capacity(existing_rows.len());
-    for row in existing_rows {
-        existing.push(row.try_get::<String, _>("endpoint_id")?);
-    }
-
-    for old in &existing {
-        if !endpoints.contains(old) {
-            sqlx::query("DELETE FROM cell_endpoints WHERE cell_id = ? AND endpoint_id = ?")
-                .bind(cell_id)
-                .bind(old)
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("DELETE FROM routes WHERE cell_id = ? AND endpoint_id = ?")
-                .bind(cell_id)
-                .bind(old)
-                .execute(&mut *conn)
-                .await?;
-        }
-    }
-
-    for endpoint in endpoints {
-        sqlx::query(
-            "INSERT INTO cell_endpoints (cell_id, endpoint_id, updated_at_ms)
-             VALUES (?, ?, ?)
-             ON CONFLICT(cell_id, endpoint_id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(cell_id)
-        .bind(endpoint)
-        .bind(now_ms)
-        .execute(&mut *conn)
-        .await?;
-
-        let route = sqlx::query("SELECT cell_id, epoch FROM routes WHERE endpoint_id = ?")
-            .bind(endpoint)
-            .fetch_optional(&mut *conn)
-            .await?;
-        match route {
-            None => {
-                sqlx::query(
-                    "INSERT INTO routes (endpoint_id, cell_id, epoch, updated_at_ms)
-                     VALUES (?, ?, 1, ?)",
-                )
-                .bind(endpoint)
-                .bind(cell_id)
-                .bind(now_ms)
-                .execute(&mut *conn)
-                .await?;
-            }
-            Some(route) => {
-                let current_cell: String = route.try_get("cell_id")?;
-                if current_cell != cell_id {
-                    let current =
-                        sqlx::query("SELECT healthy, draining FROM cells WHERE cell_id = ?")
-                            .bind(&current_cell)
-                            .fetch_optional(&mut *conn)
-                            .await?;
-                    let eligible = match current {
-                        Some(row) => {
-                            row.try_get::<i64, _>("healthy")? != 0
-                                && row.try_get::<i64, _>("draining")? == 0
-                        }
-                        None => false,
-                    };
-                    if !eligible {
-                        let epoch: i64 = route.try_get("epoch")?;
-                        sqlx::query(
-                            "UPDATE routes SET cell_id = ?, epoch = ?, updated_at_ms = ?
-                             WHERE endpoint_id = ?",
-                        )
-                        .bind(cell_id)
-                        .bind(epoch.saturating_add(1))
-                        .bind(now_ms)
-                        .bind(endpoint)
-                        .execute(&mut *conn)
-                        .await?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-impl RelayStore for SqliteStore {
-    fn upsert_cell_heartbeat<'a>(&'a self, hb: &'a CellHeartbeat) -> StoreFuture<'a, CellRecord> {
-        Box::pin(with_busy_retry(move || async move {
-            let now = to_i64(hb.now_unix_ms);
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-
-            let existing =
-                sqlx::query("SELECT epoch, healthy, draining FROM cells WHERE cell_id = ?")
-                    .bind(&hb.cell_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-
-            let (epoch, draining) = match existing {
-                Some(row) => {
-                    let old_epoch: i64 = row.try_get("epoch")?;
-                    let was_healthy = row.try_get::<i64, _>("healthy")? != 0;
-                    let draining = row.try_get::<i64, _>("draining")? != 0;
-                    let epoch = if was_healthy {
-                        old_epoch
-                    } else {
-                        old_epoch.saturating_add(1)
-                    };
-                    (epoch, draining)
-                }
-                None => (1_i64, hb.draining),
-            };
-
-            sqlx::query(
-                "INSERT INTO cells (
-                    cell_id, advertise_url, internal_url, capacity, active_splices,
-                    epoch, draining, healthy, last_heartbeat_ms, created_at_ms, updated_at_ms
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                 ON CONFLICT(cell_id) DO UPDATE SET
-                    advertise_url = excluded.advertise_url,
-                    internal_url = excluded.internal_url,
-                    capacity = excluded.capacity,
-                    active_splices = excluded.active_splices,
-                    epoch = excluded.epoch,
-                    draining = excluded.draining,
-                    healthy = 1,
-                    last_heartbeat_ms = excluded.last_heartbeat_ms,
-                    updated_at_ms = excluded.updated_at_ms",
-            )
-            .bind(&hb.cell_id)
-            .bind(&hb.advertise_url)
-            .bind(&hb.internal_url)
-            .bind(i64::from(hb.capacity))
-            .bind(i64::from(hb.active_splices))
-            .bind(epoch)
-            .bind(i64::from(draining))
-            .bind(now)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-
-            sync_cell_routes_tx(&mut tx, &hb.cell_id, &hb.endpoints, now).await?;
-
-            let cell = fetch_cell(&mut tx, &hb.cell_id)
-                .await?
-                .ok_or_else(|| StoreError::Config("cell disappeared during upsert".into()))?;
-            tx.commit().await?;
-            Ok(cell)
-        }))
-    }
-
-    fn reap_unhealthy_cells<'a>(
-        &'a self,
-        cutoff_ms: u64,
-        now_ms: u64,
-    ) -> StoreFuture<'a, Vec<String>> {
-        Box::pin(with_busy_retry(move || async move {
-            let cutoff = to_i64(cutoff_ms);
-            let now = to_i64(now_ms);
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let rows = sqlx::query(
-                "SELECT cell_id FROM cells WHERE healthy = 1 AND last_heartbeat_ms < ?",
-            )
-            .bind(cutoff)
-            .fetch_all(&mut *tx)
-            .await?;
-            let mut removed = Vec::with_capacity(rows.len());
-            for row in rows {
-                let cell_id: String = row.try_get("cell_id")?;
-                sqlx::query("UPDATE cells SET healthy = 0, updated_at_ms = ? WHERE cell_id = ?")
-                    .bind(now)
-                    .bind(&cell_id)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("DELETE FROM cell_endpoints WHERE cell_id = ?")
-                    .bind(&cell_id)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("DELETE FROM routes WHERE cell_id = ?")
-                    .bind(&cell_id)
-                    .execute(&mut *tx)
-                    .await?;
-                removed.push(cell_id);
-            }
-            tx.commit().await?;
-            Ok(removed)
-        }))
-    }
-
-    fn list_cells(&self) -> StoreFuture<'_, Vec<CellRecord>> {
-        Box::pin(async move {
-            let rows = sqlx::query("SELECT * FROM cells ORDER BY cell_id")
-                .fetch_all(&self.pool)
-                .await?;
-            let mut cells = Vec::with_capacity(rows.len());
-            let mut conn = self.pool.acquire().await?;
-            for row in rows {
-                let cell_id: String = row.try_get("cell_id")?;
-                let endpoints = fetch_endpoints(&mut conn, &cell_id).await?;
-                cells.push(row_to_cell(&row, endpoints)?);
-            }
-            Ok(cells)
+/// Applies the embedded migrations. A database written by an incompatible
+/// earlier release fails the checksum of its first migration and is refused.
+async fn migrate(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::migrate!("./migrations/sqlite")
+        .run(pool)
+        .await
+        .map_err(|error| {
+            StoreError::Migration(format!(
+                "{error}; an incompatible database must be removed or replaced"
+            ))
         })
-    }
-
-    fn get_cell<'a>(&'a self, cell_id: &'a str) -> StoreFuture<'a, Option<CellRecord>> {
-        Box::pin(async move {
-            let mut conn = self.pool.acquire().await?;
-            fetch_cell(&mut conn, cell_id).await
-        })
-    }
-
-    fn set_cell_draining<'a>(
-        &'a self,
-        cell_id: &'a str,
-        draining: bool,
-        now_ms: u64,
-    ) -> StoreFuture<'a, Option<CellRecord>> {
-        Box::pin(with_busy_retry(move || async move {
-            let now = to_i64(now_ms);
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let result =
-                sqlx::query("UPDATE cells SET draining = ?, updated_at_ms = ? WHERE cell_id = ?")
-                    .bind(i64::from(draining))
-                    .bind(now)
-                    .bind(cell_id)
-                    .execute(&mut *tx)
-                    .await?;
-            if result.rows_affected() == 0 {
-                tx.commit().await?;
-                return Ok(None);
-            }
-            let cell = fetch_cell(&mut tx, cell_id).await?;
-            tx.commit().await?;
-            Ok(cell)
-        }))
-    }
-
-    fn list_routes(&self) -> StoreFuture<'_, Vec<RouteRecord>> {
-        Box::pin(async move {
-            let rows = sqlx::query("SELECT * FROM routes ORDER BY endpoint_id")
-                .fetch_all(&self.pool)
-                .await?;
-            let mut routes = Vec::with_capacity(rows.len());
-            for row in rows {
-                routes.push(row_to_route(&row)?);
-            }
-            Ok(routes)
-        })
-    }
-
-    fn sync_cell_routes<'a>(
-        &'a self,
-        cell_id: &'a str,
-        endpoints: &'a [String],
-        now_ms: u64,
-    ) -> StoreFuture<'a, ()> {
-        Box::pin(with_busy_retry(move || async move {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            sync_cell_routes_tx(&mut tx, cell_id, endpoints, to_i64(now_ms)).await?;
-            tx.commit().await?;
-            Ok(())
-        }))
-    }
-
-    fn resolve_route<'a>(
-        &'a self,
-        endpoint_id: &'a str,
-        now_ms: u64,
-        healthy_after_ms: u64,
-    ) -> StoreFuture<'a, Option<RouteResolution>> {
-        Box::pin(with_busy_retry(move || async move {
-            let now = to_i64(now_ms);
-            let healthy_after = to_i64(healthy_after_ms);
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-
-            let primary = sqlx::query(
-                "SELECT r.endpoint_id AS route_endpoint, r.cell_id AS route_cell, r.epoch AS route_epoch,
-                        r.updated_at_ms AS route_updated
-                 FROM routes r JOIN cells c ON c.cell_id = r.cell_id
-                 WHERE r.endpoint_id = ?
-                   AND c.healthy = 1 AND c.draining = 0 AND c.last_heartbeat_ms >= ?",
-            )
-            .bind(endpoint_id)
-            .bind(healthy_after)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            let (route, cell_id) = if let Some(row) = primary {
-                let route = RouteRecord {
-                    endpoint_id: row.try_get("route_endpoint")?,
-                    cell_id: row.try_get("route_cell")?,
-                    epoch: to_u64(row.try_get("route_epoch")?),
-                    updated_at_unix_ms: to_u64(row.try_get("route_updated")?),
-                };
-                let cell_id = route.cell_id.clone();
-                (route, cell_id)
-            } else {
-                let candidate = sqlx::query(
-                    "SELECT ce.cell_id FROM cell_endpoints ce
-                     JOIN cells c ON c.cell_id = ce.cell_id
-                     WHERE ce.endpoint_id = ?
-                       AND c.healthy = 1 AND c.draining = 0 AND c.last_heartbeat_ms >= ?
-                     ORDER BY c.active_splices ASC, c.cell_id ASC
-                     LIMIT 1",
-                )
-                .bind(endpoint_id)
-                .bind(healthy_after)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let Some(row) = candidate else {
-                    tx.commit().await?;
-                    return Ok(None);
-                };
-                let cell_id: String = row.try_get("cell_id")?;
-                let old_epoch = sqlx::query("SELECT epoch FROM routes WHERE endpoint_id = ?")
-                    .bind(endpoint_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .map_or(Ok(0_i64), |row| row.try_get::<i64, _>("epoch"))?;
-                let epoch = old_epoch.saturating_add(1);
-                sqlx::query(
-                    "INSERT INTO routes (endpoint_id, cell_id, epoch, updated_at_ms)
-                     VALUES (?, ?, ?, ?)
-                     ON CONFLICT(endpoint_id) DO UPDATE SET
-                        cell_id = excluded.cell_id,
-                        epoch = excluded.epoch,
-                        updated_at_ms = excluded.updated_at_ms",
-                )
-                .bind(endpoint_id)
-                .bind(&cell_id)
-                .bind(epoch)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-                let route = RouteRecord {
-                    endpoint_id: endpoint_id.to_owned(),
-                    cell_id: cell_id.clone(),
-                    epoch: to_u64(epoch),
-                    updated_at_unix_ms: now_ms,
-                };
-                (route, cell_id)
-            };
-
-            let cell = fetch_cell(&mut tx, &cell_id)
-                .await?
-                .ok_or_else(|| StoreError::Config("route points to unknown cell".into()))?;
-            tx.commit().await?;
-            Ok(Some(RouteResolution { route, cell }))
-        }))
-    }
-
-    fn insert_lease<'a>(&'a self, lease: &'a LeaseGrant) -> StoreFuture<'a, ()> {
-        Box::pin(with_busy_retry(move || async move {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            sqlx::query(
-                "INSERT INTO leases (
-                    lease_id, endpoint_id, cell_id, subject, epoch,
-                    issued_at_ms, expires_at_ms, revoked_at_ms
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-            )
-            .bind(&lease.lease_id)
-            .bind(&lease.endpoint_id)
-            .bind(&lease.cell_id)
-            .bind(&lease.subject)
-            .bind(to_i64(lease.epoch))
-            .bind(to_i64(lease.issued_at_unix_ms))
-            .bind(to_i64(lease.expires_at_unix_ms))
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(())
-        }))
-    }
-
-    fn get_lease<'a>(&'a self, lease_id: &'a str) -> StoreFuture<'a, Option<LeaseRecord>> {
-        Box::pin(async move {
-            let row = sqlx::query("SELECT * FROM leases WHERE lease_id = ?")
-                .bind(lease_id)
-                .fetch_optional(&self.pool)
-                .await?;
-            row.as_ref().map(row_to_lease).transpose()
-        })
-    }
-
-    fn revoke_lease<'a>(
-        &'a self,
-        lease_id: &'a str,
-        reason: &'a str,
-        now_ms: u64,
-    ) -> StoreFuture<'a, bool> {
-        Box::pin(with_busy_retry(move || async move {
-            let now = to_i64(now_ms);
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let existing =
-                sqlx::query("SELECT endpoint_id, revoked_at_ms FROM leases WHERE lease_id = ?")
-                    .bind(lease_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            let Some(existing) = existing else {
-                tx.commit().await?;
-                return Ok(false);
-            };
-            let endpoint_id: String = existing.try_get("endpoint_id")?;
-            let already_revoked = existing
-                .try_get::<Option<i64>, _>("revoked_at_ms")?
-                .is_some();
-            if already_revoked {
-                tx.commit().await?;
-                return Ok(false);
-            }
-            sqlx::query("UPDATE leases SET revoked_at_ms = ? WHERE lease_id = ?")
-                .bind(now)
-                .bind(lease_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "INSERT INTO revocations (lease_id, endpoint_id, reason, revoked_at_ms)
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(lease_id)
-            .bind(&endpoint_id)
-            .bind(reason)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(true)
-        }))
-    }
-
-    fn revoke_endpoint_leases<'a>(
-        &'a self,
-        endpoint_id: &'a str,
-        reason: &'a str,
-        now_ms: u64,
-    ) -> StoreFuture<'a, u64> {
-        Box::pin(with_busy_retry(move || async move {
-            let now = to_i64(now_ms);
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let result = sqlx::query(
-                "UPDATE leases SET revoked_at_ms = ?
-                 WHERE endpoint_id = ? AND revoked_at_ms IS NULL",
-            )
-            .bind(now)
-            .bind(endpoint_id)
-            .execute(&mut *tx)
-            .await?;
-            let revoked = result.rows_affected();
-            sqlx::query(
-                "INSERT INTO revocations (lease_id, endpoint_id, reason, revoked_at_ms)
-                 VALUES (NULL, ?, ?, ?)",
-            )
-            .bind(endpoint_id)
-            .bind(reason)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(revoked)
-        }))
-    }
-
-    fn count_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, u64> {
-        Box::pin(async move {
-            let row = sqlx::query(
-                "SELECT COUNT(*) AS count FROM leases
-                 WHERE revoked_at_ms IS NULL AND expires_at_ms > ?",
-            )
-            .bind(to_i64(now_ms))
-            .fetch_one(&self.pool)
-            .await?;
-            let count: i64 = row.try_get("count")?;
-            Ok(to_u64(count))
-        })
-    }
-
-    fn cleanup_expired_leases<'a>(
-        &'a self,
-        now_ms: u64,
-        retention_ms: u64,
-    ) -> StoreFuture<'a, u64> {
-        Box::pin(with_busy_retry(move || async move {
-            let now = to_i64(now_ms);
-            let revoked_cutoff = to_i64(now_ms.saturating_sub(retention_ms));
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let result = sqlx::query(
-                "DELETE FROM leases
-                 WHERE (revoked_at_ms IS NULL AND expires_at_ms <= ?)
-                    OR (revoked_at_ms IS NOT NULL AND revoked_at_ms <= ?)",
-            )
-            .bind(now)
-            .bind(revoked_cutoff)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(result.rows_affected())
-        }))
-    }
-
-    fn checkpoint_wal(&self, mode: WalCheckpointMode) -> StoreFuture<'_, ()> {
-        Box::pin(with_busy_retry(move || async move {
-            let row = sqlx::query(mode.sql()).fetch_optional(&self.pool).await?;
-            if let Some(row) = row {
-                let busy: i64 = row.try_get("busy")?;
-                if busy != 0 {
-                    tracing::debug!(mode = ?mode, busy, "sqlite wal checkpoint busy");
-                }
-            }
-            Ok(())
-        }))
-    }
-
-    fn list_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, Vec<LeaseRecord>> {
-        Box::pin(async move {
-            let rows = sqlx::query(
-                "SELECT * FROM leases
-                 WHERE revoked_at_ms IS NULL AND expires_at_ms > ?
-                 ORDER BY issued_at_ms ASC",
-            )
-            .bind(to_i64(now_ms))
-            .fetch_all(&self.pool)
-            .await?;
-            rows.iter().map(row_to_lease).collect()
-        })
-    }
-
-    fn count_revocations(&self) -> StoreFuture<'_, u64> {
-        Box::pin(async move {
-            let row = sqlx::query("SELECT COUNT(*) AS count FROM revocations")
-                .fetch_one(&self.pool)
-                .await?;
-            let count: i64 = row.try_get("count")?;
-            Ok(to_u64(count))
-        })
-    }
 }
 
-#[cfg(test)]
-#[path = "test/sqlite.rs"]
-mod tests;
+delegate_store!(SqliteStore);

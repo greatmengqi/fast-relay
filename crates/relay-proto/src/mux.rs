@@ -1,15 +1,15 @@
 //! Binary framing for the E2EE single-splice multiplexer (`mux_v1`).
 //!
-//! Mux frames are encrypted inside E2EE records and are never visible to the
-//! Cell. Every encoded frame fits inside one [`crate::protocol::MAX_PLAINTEXT_CHUNK_BYTES`]
-//! plaintext chunk so it can be sealed into a single ChaCha20-Poly1305 record.
+//! Mux frames travel inside E2EE records and are never visible to a Cell. Every
+//! encoded frame fits one [`crate::protocol::MAX_PLAINTEXT_CHUNK_BYTES`] chunk,
+//! so it is sealed into exactly one ChaCha20-Poly1305 record.
 
 use crate::ProtoError;
 use crate::protocol::MAX_PLAINTEXT_CHUNK_BYTES;
 
 /// Fixed mux frame header: kind (1) + stream id (4) + arg (4) + payload len (4).
 pub const MUX_HEADER_BYTES: usize = 13;
-/// Maximum encoded size of one mux frame (must fit a single E2EE plaintext chunk).
+/// Maximum encoded size of one mux frame.
 pub const MAX_MUX_FRAME_BYTES: usize = MAX_PLAINTEXT_CHUNK_BYTES;
 /// Maximum data payload carried by one `Data` frame.
 pub const MAX_MUX_DATA_PAYLOAD_BYTES: usize = MAX_MUX_FRAME_BYTES - MUX_HEADER_BYTES;
@@ -30,18 +30,18 @@ const KIND_GOAWAY: u8 = 6;
 /// Reason carried by a `Reset` frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetCode {
-    /// The stream was cancelled locally (for example dropped before completion).
-    Cancelled = 0,
+    /// The stream was cancelled locally.
+    Cancelled,
     /// Protocol violation on a single stream.
-    ProtocolError = 1,
+    ProtocolError,
     /// The peer exceeded the stream flow-control window.
-    FlowControlError = 2,
-    /// The configured concurrent stream limit was reached.
-    StreamLimitExceeded = 3,
+    FlowControlError,
+    /// The concurrent stream limit was reached.
+    StreamLimitExceeded,
     /// The mux session is closing or has closed.
-    SessionClosed = 4,
-    /// The host failed to establish the backing target connection.
-    InternalError = 5,
+    SessionClosed,
+    /// The host failed to reach its target.
+    InternalError,
 }
 
 impl ResetCode {
@@ -70,9 +70,7 @@ impl ResetCode {
             3 => Ok(Self::StreamLimitExceeded),
             4 => Ok(Self::SessionClosed),
             5 => Ok(Self::InternalError),
-            other => Err(ProtoError::InvalidFrame(format!(
-                "unknown mux reset code {other}"
-            ))),
+            other => Err(invalid(format!("unknown mux reset code {other}"))),
         }
     }
 }
@@ -80,24 +78,24 @@ impl ResetCode {
 /// One multiplexing control or data frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MuxFrame {
-    /// Client → host: open logical stream `stream_id`.
+    /// Dialer → host: open logical stream `stream_id`.
     Open {
         /// Logical stream identifier (non-zero).
         stream_id: u32,
     },
-    /// Bidirectional stream payload.
+    /// Stream payload in either direction.
     Data {
         /// Logical stream identifier (non-zero).
         stream_id: u32,
-        /// Data bytes, at most [`MAX_MUX_DATA_PAYLOAD_BYTES`].
+        /// Data bytes, 1..=[`MAX_MUX_DATA_PAYLOAD_BYTES`].
         payload: Vec<u8>,
     },
-    /// Sender finished its write half (half-close).
+    /// The sender finished its write half.
     Fin {
         /// Logical stream identifier (non-zero).
         stream_id: u32,
     },
-    /// Abort one logical stream without affecting others.
+    /// Abort one logical stream without affecting the others.
     Reset {
         /// Logical stream identifier (non-zero).
         stream_id: u32,
@@ -108,18 +106,18 @@ pub enum MuxFrame {
     WindowUpdate {
         /// Logical stream identifier (non-zero).
         stream_id: u32,
-        /// Additional bytes the peer may send.
+        /// Additional bytes the peer may send (non-zero).
         increment: u32,
     },
-    /// Session is draining and will not accept new streams.
+    /// The session is draining and accepts no new streams.
     GoAway {
-        /// Highest peer-initiated stream id accepted by the sender.
+        /// Highest peer-initiated stream id the sender accepted.
         last_stream_id: u32,
     },
 }
 
 impl MuxFrame {
-    /// Returns the stream id the frame applies to (`0` for `GoAway`).
+    /// Stream id the frame applies to (`0` for `GoAway`).
     #[must_use]
     pub const fn stream_id(&self) -> u32 {
         match self {
@@ -132,23 +130,14 @@ impl MuxFrame {
         }
     }
 
-    fn kind(&self) -> u8 {
+    const fn header(&self) -> (u8, u32) {
         match self {
-            Self::Open { .. } => KIND_OPEN,
-            Self::Data { .. } => KIND_DATA,
-            Self::Fin { .. } => KIND_FIN,
-            Self::Reset { .. } => KIND_RESET,
-            Self::WindowUpdate { .. } => KIND_WINDOW_UPDATE,
-            Self::GoAway { .. } => KIND_GOAWAY,
-        }
-    }
-
-    fn arg(&self) -> u32 {
-        match self {
-            Self::Open { .. } | Self::Data { .. } | Self::Fin { .. } => 0,
-            Self::Reset { code, .. } => code.as_u32(),
-            Self::WindowUpdate { increment, .. } => *increment,
-            Self::GoAway { last_stream_id } => *last_stream_id,
+            Self::Open { .. } => (KIND_OPEN, 0),
+            Self::Data { .. } => (KIND_DATA, 0),
+            Self::Fin { .. } => (KIND_FIN, 0),
+            Self::Reset { code, .. } => (KIND_RESET, code.as_u32()),
+            Self::WindowUpdate { increment, .. } => (KIND_WINDOW_UPDATE, *increment),
+            Self::GoAway { last_stream_id } => (KIND_GOAWAY, *last_stream_id),
         }
     }
 
@@ -164,199 +153,138 @@ impl MuxFrame {
     }
 
     fn validate(&self) -> Result<(), ProtoError> {
-        let stream_id = self.stream_id();
-        if let Self::GoAway { .. } = self {
-            return Ok(());
-        }
-        if stream_id == 0 {
-            return Err(ProtoError::InvalidFrame(
-                "mux frame stream_id must be non-zero".to_owned(),
-            ));
-        }
         match self {
-            Self::Data { payload, .. } => {
-                if payload.is_empty() {
-                    return Err(ProtoError::InvalidFrame(
-                        "mux data frame must carry a non-empty payload".to_owned(),
-                    ));
-                }
-                if payload.len() > MAX_MUX_DATA_PAYLOAD_BYTES {
-                    return Err(ProtoError::InvalidFrame(format!(
-                        "mux data payload {} exceeds {MAX_MUX_DATA_PAYLOAD_BYTES}",
+            Self::GoAway { .. } => Ok(()),
+            Self::Open { stream_id } | Self::Fin { stream_id } | Self::Reset { stream_id, .. } => {
+                require_stream(*stream_id)
+            }
+            Self::Data { stream_id, payload } => {
+                require_stream(*stream_id)?;
+                if payload.is_empty() || payload.len() > MAX_MUX_DATA_PAYLOAD_BYTES {
+                    return Err(invalid(format!(
+                        "mux data payload of {} bytes must be 1..={MAX_MUX_DATA_PAYLOAD_BYTES}",
                         payload.len()
                     )));
                 }
                 Ok(())
             }
-            Self::WindowUpdate { increment, .. } => {
+            Self::WindowUpdate {
+                stream_id,
+                increment,
+            } => {
+                require_stream(*stream_id)?;
                 if *increment == 0 {
-                    return Err(ProtoError::InvalidFrame(
-                        "mux window update increment must be non-zero".to_owned(),
-                    ));
+                    return Err(invalid("mux window update increment must be non-zero"));
                 }
                 Ok(())
             }
-            Self::Open { .. } | Self::Fin { .. } | Self::Reset { .. } => Ok(()),
-            Self::GoAway { .. } => Ok(()),
         }
     }
 
     /// Encodes the frame into its binary representation.
     ///
     /// # Errors
-    /// Returns [`ProtoError::InvalidFrame`] when the frame violates framing
-    /// limits or carries an invalid stream id/argument.
+    /// Returns [`ProtoError::InvalidFrame`] when the frame violates a framing limit.
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         self.validate()?;
+        let (kind, arg) = self.header();
         let payload = self.payload();
-        let payload_len = u32::try_from(payload.len()).map_err(|_| {
-            ProtoError::InvalidFrame(format!("mux payload {} exceeds u32", payload.len()))
-        })?;
-        let mut bytes = Vec::with_capacity(MUX_HEADER_BYTES.saturating_add(payload.len()));
-        bytes.push(self.kind());
+        let payload_len =
+            u32::try_from(payload.len()).map_err(|_| invalid("mux payload length exceeds u32"))?;
+        let mut bytes = Vec::with_capacity(MUX_HEADER_BYTES + payload.len());
+        bytes.push(kind);
         bytes.extend_from_slice(&self.stream_id().to_be_bytes());
-        bytes.extend_from_slice(&self.arg().to_be_bytes());
+        bytes.extend_from_slice(&arg.to_be_bytes());
         bytes.extend_from_slice(&payload_len.to_be_bytes());
         bytes.extend_from_slice(payload);
-        if bytes.len() > MAX_MUX_FRAME_BYTES {
-            return Err(ProtoError::InvalidFrame(format!(
-                "encoded mux frame {} exceeds {MAX_MUX_FRAME_BYTES}",
-                bytes.len()
-            )));
-        }
         Ok(bytes)
     }
 
     /// Decodes exactly one mux frame from `bytes`.
     ///
     /// # Errors
-    /// Returns [`ProtoError::InvalidFrame`] when the frame is truncated,
-    /// oversized, has trailing bytes, uses an unknown kind or violates field
-    /// invariants.
+    /// Returns [`ProtoError::InvalidFrame`] when the frame is truncated, oversized,
+    /// has trailing bytes, uses an unknown kind or violates a field invariant.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        if bytes.len() < MUX_HEADER_BYTES {
-            return Err(ProtoError::InvalidFrame(format!(
-                "mux frame of {} bytes is shorter than the {MUX_HEADER_BYTES} byte header",
-                bytes.len()
-            )));
-        }
         if bytes.len() > MAX_MUX_FRAME_BYTES {
-            return Err(ProtoError::InvalidFrame(format!(
+            return Err(invalid(format!(
                 "mux frame of {} bytes exceeds {MAX_MUX_FRAME_BYTES}",
                 bytes.len()
             )));
         }
-        let kind = *bytes
-            .first()
-            .ok_or_else(|| ProtoError::InvalidFrame("mux frame is empty".to_owned()))?;
+        let (Some(kind), Some(payload)) = (bytes.first(), bytes.get(MUX_HEADER_BYTES..)) else {
+            return Err(invalid(format!(
+                "mux frame of {} bytes is shorter than the {MUX_HEADER_BYTES} byte header",
+                bytes.len()
+            )));
+        };
         let stream_id = read_u32(bytes, 1)?;
         let arg = read_u32(bytes, 5)?;
-        let payload_len = read_u32(bytes, 9)?;
-        let payload = bytes.get(MUX_HEADER_BYTES..).ok_or_else(|| {
-            ProtoError::InvalidFrame("mux frame payload offset out of range".to_owned())
-        })?;
-        let actual_payload_len = u32::try_from(payload.len()).map_err(|_| {
-            ProtoError::InvalidFrame(format!("mux payload {} exceeds u32", payload.len()))
-        })?;
-        if actual_payload_len != payload_len {
-            return Err(ProtoError::InvalidFrame(format!(
-                "mux payload length mismatch: header says {payload_len}, got {actual_payload_len}"
+        let declared = read_u32(bytes, 9)?;
+        if u32::try_from(payload.len()).ok() != Some(declared) {
+            return Err(invalid(format!(
+                "mux payload length mismatch: header says {declared}, got {}",
+                payload.len()
             )));
         }
-        let frame = match kind {
-            KIND_OPEN => {
-                require_empty_controls(stream_id, arg, payload, "open")?;
-                Self::Open { stream_id }
+        let bare = |frame: Self| {
+            if payload.is_empty() {
+                Ok(frame)
+            } else {
+                Err(invalid("mux control frame carries a payload"))
             }
-            KIND_DATA => {
-                if arg != 0 {
-                    return Err(ProtoError::InvalidFrame(
-                        "mux data frame arg must be zero".to_owned(),
-                    ));
-                }
-                Self::Data {
-                    stream_id,
-                    payload: payload.to_vec(),
-                }
+        };
+        let zero_arg = |frame: Self| {
+            if arg == 0 {
+                Ok(frame)
+            } else {
+                Err(invalid("mux frame arg must be zero"))
             }
-            KIND_FIN => {
-                require_empty_controls(stream_id, arg, payload, "fin")?;
-                Self::Fin { stream_id }
-            }
-            KIND_RESET => {
-                require_control_payload(stream_id, payload, "reset")?;
-                Self::Reset {
-                    stream_id,
-                    code: ResetCode::from_u32(arg)?,
-                }
-            }
-            KIND_WINDOW_UPDATE => {
-                require_control_payload(stream_id, payload, "window_update")?;
-                Self::WindowUpdate {
-                    stream_id,
-                    increment: arg,
-                }
-            }
-            KIND_GOAWAY => {
-                if stream_id != 0 || !payload.is_empty() {
-                    return Err(ProtoError::InvalidFrame(
-                        "mux goaway must use stream_id 0 and an empty payload".to_owned(),
-                    ));
-                }
-                Self::GoAway {
-                    last_stream_id: arg,
-                }
-            }
-            other => {
-                return Err(ProtoError::InvalidFrame(format!(
-                    "unknown mux frame kind {other}"
-                )));
-            }
+        };
+        let frame = match *kind {
+            KIND_OPEN => bare(zero_arg(Self::Open { stream_id })?)?,
+            KIND_DATA => zero_arg(Self::Data {
+                stream_id,
+                payload: payload.to_vec(),
+            })?,
+            KIND_FIN => bare(zero_arg(Self::Fin { stream_id })?)?,
+            KIND_RESET => bare(Self::Reset {
+                stream_id,
+                code: ResetCode::from_u32(arg)?,
+            })?,
+            KIND_WINDOW_UPDATE => bare(Self::WindowUpdate {
+                stream_id,
+                increment: arg,
+            })?,
+            KIND_GOAWAY if stream_id == 0 => bare(Self::GoAway {
+                last_stream_id: arg,
+            })?,
+            KIND_GOAWAY => return Err(invalid("mux goaway must use stream_id 0")),
+            other => return Err(invalid(format!("unknown mux frame kind {other}"))),
         };
         frame.validate()?;
         Ok(frame)
     }
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, ProtoError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| ProtoError::InvalidFrame("mux header offset overflow".to_owned()))?;
-    let raw: [u8; 4] = bytes
-        .get(offset..end)
-        .ok_or_else(|| ProtoError::InvalidFrame("mux frame header is truncated".to_owned()))?
-        .try_into()
-        .map_err(|_| ProtoError::InvalidFrame("mux header field must be 4 bytes".to_owned()))?;
-    Ok(u32::from_be_bytes(raw))
+fn invalid(message: impl Into<String>) -> ProtoError {
+    ProtoError::InvalidFrame(message.into())
 }
 
-fn require_control_payload(stream_id: u32, payload: &[u8], kind: &str) -> Result<(), ProtoError> {
+fn require_stream(stream_id: u32) -> Result<(), ProtoError> {
     if stream_id == 0 {
-        return Err(ProtoError::InvalidFrame(format!(
-            "mux {kind} stream_id must be non-zero"
-        )));
+        Err(invalid("mux frame stream_id must be non-zero"))
+    } else {
+        Ok(())
     }
-    if !payload.is_empty() {
-        return Err(ProtoError::InvalidFrame(format!(
-            "mux {kind} frame must not carry a payload"
-        )));
-    }
-    Ok(())
 }
 
-fn require_empty_controls(
-    stream_id: u32,
-    arg: u32,
-    payload: &[u8],
-    kind: &str,
-) -> Result<(), ProtoError> {
-    require_control_payload(stream_id, payload, kind)?;
-    if arg != 0 {
-        return Err(ProtoError::InvalidFrame(format!(
-            "mux {kind} frame arg must be zero"
-        )));
-    }
-    Ok(())
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, ProtoError> {
+    bytes
+        .get(offset..offset + 4)
+        .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+        .map(u32::from_be_bytes)
+        .ok_or_else(|| invalid("mux frame header is truncated"))
 }
 
 #[cfg(test)]

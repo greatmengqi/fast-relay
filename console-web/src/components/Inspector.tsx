@@ -10,9 +10,9 @@ import type {
 } from "../generated";
 import { ApiError } from "../api";
 import {
-  DEFAULT_DRAIN_DEADLINE_MS,
+  DEFAULT_DRAIN_GRACE_MS,
   drainConfirmKey,
-  parseDrainDeadlineDraft,
+  parseDrainGraceDraft,
 } from "../drainForm";
 import { formatAge, formatBytesRate, formatClock, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
@@ -60,7 +60,7 @@ export function Inspector({
   const { locale, t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
-  const [deadlineMs, setDeadlineMs] = useState(String(DEFAULT_DRAIN_DEADLINE_MS));
+  const [graceMs, setGraceMs] = useState(String(DEFAULT_DRAIN_GRACE_MS));
   const [drainArmed, setDrainArmed] = useState(false);
   const [revokeArmed, setRevokeArmed] = useState(false);
   const [reason, setReason] = useState(DEFAULT_REASON);
@@ -69,7 +69,7 @@ export function Inspector({
     setFeedback(null);
     setDrainArmed(false);
     setRevokeArmed(false);
-    setDeadlineMs(String(DEFAULT_DRAIN_DEADLINE_MS));
+    setGraceMs(String(DEFAULT_DRAIN_GRACE_MS));
     setReason(DEFAULT_REASON);
   }, [selection.id, selection.kind]);
 
@@ -105,7 +105,7 @@ export function Inspector({
     feedback && (feedback.kind === "drain" || feedback.kind === "undrain")
       ? cellLeaseSummary(status, feedback.cellId, feedback.response)
       : null;
-  const drainDraft = parseDrainDeadlineDraft(deadlineMs);
+  const drainDraft = parseDrainGraceDraft(graceMs);
 
   const cellStateClass = selectedCell
     ? !selectedCell.healthy
@@ -150,7 +150,7 @@ export function Inspector({
         : cellStateLabel;
 
   async function executeDrain(cellIdToDrain: string): Promise<void> {
-    const parsed = parseDrainDeadlineDraft(deadlineMs);
+    const parsed = parseDrainGraceDraft(graceMs);
     if (!parsed.ok) {
       setFeedback({
         kind: "error",
@@ -428,6 +428,28 @@ export function Inspector({
                   <span className="detail-label">{t("inspector.epoch")}</span>
                   <span className="detail-value">{selectedCell.epoch}</span>
                 </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.admission")}</span>
+                  <span className="detail-value">{selectedCell.admission_state}</span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.assignedHosts")}</span>
+                  <span className="detail-value">
+                    {formatCount(selectedCell.assigned_routes)} / {formatCount(selectedCell.max_hosts)}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.ready")}</span>
+                  <span className="detail-value">{selectedCell.ready ? "yes" : "no"}</span>
+                </div>
+                {selectedCell.drain_deadline_unix_ms != null && (
+                  <div className="detail-cell">
+                    <span className="detail-label">{t("inspector.drainDeadline")}</span>
+                    <span className="detail-value">
+                      {new Date(selectedCell.drain_deadline_unix_ms).toISOString()}
+                    </span>
+                  </div>
+                )}
               </div>
               <div className="load-meter">
                 <div className="load-meter-head">
@@ -496,16 +518,16 @@ export function Inspector({
                 <>
                   <p className="section-copy">{t("inspector.drainCopy")}</p>
                   <label className="field-label" htmlFor="drain-deadline">
-                    {t("inspector.deadlineMs")}{" "}
+                    {t("inspector.graceMs")}{" "}
                     <span className="field-optional">{t("common.optional")}</span>
                   </label>
                   <input
                     id="drain-deadline"
                     className="text-input"
                     inputMode="numeric"
-                    placeholder={String(DEFAULT_DRAIN_DEADLINE_MS)}
-                    value={deadlineMs}
-                    onChange={(event) => setDeadlineMs(event.target.value)}
+                    placeholder={String(DEFAULT_DRAIN_GRACE_MS)}
+                    value={graceMs}
+                    onChange={(event) => setGraceMs(event.target.value)}
                     disabled={busy}
                   />
                   <p className="field-hint">{t("inspector.deadlineHint")}</p>
@@ -582,6 +604,18 @@ export function Inspector({
               <div className="detail-cell">
                 <span className="detail-label">{t("inspector.routingEpoch")}</span>
                 <span className="detail-value">{selectedRouteEpoch(status, selection.id) ?? 0}</span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">{t("inspector.seatState")}</span>
+                <span className="detail-value">
+                  {selectedRoute(status, selection.id)?.seat_state ?? "—"}
+                </span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">{t("inspector.hostKey")}</span>
+                <span className="detail-value small">
+                  {selectedRoute(status, selection.id)?.host_public_key ?? "—"}
+                </span>
               </div>
               <div className="detail-cell">
                 <span className="detail-label">{t("inspector.activeSplices")}</span>
@@ -970,6 +1004,10 @@ function LeaseRows({ leases, busy, onRevoke }: LeaseRowsProps) {
       ))}
     </div>
   );
+}
+
+function selectedRoute(status: AdminStatusResponse, endpointId: string) {
+  return status.routes.find((route) => route.endpoint_id === endpointId);
 }
 
 function selectedRouteCell(status: AdminStatusResponse, endpointId: string): string | undefined {

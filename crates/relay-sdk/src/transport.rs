@@ -1,19 +1,19 @@
-//! WebSocket transport, E2EE handshake glue and secure stream halves.
+//! WebSocket transport, splice handshakes and the encrypted stream built on them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt as _, StreamExt as _};
 use relay_proto::protocol::MAX_PLAINTEXT_CHUNK_BYTES;
 use relay_proto::{HandshakeFrame, HandshakeMode};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -28,9 +28,9 @@ use crate::error::SdkError;
 /// Concrete WebSocket stream type used by the SDK.
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-static CRYPTO_INIT: std::sync::Once = std::sync::Once::new();
+static CRYPTO_INIT: Once = Once::new();
 
-/// Installs the rustls crypto provider once before any TLS client is built.
+/// Installs the rustls crypto provider once, before any TLS client is built.
 pub fn init_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
         if rustls::crypto::aws_lc_rs::default_provider()
@@ -42,114 +42,149 @@ pub fn init_crypto_provider() {
     });
 }
 
-/// Maps a tungstenite error into the SDK error type, extracting HTTP failures.
-pub(crate) fn map_ws_error(err: tungstenite::Error) -> SdkError {
-    match err {
-        tungstenite::Error::Http(response) => {
-            let status = response.status().as_u16();
-            let body = response
-                .body()
-                .as_deref()
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                .unwrap_or_default();
-            SdkError::HttpStatus { status, body }
-        }
-        tungstenite::Error::ConnectionClosed
-        | tungstenite::Error::AlreadyClosed
-        | tungstenite::Error::Io(_)
-        | tungstenite::Error::Tls(_)
-        | tungstenite::Error::Capacity(_)
-        | tungstenite::Error::Protocol(_)
-        | tungstenite::Error::WriteBufferFull(_)
-        | tungstenite::Error::Utf8(_)
-        | tungstenite::Error::AttackAttempt
-        | tungstenite::Error::Url(_)
-        | tungstenite::Error::HttpFormat(_) => SdkError::Ws(err),
+/// Turns a refused upgrade into [`SdkError::HttpStatus`]; everything else stays a transport error.
+pub(crate) fn map_ws_error(error: tungstenite::Error) -> SdkError {
+    let tungstenite::Error::Http(response) = &error else {
+        return SdkError::Ws(Box::new(error));
+    };
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+    SdkError::HttpStatus {
+        status: response.status().as_u16(),
+        body: response
+            .body()
+            .as_deref()
+            .map(error_summary_bytes)
+            .unwrap_or_default(),
+        retry_after,
     }
 }
 
-fn header_value(value: &str) -> Result<HeaderValue, SdkError> {
-    HeaderValue::from_str(value)
-        .map_err(|err| SdkError::Handshake(format!("invalid header value: {err}")))
+fn error_summary_bytes(body: &[u8]) -> String {
+    error_summary(&String::from_utf8_lossy(body))
+}
+
+/// `code: message` of a JSON error body, or the body itself.
+pub(crate) fn error_summary(body: &str) -> String {
+    let parsed: Option<relay_proto::ErrorResponse> = serde_json::from_str(body).ok();
+    parsed.map_or_else(
+        || body.to_owned(),
+        |error| format!("{}: {}", error.error, error.message),
+    )
+}
+
+/// Parses a PEM bundle of extra root certificates. A bundle that holds no
+/// certificate is an error: silently trusting nothing extra would only surface
+/// later as an unexplained TLS failure.
+pub(crate) fn parse_ca_bundle(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, SdkError> {
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| SdkError::Config(format!("invalid CA certificate: {error}")))?;
+    if certificates.is_empty() {
+        return Err(SdkError::Config("CA PEM contains no certificate".into()));
+    }
+    Ok(certificates)
 }
 
 fn tls_connector(ca_cert_pem: Option<&[u8]>) -> Result<Option<Connector>, SdkError> {
     let Some(pem) = ca_cert_pem else {
         return Ok(None);
     };
+    let invalid = |error: &dyn std::fmt::Display| {
+        SdkError::Config(format!("invalid CA certificate: {error}"))
+    };
     let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(pem) {
-        let cert =
-            cert.map_err(|err| SdkError::Crypto(format!("invalid CA certificate: {err}")))?;
-        roots
-            .add(cert)
-            .map_err(|err| SdkError::Crypto(format!("invalid CA certificate: {err}")))?;
+    for certificate in parse_ca_bundle(pem)? {
+        roots.add(certificate).map_err(|error| invalid(&error))?;
     }
-    if roots.is_empty() {
-        return Err(SdkError::Handshake(
-            "custom CA PEM contains no certificates".to_owned(),
-        ));
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| SdkError::Crypto(format!("invalid TLS protocol versions: {err}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| invalid(&error))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Some(Connector::Rustls(Arc::new(config))))
 }
 
-/// Opens a WebSocket connection with an `Authorization: Bearer` header.
-pub(crate) async fn connect_ws(
-    url: &str,
-    token: &str,
-    ca_cert_pem: Option<&[u8]>,
-) -> Result<WsStream, SdkError> {
-    init_crypto_provider();
-    let mut request = url.into_client_request().map_err(map_ws_error)?;
-    request
-        .headers_mut()
-        .insert("authorization", header_value(&format!("Bearer {token}"))?);
-    let connector = tls_connector(ca_cert_pem)?;
-    let (stream, _response) = connect_async_tls_with_config(request, None, false, connector)
-        .await
-        .map_err(map_ws_error)?;
-    Ok(stream)
+/// What to present when opening a WebSocket.
+pub(crate) struct WsRequest<'a> {
+    pub url: &'a str,
+    pub bearer: Option<&'a str>,
+    pub headers: &'a [(&'static str, String)],
+    pub ca_cert_pem: Option<&'a [u8]>,
 }
 
-fn close_parts(frame: Option<tungstenite::protocol::CloseFrame>) -> (u16, String) {
-    match frame {
-        Some(frame) => (u16::from(frame.code), frame.reason.to_string()),
-        None => (1005, String::new()),
+/// Opens a WebSocket. `timeout` covers the whole establishment: TCP connect,
+/// TLS handshake and the HTTP upgrade. A peer that accepts the connection and
+/// then says nothing is given up on, not waited for.
+pub(crate) async fn connect_ws(
+    request: WsRequest<'_>,
+    timeout: Duration,
+) -> Result<WsStream, SdkError> {
+    init_crypto_provider();
+    let header = |value: &str| {
+        HeaderValue::from_str(value)
+            .map_err(|error| SdkError::Config(format!("invalid header value: {error}")))
+    };
+    let mut upgrade = request.url.into_client_request().map_err(map_ws_error)?;
+    if let Some(token) = request.bearer {
+        upgrade
+            .headers_mut()
+            .insert("authorization", header(&format!("Bearer {token}"))?);
+    }
+    for (name, value) in request.headers {
+        upgrade
+            .headers_mut()
+            .insert(HeaderName::from_static(name), header(value)?);
+    }
+    let connector = tls_connector(request.ca_cert_pem)?;
+    match tokio::time::timeout(
+        timeout,
+        connect_async_tls_with_config(upgrade, None, true, connector),
+    )
+    .await
+    {
+        Ok(Ok((stream, _response))) => Ok(stream),
+        Ok(Err(error)) => Err(map_ws_error(error)),
+        Err(_) => Err(SdkError::Timeout("websocket connect")),
     }
 }
 
-async fn recv_binary_frame(
+pub(crate) fn close_parts(frame: Option<tungstenite::protocol::CloseFrame>) -> (u16, String) {
+    frame.map_or((1005, String::new()), |frame| {
+        (u16::from(frame.code), frame.reason.to_string())
+    })
+}
+
+async fn recv_handshake_frame(
     ws: &mut WsStream,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     what: &'static str,
-) -> Result<Vec<u8>, SdkError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+) -> Result<HandshakeFrame, SdkError> {
     loop {
         let message = tokio::time::timeout_at(deadline, ws.next())
             .await
             .map_err(|_| SdkError::Timeout(what))?;
         match message {
-            Some(Ok(Message::Binary(data))) => return Ok(data.to_vec()),
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Binary(data))) => return Ok(HandshakeFrame::decode(&data)?),
+            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+            Some(Ok(Message::Text(text))) => {
+                return Err(SdkError::UnexpectedFrame(format!("text frame: {text}")));
+            }
             Some(Ok(Message::Close(frame))) => {
                 let (code, reason) = close_parts(frame);
                 return Err(SdkError::Closed { code, reason });
             }
-            Some(Ok(Message::Text(text))) => {
-                return Err(SdkError::UnexpectedFrame(format!("text frame: {text}")));
-            }
-            Some(Ok(_)) => {}
-            Some(Err(err)) => return Err(map_ws_error(err)),
+            Some(Err(error)) => return Err(map_ws_error(error)),
             None => {
                 return Err(SdkError::Closed {
                     code: 1006,
-                    reason: "connection ended before handshake completed".to_owned(),
+                    reason: "connection ended during the handshake".into(),
                 });
             }
         }
@@ -165,7 +200,9 @@ pub struct SecureStream {
 
 impl std::fmt::Debug for SecureStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecureStream").finish_non_exhaustive()
+        f.debug_struct("SecureStream")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
     }
 }
 
@@ -187,39 +224,39 @@ impl SecureStream {
         }
     }
 
-    /// Returns the data-plane framing mode negotiated by the handshake.
+    /// Framing mode negotiated by the handshake.
     #[must_use]
-    pub fn mode(&self) -> HandshakeMode {
+    pub const fn mode(&self) -> HandshakeMode {
         self.mode
     }
 
-    /// Sends plaintext, splitting it into max-size encrypted records if needed.
+    /// Encrypts and sends `plaintext`, in as many records as it needs.
     ///
     /// # Errors
-    /// Returns a transport or crypto error when the frame cannot be sealed or sent.
+    /// Returns a transport or crypto error.
     pub async fn send(&mut self, plaintext: &[u8]) -> Result<(), SdkError> {
         self.sender.send(plaintext).await
     }
 
-    /// Receives the next decrypted chunk, or `Ok(None)` on a normal close.
+    /// Receives the next decrypted chunk, or `Ok(None)` after a normal close.
     ///
     /// # Errors
-    /// Returns [`SdkError::Closed`] for abnormal close codes (for example 4001
-    /// after a revoke) and crypto/transport errors otherwise.
+    /// Returns [`SdkError::Closed`] for any other close code (for example 4001
+    /// after a revocation), or a crypto or transport error.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, SdkError> {
         self.receiver.recv().await
     }
 
-    /// Splits the stream into independent send and receive halves.
+    /// Splits the stream into its two halves.
     #[must_use]
     pub fn split(self) -> (SecureSender, SecureReceiver) {
         (self.sender, self.receiver)
     }
 
-    /// Sends a normal WebSocket close frame.
+    /// Closes the stream normally.
     pub async fn close(mut self) {
-        if let Err(err) = self.sender.close().await {
-            tracing::debug!(error = %err, "failed to send secure stream close frame");
+        if let Err(error) = self.sender.close().await {
+            tracing::debug!(error = %error, "secure stream close frame was not delivered");
         }
     }
 }
@@ -230,15 +267,18 @@ pub struct SecureSender {
     records: RecordSender,
 }
 
+impl std::fmt::Debug for SecureSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureSender").finish_non_exhaustive()
+    }
+}
+
 impl SecureSender {
-    /// Encrypts and sends plaintext, chunked to `MAX_PLAINTEXT_CHUNK_BYTES`.
+    /// Encrypts and sends `plaintext`, split into records of at most 32 KiB.
     ///
     /// # Errors
-    /// Returns a crypto or transport error when sealing or sending fails.
+    /// Returns a crypto or transport error.
     pub async fn send(&mut self, plaintext: &[u8]) -> Result<(), SdkError> {
-        if plaintext.is_empty() {
-            return Ok(());
-        }
         for chunk in plaintext.chunks(MAX_PLAINTEXT_CHUNK_BYTES) {
             let record = self.records.seal(chunk)?;
             self.sink
@@ -249,19 +289,27 @@ impl SecureSender {
         Ok(())
     }
 
-    /// Sends a close frame and closes the sink.
+    /// Sends a normal close frame.
     ///
     /// # Errors
-    /// Returns a transport error when sending the close frame fails.
+    /// Returns a transport error when the frame cannot be sent.
     pub async fn close(&mut self) -> Result<(), SdkError> {
+        self.close_with(1000, "").await
+    }
+
+    /// Sends a close frame with `code`.
+    ///
+    /// # Errors
+    /// Returns a transport error when the frame cannot be sent.
+    pub async fn close_with(&mut self, code: u16, reason: &str) -> Result<(), SdkError> {
+        let frame = tungstenite::protocol::CloseFrame {
+            code: code.into(),
+            reason: reason.into(),
+        };
         self.sink
-            .send(Message::Close(None))
+            .send(Message::Close(Some(frame)))
             .await
-            .map_err(map_ws_error)?;
-        if let Err(err) = self.sink.close().await {
-            tracing::debug!(error = %err, "failed to close websocket sink");
-        }
-        Ok(())
+            .map_err(map_ws_error)
     }
 }
 
@@ -271,39 +319,42 @@ pub struct SecureReceiver {
     records: RecordReceiver,
 }
 
+impl std::fmt::Debug for SecureReceiver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureReceiver").finish_non_exhaustive()
+    }
+}
+
 impl SecureReceiver {
-    /// Receives and decrypts the next chunk, or `Ok(None)` on a clean close.
+    /// Receives and decrypts the next chunk, or `Ok(None)` after a normal close.
     ///
     /// # Errors
-    /// Returns [`SdkError::Closed`] for non-normal close codes, or a
-    /// crypto/transport error on decryption or framing failure.
+    /// Returns [`SdkError::Closed`] for any other close code, or a crypto or
+    /// transport error.
     pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, SdkError> {
         loop {
             match self.stream.next().await {
-                Some(Ok(Message::Binary(data))) => {
-                    let plaintext = self.records.open(&data)?;
-                    return Ok(Some(plaintext));
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Close(frame))) => {
-                    let (code, reason) = close_parts(frame);
-                    if code == 1000 {
-                        return Ok(None);
-                    }
-                    return Err(SdkError::Closed { code, reason });
-                }
+                Some(Ok(Message::Binary(data))) => return self.records.open(&data).map(Some),
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                 Some(Ok(Message::Text(text))) => {
                     return Err(SdkError::UnexpectedFrame(format!("text frame: {text}")));
                 }
-                Some(Ok(_)) => {}
-                Some(Err(err)) => return Err(map_ws_error(err)),
+                Some(Ok(Message::Close(frame))) => {
+                    let (code, reason) = close_parts(frame);
+                    return if code == 1000 {
+                        Ok(None)
+                    } else {
+                        Err(SdkError::Closed { code, reason })
+                    };
+                }
+                Some(Err(error)) => return Err(map_ws_error(error)),
                 None => return Ok(None),
             }
         }
     }
 }
 
-/// Performs the dialer side of the Noise XX handshake over a fresh splice socket.
+/// Runs the dialer side of the splice handshake.
 pub(crate) async fn client_handshake(
     mut ws: WsStream,
     splice_id: &str,
@@ -311,60 +362,50 @@ pub(crate) async fn client_handshake(
     mode: HandshakeMode,
     pin: &HostIdentityPin,
 ) -> Result<SecureStream, SdkError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let (handshake, hello) = DialerHandshake::start(splice_id, mode)?;
     ws.send(Message::binary(hello.encode()?))
         .await
         .map_err(map_ws_error)?;
-    let bytes = recv_binary_frame(&mut ws, timeout, "server_hello").await?;
-    let frame = HandshakeFrame::decode(&bytes)?;
-    let (handshake, finish) = handshake.handle_server_hello(&frame, pin)?;
+    let server_hello = recv_handshake_frame(&mut ws, deadline, "server_hello").await?;
+    let (handshake, finish) = handshake.handle_server_hello(&server_hello, pin)?;
     ws.send(Message::binary(finish.encode()?))
         .await
         .map_err(map_ws_error)?;
-    let session = handshake.into_session()?;
-    Ok(SecureStream::new(ws, session))
+    Ok(SecureStream::new(ws, handshake.into_session()?))
 }
 
-/// Performs the host side of the Noise XX handshake over a fresh splice socket.
-///
-/// The host supports both `raw` and `mux_v1`; the selected mode is echoed from
-/// the dialer's `ClientHello` and bound into the Noise prologue/payload.
+/// Runs the host side of the splice handshake. The framing mode is the
+/// dialer's choice; it is bound into the handshake, so it cannot be altered in transit.
 pub(crate) async fn host_handshake(
     mut ws: WsStream,
     splice_id: &str,
     timeout: Duration,
     identity: &HostIdentity,
 ) -> Result<SecureStream, SdkError> {
-    let bytes = recv_binary_frame(&mut ws, timeout, "client_hello").await?;
-    let frame = HandshakeFrame::decode(&bytes)?;
-    let (handshake, reply) = HostHandshake::start(identity, &frame, splice_id)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let hello = recv_handshake_frame(&mut ws, deadline, "client_hello").await?;
+    let (handshake, reply) = HostHandshake::start(identity, &hello, splice_id)?;
     ws.send(Message::binary(reply.encode()?))
         .await
         .map_err(map_ws_error)?;
-    let bytes = recv_binary_frame(&mut ws, timeout, "client_finish").await?;
-    let finish = HandshakeFrame::decode(&bytes)?;
-    let session = handshake.handle_client_finish(&finish)?;
-    Ok(SecureStream::new(ws, session))
+    let finish = recv_handshake_frame(&mut ws, deadline, "client_finish").await?;
+    Ok(SecureStream::new(
+        ws,
+        handshake.handle_client_finish(&finish)?,
+    ))
 }
 
 async fn pump_tcp_to_secure(
     mut reader: OwnedReadHalf,
     mut sender: SecureSender,
 ) -> Result<(), SdkError> {
-    let mut buf = vec![0_u8; MAX_PLAINTEXT_CHUNK_BYTES];
+    let mut buffer = vec![0_u8; MAX_PLAINTEXT_CHUNK_BYTES];
     loop {
-        let read = reader.read(&mut buf).await?;
-        if read == 0 {
-            if let Err(err) = sender.close().await {
-                tracing::debug!(error = %err, "failed to close secure sender after EOF");
-            }
-            return Ok(());
-        }
-        let Some(chunk) = buf.get(..read) else {
-            return Err(SdkError::Handshake(format!(
-                "tcp read returned {read} bytes beyond buffer size {}",
-                buf.len()
-            )));
+        let read = reader.read(&mut buffer).await?;
+        let Some(chunk) = buffer.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            // Local end of stream: everything sent so far is delivered, then the splice closes.
+            return sender.close().await;
         };
         sender.send(chunk).await?;
     }
@@ -377,26 +418,28 @@ async fn pump_secure_to_tcp(
     while let Some(data) = receiver.recv().await? {
         writer.write_all(&data).await?;
     }
-    if let Err(err) = writer.shutdown().await {
-        tracing::debug!(error = %err, "failed to shutdown tcp writer");
-    }
+    writer.shutdown().await?;
     Ok(())
 }
 
-/// Bridges an encrypted splice stream with a local TCP connection until either
-/// side closes.
+/// Bridges a raw encrypted splice with a local TCP connection.
+///
+/// A raw splice is one WebSocket, which has no half-close: when either side
+/// reaches the end of its stream, the bytes it already sent are delivered and
+/// the splice ends for both directions. Use a mux session for protocols that
+/// keep reading after they finished writing.
 ///
 /// # Errors
-/// Returns the first transport, IO or crypto error observed in either direction.
+/// Returns the first transport, IO or crypto error of either direction.
 pub async fn bridge_secure_tcp(stream: SecureStream, tcp: TcpStream) -> Result<(), SdkError> {
     let (sender, receiver) = stream.split();
     let (reader, writer) = tcp.into_split();
-    let to_remote = pump_tcp_to_secure(reader, sender);
-    let to_local = pump_secure_to_tcp(receiver, writer);
-    tokio::pin!(to_remote);
-    tokio::pin!(to_local);
     tokio::select! {
-        result = &mut to_remote => result,
-        result = &mut to_local => result,
+        result = pump_tcp_to_secure(reader, sender) => result,
+        result = pump_secure_to_tcp(receiver, writer) => result,
     }
 }
+
+#[cfg(test)]
+#[path = "test/transport.rs"]
+mod tests;

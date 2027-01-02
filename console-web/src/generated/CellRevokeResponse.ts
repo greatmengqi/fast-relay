@@ -5,6 +5,6 @@
  */
 export type CellRevokeResponse = { 
 /**
- * Number of in-flight splices torn down by this Cell.
+ * Number of in-flight splices closed by this Cell.
  */
 kicked_splices: number, };

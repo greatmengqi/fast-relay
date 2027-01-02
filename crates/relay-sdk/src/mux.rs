@@ -1,13 +1,15 @@
-//! Lightweight multiplexing layer carried inside an E2EE `SecureStream`.
+//! Multiplexed logical streams inside one encrypted splice (`mux_v1`).
 //!
-//! The Cell remains completely blind: every mux frame is serialized, sealed as
-//! one E2EE record and forwarded as opaque ciphertext. Logical streams share a
-//! single splice and enforce independent per-stream flow-control windows.
+//! A session carries any number of independent byte streams over a single
+//! [`SecureStream`]. Each stream has its own flow-control window, can be closed
+//! in one direction while the other keeps flowing, and can be reset without
+//! touching its neighbours. The relay sees one ciphertext stream and nothing of
+//! this structure.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -16,9 +18,8 @@ use relay_proto::mux::{
     DEFAULT_MAX_CONCURRENT_STREAMS, INITIAL_STREAM_WINDOW_BYTES, MAX_MUX_DATA_PAYLOAD_BYTES,
     MuxFrame, ResetCode, WINDOW_UPDATE_THRESHOLD_BYTES,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -26,13 +27,15 @@ use tokio_util::task::TaskTracker;
 use crate::error::SdkError;
 use crate::transport::{SecureReceiver, SecureSender, SecureStream};
 
-const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
-const PROTOCOL_ERROR_CLOSE_CODE: u16 = 1002;
+/// How long closing a session waits for its tasks.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// WebSocket close code for a protocol violation.
+const PROTOCOL_ERROR_CLOSE: u16 = 1002;
 
-/// Configuration for a [`MuxSession`].
+/// Settings of a mux session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MuxConfig {
-    /// Maximum number of concurrently open logical streams.
+    /// Maximum logical streams open at once.
     pub max_concurrent_streams: usize,
 }
 
@@ -45,7 +48,7 @@ impl Default for MuxConfig {
 }
 
 impl MuxConfig {
-    /// Overrides the concurrent stream limit.
+    /// Sets the concurrent stream limit.
     #[must_use]
     pub const fn with_max_concurrent_streams(mut self, max: usize) -> Self {
         self.max_concurrent_streams = max;
@@ -54,919 +57,602 @@ impl MuxConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MuxRole {
-    Client,
+enum Side {
+    Dialer,
     Host,
 }
 
+/// Why a session ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionEnd {
     code: u16,
     reason: String,
 }
 
-impl SessionEnd {
-    fn new(code: u16, reason: impl Into<String>) -> Self {
-        Self {
-            code,
-            reason: reason.into(),
+enum Outgoing {
+    Frame(MuxFrame),
+    Close(SessionEnd),
+}
+
+#[derive(Default)]
+struct StreamState {
+    inbound: VecDeque<Vec<u8>>,
+    /// Bytes of the front chunk already handed to the reader.
+    front_offset: usize,
+    /// Bytes the peer may still send before it needs a window update.
+    inbound_credit: u32,
+    /// Bytes consumed since the last window update was sent.
+    consumed: u32,
+    /// Bytes this side may still send.
+    outbound_credit: u32,
+    remote_fin: bool,
+    local_fin: bool,
+    reset: Option<ResetCode>,
+    ended: Option<SessionEnd>,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+}
+
+struct StreamEntry {
+    id: u32,
+    state: Mutex<StreamState>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl StreamEntry {
+    fn new(id: u32) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            state: Mutex::new(StreamState {
+                inbound_credit: INITIAL_STREAM_WINDOW_BYTES,
+                outbound_credit: INITIAL_STREAM_WINDOW_BYTES,
+                ..StreamState::default()
+            }),
+        })
+    }
+
+    fn wake_all(state: &mut StreamState) {
+        for waker in [state.read_waker.take(), state.write_waker.take()]
+            .into_iter()
+            .flatten()
+        {
+            waker.wake();
         }
     }
 
-    fn local_closed() -> Self {
-        Self::new(1000, "session_closed")
-    }
-
-    fn from_error(err: &SdkError) -> Self {
-        match err {
-            SdkError::Closed { code, reason } => Self::new(*code, reason.clone()),
-            SdkError::Proto(_)
-            | SdkError::Ws(_)
-            | SdkError::Http(_)
-            | SdkError::Json(_)
-            | SdkError::Io(_)
-            | SdkError::Crypto(_)
-            | SdkError::Handshake(_)
-            | SdkError::HostKeyMismatch { .. }
-            | SdkError::HttpStatus { .. }
-            | SdkError::Timeout(_)
-            | SdkError::UnexpectedFrame(_)
-            | SdkError::Remote { .. }
-            | SdkError::Join(_)
-            | SdkError::Mux(_)
-            | SdkError::StreamLimitExceeded { .. } => {
-                Self::new(PROTOCOL_ERROR_CLOSE_CODE, err.to_string())
-            }
+    fn fail(&self, reset: Option<ResetCode>, ended: Option<&SessionEnd>) {
+        let mut state = lock(&self.state);
+        state.reset = state.reset.or(reset);
+        if state.ended.is_none() {
+            state.ended = ended.cloned();
         }
+        Self::wake_all(&mut state);
     }
+}
 
-    fn to_io_error(&self) -> io::Error {
+fn failure(id: u32, state: &StreamState) -> Option<io::Error> {
+    if let Some(code) = state.reset {
+        return Some(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            format!("mux stream {id} reset: {code:?}"),
+        ));
+    }
+    state.ended.as_ref().map(|end| {
         io::Error::new(
             io::ErrorKind::ConnectionAborted,
             format!(
                 "mux session closed: code={} reason={}",
-                self.code, self.reason
+                end.code, end.reason
             ),
         )
-    }
-}
-
-enum WriterMsg {
-    Frame(Vec<u8>),
-    Close,
+    })
 }
 
 struct Registry {
     streams: HashMap<u32, Arc<StreamEntry>>,
-    next_stream_id: u32,
-    last_peer_stream_id: u32,
-    peer_goaway_received: bool,
-    goaway_sent: bool,
+    next_local_id: u32,
+    highest_peer_id: u32,
+    going_away: bool,
+    end: Option<SessionEnd>,
 }
 
-impl Registry {
-    fn new() -> Self {
-        Self {
-            streams: HashMap::new(),
-            next_stream_id: 1,
-            last_peer_stream_id: 0,
-            peer_goaway_received: false,
-            goaway_sent: false,
-        }
-    }
-}
-
-struct SessionInner {
-    role: MuxRole,
-    config: MuxConfig,
-    outbound_tx: mpsc::UnboundedSender<WriterMsg>,
+struct Shared {
+    side: Side,
+    limit: usize,
     registry: Mutex<Registry>,
-    end_state: Mutex<Option<SessionEnd>>,
-    closed: CancellationToken,
-    shutdown: CancellationToken,
-    tracker: TaskTracker,
-    accept_tx: Option<mpsc::Sender<MuxStream>>,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
+    stop: CancellationToken,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-impl SessionInner {
-    fn end_state(&self) -> Option<SessionEnd> {
-        lock(&self.end_state).clone()
-    }
-
-    fn is_closed(&self) -> bool {
-        lock(&self.end_state).is_some()
-    }
-
-    fn send_frame(&self, frame: MuxFrame) -> Result<(), SdkError> {
-        if let Some(end) = self.end_state() {
-            return Err(SdkError::Closed {
-                code: end.code,
-                reason: end.reason,
-            });
-        }
-        let bytes = frame.encode()?;
-        self.outbound_tx
-            .send(WriterMsg::Frame(bytes))
-            .map_err(|_| SdkError::Mux("mux writer task is not running".to_owned()))
-    }
-
-    fn send_frame_best_effort(&self, frame: MuxFrame, context: &'static str) {
-        if let Err(err) = self.send_frame(frame) {
-            tracing::debug!(error = %err, context, "failed to send mux frame");
+impl Shared {
+    fn send(&self, frame: MuxFrame) {
+        // The writer is gone only once the session has ended; its streams already know.
+        if self.outgoing.send(Outgoing::Frame(frame)).is_err() {
+            tracing::trace!("mux frame dropped after the session ended");
         }
     }
 
-    fn send_reset(&self, stream_id: u32, code: ResetCode) {
-        self.send_frame_best_effort(MuxFrame::Reset { stream_id, code }, "stream reset");
+    fn end_with(&self, end: SessionEnd) {
+        let streams: Vec<Arc<StreamEntry>> = {
+            let mut registry = lock(&self.registry);
+            if registry.end.is_some() {
+                return;
+            }
+            registry.end = Some(end.clone());
+            registry.streams.drain().map(|(_, stream)| stream).collect()
+        };
+        for stream in streams {
+            stream.fail(None, Some(&end));
+        }
+        if self.outgoing.send(Outgoing::Close(end)).is_err() {
+            tracing::trace!("mux writer already stopped");
+        }
     }
 
-    fn send_window_update(&self, stream_id: u32, increment: u32) {
-        self.send_frame_best_effort(
+    fn release(&self, entry: &StreamEntry) {
+        let mut registry = lock(&self.registry);
+        if registry
+            .streams
+            .get(&entry.id)
+            .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), entry))
+        {
+            registry.streams.remove(&entry.id);
+        }
+    }
+
+    fn open(self: &Arc<Self>) -> Result<MuxStream, SdkError> {
+        if self.side != Side::Dialer {
+            return Err(SdkError::Mux("only the dialer opens streams".into()));
+        }
+        let entry = {
+            let mut registry = lock(&self.registry);
+            if let Some(end) = &registry.end {
+                return Err(SdkError::Closed {
+                    code: end.code,
+                    reason: end.reason.clone(),
+                });
+            }
+            if registry.going_away {
+                return Err(SdkError::Mux("the peer is closing this session".into()));
+            }
+            if registry.streams.len() >= self.limit {
+                return Err(SdkError::StreamLimitExceeded { limit: self.limit });
+            }
+            let id = registry.next_local_id;
+            registry.next_local_id = id
+                .checked_add(1)
+                .ok_or_else(|| SdkError::Mux("stream ids exhausted".into()))?;
+            let entry = StreamEntry::new(id);
+            registry.streams.insert(id, Arc::clone(&entry));
+            entry
+        };
+        self.send(MuxFrame::Open {
+            stream_id: entry.id,
+        });
+        Ok(MuxStream::new(Arc::clone(self), entry))
+    }
+
+    /// Handles one decoded frame. An error ends the whole session.
+    fn handle(
+        self: &Arc<Self>,
+        frame: MuxFrame,
+        accepted: &mpsc::UnboundedSender<MuxStream>,
+    ) -> Result<(), SdkError> {
+        match frame {
+            MuxFrame::Open { stream_id } => {
+                if self.side != Side::Host {
+                    return Err(SdkError::Mux("the host may not open streams".into()));
+                }
+                let entry = {
+                    let mut registry = lock(&self.registry);
+                    if stream_id <= registry.highest_peer_id {
+                        return Err(SdkError::Mux(format!("stream id {stream_id} was reused")));
+                    }
+                    registry.highest_peer_id = stream_id;
+                    if registry.streams.len() >= self.limit {
+                        None
+                    } else {
+                        let entry = StreamEntry::new(stream_id);
+                        registry.streams.insert(stream_id, Arc::clone(&entry));
+                        Some(entry)
+                    }
+                };
+                match entry {
+                    Some(entry) => {
+                        if accepted
+                            .send(MuxStream::new(Arc::clone(self), entry))
+                            .is_err()
+                        {
+                            tracing::debug!(
+                                stream_id,
+                                "stream arrived after the session stopped accepting"
+                            );
+                        }
+                    }
+                    // Over the limit: only this stream is refused.
+                    None => self.send(MuxFrame::Reset {
+                        stream_id,
+                        code: ResetCode::StreamLimitExceeded,
+                    }),
+                }
+            }
+            MuxFrame::Data { stream_id, payload } => {
+                // A frame for a stream that was released is not another stream's data: it reaches no one.
+                let Some(entry) = self.stream(stream_id) else {
+                    return Ok(());
+                };
+                let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+                let mut state = lock(&entry.state);
+                if state.remote_fin || len > state.inbound_credit {
+                    drop(state);
+                    self.reset(&entry, ResetCode::FlowControlError);
+                    return Ok(());
+                }
+                state.inbound_credit -= len;
+                state.inbound.push_back(payload);
+                if let Some(waker) = state.read_waker.take() {
+                    waker.wake();
+                }
+            }
+            MuxFrame::Fin { stream_id } => {
+                if let Some(entry) = self.stream(stream_id) {
+                    let mut state = lock(&entry.state);
+                    state.remote_fin = true;
+                    if let Some(waker) = state.read_waker.take() {
+                        waker.wake();
+                    }
+                }
+            }
+            MuxFrame::Reset { stream_id, code } => {
+                if let Some(entry) = self.stream(stream_id) {
+                    entry.fail(Some(code), None);
+                    self.release(&entry);
+                }
+            }
             MuxFrame::WindowUpdate {
                 stream_id,
                 increment,
-            },
-            "window update",
-        );
+            } => {
+                if let Some(entry) = self.stream(stream_id) {
+                    let mut state = lock(&entry.state);
+                    match state.outbound_credit.checked_add(increment) {
+                        Some(credit) => state.outbound_credit = credit,
+                        None => {
+                            drop(state);
+                            self.reset(&entry, ResetCode::FlowControlError);
+                            return Ok(());
+                        }
+                    }
+                    if let Some(waker) = state.write_waker.take() {
+                        waker.wake();
+                    }
+                }
+            }
+            MuxFrame::GoAway { .. } => lock(&self.registry).going_away = true,
+        }
+        Ok(())
     }
 
     fn stream(&self, stream_id: u32) -> Option<Arc<StreamEntry>> {
         lock(&self.registry).streams.get(&stream_id).cloned()
     }
 
-    fn remove_stream(&self, stream_id: u32, entry: &Arc<StreamEntry>) {
-        let mut registry = lock(&self.registry);
-        let matches = registry
-            .streams
-            .get(&stream_id)
-            .is_some_and(|existing| Arc::ptr_eq(existing, entry));
-        if matches {
-            registry.streams.remove(&stream_id);
-        }
-    }
-
-    fn open_stream(self: &Arc<Self>) -> Result<MuxStream, SdkError> {
-        let end_guard = lock(&self.end_state);
-        if let Some(end) = end_guard.as_ref() {
-            return Err(SdkError::Closed {
-                code: end.code,
-                reason: end.reason.clone(),
-            });
-        }
-        if self.role != MuxRole::Client {
-            return Err(SdkError::Mux(
-                "only the client role can open logical streams".to_owned(),
-            ));
-        }
-        let entry = {
-            let mut registry = lock(&self.registry);
-            if registry.peer_goaway_received || registry.goaway_sent {
-                return Err(SdkError::Mux(
-                    "mux session is draining after goaway".to_owned(),
-                ));
-            }
-            if registry.streams.len() >= self.config.max_concurrent_streams {
-                return Err(SdkError::StreamLimitExceeded {
-                    limit: self.config.max_concurrent_streams,
-                });
-            }
-            let stream_id = registry.next_stream_id;
-            registry.next_stream_id = stream_id
-                .checked_add(2)
-                .ok_or_else(|| SdkError::Mux("mux client stream id space exhausted".to_owned()))?;
-            let entry = Arc::new(StreamEntry::new(stream_id));
-            registry.streams.insert(stream_id, Arc::clone(&entry));
-            entry
-        };
-        drop(end_guard);
-        if let Err(err) = self.send_frame(MuxFrame::Open {
+    fn reset(&self, entry: &StreamEntry, code: ResetCode) {
+        entry.fail(Some(code), None);
+        self.release(entry);
+        self.send(MuxFrame::Reset {
             stream_id: entry.id,
-        }) {
-            self.remove_stream(entry.id, &entry);
-            return Err(err);
-        }
-        Ok(MuxStream::new(Arc::clone(self), entry))
+            code,
+        });
     }
+}
 
-    fn register_host_stream(self: &Arc<Self>, stream_id: u32) -> Result<MuxStream, ResetCode> {
-        let end_guard = lock(&self.end_state);
-        if end_guard.is_some() {
-            return Err(ResetCode::SessionClosed);
-        }
-        let mut registry = lock(&self.registry);
-        if registry.goaway_sent {
-            return Err(ResetCode::SessionClosed);
-        }
-        if stream_id.is_multiple_of(2) {
-            return Err(ResetCode::ProtocolError);
-        }
-        if stream_id <= registry.last_peer_stream_id {
-            return Err(ResetCode::ProtocolError);
-        }
-        registry.last_peer_stream_id = stream_id;
-        if registry.streams.len() >= self.config.max_concurrent_streams {
-            return Err(ResetCode::StreamLimitExceeded);
-        }
-        let entry = Arc::new(StreamEntry::new(stream_id));
-        registry.streams.insert(stream_id, Arc::clone(&entry));
-        drop(registry);
-        drop(end_guard);
-        Ok(MuxStream::new(Arc::clone(self), entry))
-    }
-
-    fn set_closed(&self, end: SessionEnd) {
-        let newly_closed = {
-            let mut guard = lock(&self.end_state);
-            if guard.is_some() {
-                false
-            } else {
-                *guard = Some(end.clone());
-                true
+async fn run_writer(
+    mut sender: SecureSender,
+    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    shared: Arc<Shared>,
+) {
+    while let Some(message) = outgoing.recv().await {
+        let sent = match message {
+            Outgoing::Frame(frame) => match frame.encode() {
+                Ok(bytes) => sender.send(&bytes).await,
+                Err(error) => Err(error.into()),
+            },
+            Outgoing::Close(end) => {
+                if let Err(error) = sender.close_with(end.code, &end.reason).await {
+                    tracing::debug!(error = %error, "mux close frame was not delivered");
+                }
+                return;
             }
         };
-        if !newly_closed {
+        if let Err(error) = sent {
+            shared.end_with(SessionEnd {
+                code: 1006,
+                reason: format!("send failed: {error}"),
+            });
             return;
-        }
-        self.closed.cancel();
-        let entries: Vec<Arc<StreamEntry>> = {
-            let mut registry = lock(&self.registry);
-            registry.streams.drain().map(|(_id, entry)| entry).collect()
-        };
-        for entry in entries {
-            entry.mark_session_end(&end);
-        }
-    }
-
-    fn fail_session(&self, end: SessionEnd) {
-        self.set_closed(end);
-        self.signal_shutdown();
-    }
-
-    fn signal_shutdown(&self) {
-        self.shutdown.cancel();
-    }
-
-    fn stop_tasks(&self) {
-        self.shutdown.cancel();
-        self.tracker.close();
-    }
-
-    async fn wait_tasks(&self, timeout: Duration) {
-        self.stop_tasks();
-        if tokio::time::timeout(timeout, self.tracker.wait())
-            .await
-            .is_err()
-        {
-            tracing::debug!("mux background tasks did not finish before timeout");
         }
     }
 }
 
-/// Session-level multiplexer over one E2EE encrypted splice.
+async fn run_reader(
+    mut receiver: SecureReceiver,
+    accepted: mpsc::UnboundedSender<MuxStream>,
+    shared: Arc<Shared>,
+) {
+    let end = loop {
+        let received = tokio::select! {
+            () = shared.stop.cancelled() => return,
+            received = receiver.recv() => received,
+        };
+        let handled = match received {
+            Ok(Some(bytes)) => MuxFrame::decode(&bytes)
+                .map_err(SdkError::from)
+                .and_then(|frame| shared.handle(frame, &accepted)),
+            Ok(None) => {
+                break SessionEnd {
+                    code: 1000,
+                    reason: "peer closed the session".into(),
+                };
+            }
+            Err(SdkError::Closed { code, reason }) => break SessionEnd { code, reason },
+            Err(error) => {
+                break SessionEnd {
+                    code: 1006,
+                    reason: error.to_string(),
+                };
+            }
+        };
+        if let Err(error) = handled {
+            break SessionEnd {
+                code: PROTOCOL_ERROR_CLOSE,
+                reason: error.to_string(),
+            };
+        }
+    };
+    shared.end_with(end);
+}
+
+/// A multiplexed session over one splice.
 pub struct MuxSession {
-    inner: Arc<SessionInner>,
-    accept_rx: Option<mpsc::Receiver<MuxStream>>,
+    shared: Arc<Shared>,
+    accepted: mpsc::UnboundedReceiver<MuxStream>,
+    tracker: TaskTracker,
 }
 
 impl std::fmt::Debug for MuxSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MuxSession")
-            .field("alive", &self.is_alive())
+            .field("side", &self.shared.side)
             .finish_non_exhaustive()
     }
 }
 
 impl MuxSession {
-    /// Starts a client-side mux session over a `mux_v1` encrypted stream.
-    ///
-    /// # Errors
-    /// Returns [`SdkError::Handshake`] when the stream did not negotiate
-    /// `mux_v1`, or [`SdkError::Mux`] when the stream limit is zero.
-    pub fn client(stream: SecureStream, config: MuxConfig) -> Result<Self, SdkError> {
-        let inner = build_session(MuxRole::Client, stream, config, None)?;
-        Ok(Self {
-            inner,
-            accept_rx: None,
-        })
-    }
-
-    /// Starts a host-side mux session that accepts client-opened streams.
-    ///
-    /// # Errors
-    /// Returns [`SdkError::Handshake`] when the stream did not negotiate
-    /// `mux_v1`, or [`SdkError::Mux`] when the stream limit is zero.
-    pub fn host(stream: SecureStream, config: MuxConfig) -> Result<Self, SdkError> {
-        if config.max_concurrent_streams == 0 {
+    fn start(stream: SecureStream, config: MuxConfig, side: Side) -> Result<Self, SdkError> {
+        if stream.mode() != HandshakeMode::MuxV1 {
             return Err(SdkError::Mux(
-                "max_concurrent_streams must be greater than zero".to_owned(),
+                "the splice was not negotiated for mux_v1".into(),
             ));
         }
-        let (accept_tx, accept_rx) = mpsc::channel(config.max_concurrent_streams);
-        let inner = build_session(MuxRole::Host, stream, config, Some(accept_tx))?;
+        if config.max_concurrent_streams == 0 {
+            return Err(SdkError::Config(
+                "max_concurrent_streams must be greater than zero".into(),
+            ));
+        }
+        let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+        let (accepted_tx, accepted) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            side,
+            limit: config.max_concurrent_streams,
+            registry: Mutex::new(Registry {
+                streams: HashMap::new(),
+                next_local_id: 1,
+                highest_peer_id: 0,
+                going_away: false,
+                end: None,
+            }),
+            outgoing,
+            stop: CancellationToken::new(),
+        });
+        let (sender, receiver) = stream.split();
+        let tracker = TaskTracker::new();
+        tracker.spawn(run_writer(sender, outgoing_rx, Arc::clone(&shared)));
+        tracker.spawn(run_reader(receiver, accepted_tx, Arc::clone(&shared)));
+        tracker.close();
         Ok(Self {
-            inner,
-            accept_rx: Some(accept_rx),
+            shared,
+            accepted,
+            tracker,
         })
     }
 
-    /// Returns whether the underlying splice is still open.
-    #[must_use]
-    pub fn is_alive(&self) -> bool {
-        !self.inner.is_closed()
-    }
-
-    /// Returns the WebSocket close code that ended the session, if closed.
-    #[must_use]
-    pub fn closed_code(&self) -> Option<u16> {
-        self.inner.end_state().map(|end| end.code)
-    }
-
-    /// Opens a new client logical stream.
+    /// Starts the dialer side, which opens streams.
     ///
     /// # Errors
-    /// Returns an error when the session is closed or draining, when the
-    /// concurrent stream limit is reached, or when the open frame cannot be sent.
+    /// Returns [`SdkError`] when the splice was not negotiated for mux.
+    pub fn client(stream: SecureStream, config: MuxConfig) -> Result<Self, SdkError> {
+        Self::start(stream, config, Side::Dialer)
+    }
+
+    /// Starts the host side, which accepts streams.
+    ///
+    /// # Errors
+    /// Returns [`SdkError`] when the splice was not negotiated for mux.
+    pub fn host(stream: SecureStream, config: MuxConfig) -> Result<Self, SdkError> {
+        Self::start(stream, config, Side::Host)
+    }
+
+    /// Whether the session can still carry streams.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        lock(&self.shared.registry).end.is_none()
+    }
+
+    /// Close code the session ended with, once it has ended.
+    #[must_use]
+    pub fn closed_code(&self) -> Option<u16> {
+        lock(&self.shared.registry).end.as_ref().map(|end| end.code)
+    }
+
+    /// Opens a logical stream.
+    ///
+    /// # Errors
+    /// Returns [`SdkError::StreamLimitExceeded`] at the concurrent stream limit,
+    /// or [`SdkError::Closed`] once the session has ended.
     pub async fn open_stream(&self) -> Result<MuxStream, SdkError> {
-        self.inner.open_stream()
+        self.shared.open()
     }
 
-    /// Accepts the next client-opened stream on a host session.
+    /// Waits for the next stream the peer opens; `None` once the session has ended.
     pub async fn accept_stream(&mut self) -> Option<MuxStream> {
-        let rx = self.accept_rx.as_mut()?;
-        if self.inner.closed.is_cancelled() {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            stream = rx.recv() => stream,
-            () = self.inner.closed.cancelled() => None,
-        }
+        self.accepted.recv().await
     }
 
-    /// Sends `GoAway`, terminates active streams and closes the splice.
+    /// Ends the session: every stream fails, then the splice is closed.
     pub async fn close(&self) {
-        if !self.inner.is_closed() {
-            let last_stream_id = lock(&self.inner.registry).last_peer_stream_id;
-            self.inner
-                .send_frame_best_effort(MuxFrame::GoAway { last_stream_id }, "goaway");
-            if let Err(err) = self.inner.outbound_tx.send(WriterMsg::Close) {
-                tracing::debug!(error = %err, "mux writer channel closed during close");
-            }
-            self.inner.set_closed(SessionEnd::local_closed());
+        self.shared.send(MuxFrame::GoAway {
+            last_stream_id: lock(&self.shared.registry).highest_peer_id,
+        });
+        self.shared.end_with(SessionEnd {
+            code: 1000,
+            reason: "session closed".into(),
+        });
+        self.shared.stop.cancel();
+        if tokio::time::timeout(CLOSE_TIMEOUT, self.tracker.wait())
+            .await
+            .is_err()
+        {
+            tracing::debug!("mux session tasks did not stop in time");
         }
-        self.inner.wait_tasks(SESSION_CLOSE_TIMEOUT).await;
     }
 }
 
 impl Drop for MuxSession {
     fn drop(&mut self) {
-        self.inner.fail_session(SessionEnd::local_closed());
-        self.inner.stop_tasks();
+        self.shared.end_with(SessionEnd {
+            code: 1000,
+            reason: "session dropped".into(),
+        });
+        self.shared.stop.cancel();
     }
 }
 
-fn build_session(
-    role: MuxRole,
-    stream: SecureStream,
-    config: MuxConfig,
-    accept_tx: Option<mpsc::Sender<MuxStream>>,
-) -> Result<Arc<SessionInner>, SdkError> {
-    if stream.mode() != HandshakeMode::MuxV1 {
-        return Err(SdkError::Handshake(format!(
-            "mux session requires mux_v1, negotiated {:?}",
-            stream.mode()
-        )));
-    }
-    if config.max_concurrent_streams == 0 {
-        return Err(SdkError::Mux(
-            "max_concurrent_streams must be greater than zero".to_owned(),
-        ));
-    }
-    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
-    let inner = Arc::new(SessionInner {
-        role,
-        config,
-        outbound_tx,
-        registry: Mutex::new(Registry::new()),
-        end_state: Mutex::new(None),
-        closed: CancellationToken::new(),
-        shutdown: CancellationToken::new(),
-        tracker: TaskTracker::new(),
-        accept_tx,
-    });
-    let (sender, receiver) = stream.split();
-    inner
-        .tracker
-        .spawn(run_reader(Arc::clone(&inner), receiver));
-    inner
-        .tracker
-        .spawn(run_writer(Arc::clone(&inner), sender, outbound_rx));
-    Ok(inner)
-}
-
-async fn run_writer(
-    inner: Arc<SessionInner>,
-    mut sender: SecureSender,
-    mut rx: mpsc::UnboundedReceiver<WriterMsg>,
-) {
-    loop {
-        if inner.shutdown.is_cancelled() && rx.is_empty() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            msg = rx.recv() => match msg {
-                Some(WriterMsg::Frame(bytes)) => {
-                    if let Err(err) = sender.send(&bytes).await {
-                        tracing::debug!(error = %err, "mux writer send failed");
-                        inner.fail_session(SessionEnd::from_error(&err));
-                        break;
-                    }
-                }
-                Some(WriterMsg::Close) | None => {
-                    if let Err(err) = sender.close().await {
-                        tracing::debug!(error = %err, "mux writer close failed");
-                    }
-                    break;
-                }
-            },
-            () = inner.shutdown.cancelled() => break,
-        }
-    }
-    inner.signal_shutdown();
-}
-
-async fn run_reader(inner: Arc<SessionInner>, mut receiver: SecureReceiver) {
-    loop {
-        if inner.shutdown.is_cancelled() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            () = inner.shutdown.cancelled() => break,
-            incoming = receiver.recv() => match incoming {
-                Ok(Some(bytes)) => {
-                    if let Err(err) = process_frame(&inner, &bytes) {
-                        tracing::debug!(error = %err, "mux session protocol error");
-                        inner.fail_session(SessionEnd::from_error(&err));
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    inner.fail_session(SessionEnd::new(1000, "session_closed"));
-                    break;
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "mux receiver closed");
-                    inner.fail_session(SessionEnd::from_error(&err));
-                    break;
-                }
-            }
-        }
-    }
-    inner.signal_shutdown();
-}
-
-fn process_frame(inner: &Arc<SessionInner>, bytes: &[u8]) -> Result<(), SdkError> {
-    let frame = MuxFrame::decode(bytes)
-        .map_err(|err| SdkError::Mux(format!("invalid mux frame: {err}")))?;
-    match frame {
-        MuxFrame::Open { stream_id } => match inner.role {
-            MuxRole::Client => Err(SdkError::Mux(format!(
-                "host attempted to open stream {stream_id} on a client session"
-            ))),
-            MuxRole::Host => accept_opened_stream(inner, stream_id),
-        },
-        MuxFrame::Data { stream_id, payload } => {
-            if let Some(entry) = inner.stream(stream_id) {
-                if let Err(code) = entry.on_data(&payload) {
-                    entry.mark_reset(code);
-                    inner.send_reset(stream_id, code);
-                }
-            } else {
-                tracing::debug!(stream_id, "ignoring mux data for unknown stream");
-            }
-            Ok(())
-        }
-        MuxFrame::Fin { stream_id } => {
-            if let Some(entry) = inner.stream(stream_id) {
-                if let Err(code) = entry.on_fin() {
-                    entry.mark_reset(code);
-                    inner.send_reset(stream_id, code);
-                }
-            } else {
-                tracing::debug!(stream_id, "ignoring mux fin for unknown stream");
-            }
-            Ok(())
-        }
-        MuxFrame::Reset { stream_id, code } => {
-            if let Some(entry) = inner.stream(stream_id) {
-                entry.mark_reset(code);
-            } else {
-                tracing::debug!(stream_id, "ignoring mux reset for unknown stream");
-            }
-            Ok(())
-        }
-        MuxFrame::WindowUpdate {
-            stream_id,
-            increment,
-        } => {
-            if let Some(entry) = inner.stream(stream_id) {
-                if let Err(code) = entry.on_window_update(increment) {
-                    entry.mark_reset(code);
-                    inner.send_reset(stream_id, code);
-                }
-            } else {
-                tracing::debug!(stream_id, "ignoring mux window update for unknown stream");
-            }
-            Ok(())
-        }
-        MuxFrame::GoAway { last_stream_id } => {
-            lock(&inner.registry).peer_goaway_received = true;
-            tracing::debug!(last_stream_id, "mux goaway received");
-            Ok(())
-        }
-    }
-}
-
-fn accept_opened_stream(inner: &Arc<SessionInner>, stream_id: u32) -> Result<(), SdkError> {
-    let stream = match inner.register_host_stream(stream_id) {
-        Ok(stream) => stream,
-        Err(code) => {
-            inner.send_reset(stream_id, code);
-            return Ok(());
-        }
-    };
-    let Some(accept_tx) = &inner.accept_tx else {
-        tracing::warn!(stream_id, "host mux session missing accept channel");
-        return Err(SdkError::Mux(
-            "host mux session has no accept channel".to_owned(),
-        ));
-    };
-    match accept_tx.try_send(stream) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let mut stream = match err {
-                mpsc::error::TrySendError::Full(stream) => {
-                    tracing::debug!(stream_id, "mux accept queue full; rejecting stream");
-                    stream
-                }
-                mpsc::error::TrySendError::Closed(stream) => {
-                    tracing::debug!(stream_id, "mux accept queue closed; rejecting stream");
-                    stream
-                }
-            };
-            stream.reset(ResetCode::StreamLimitExceeded);
-            Ok(())
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct RecvState {
-    buffer: VecDeque<u8>,
-    fin_received: bool,
-    reset: Option<ResetCode>,
-    session_end: Option<SessionEnd>,
-    consumed_since_update: u32,
-    waker: Option<Waker>,
-}
-
-impl RecvState {
-    fn new() -> Self {
-        Self {
-            buffer: VecDeque::new(),
-            fin_received: false,
-            reset: None,
-            session_end: None,
-            consumed_since_update: 0,
-            waker: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SendState {
-    window: u32,
-    fin_sent: bool,
-    reset: Option<ResetCode>,
-    session_end: Option<SessionEnd>,
-    waker: Option<Waker>,
-}
-
-impl SendState {
-    fn new() -> Self {
-        Self {
-            window: INITIAL_STREAM_WINDOW_BYTES,
-            fin_sent: false,
-            reset: None,
-            session_end: None,
-            waker: None,
-        }
-    }
-}
-
-struct StreamEntry {
-    id: u32,
-    recv: Mutex<RecvState>,
-    send: Mutex<SendState>,
-}
-
-impl std::fmt::Debug for StreamEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StreamEntry").field("id", &self.id).finish()
-    }
-}
-
-enum ReadAction {
-    Data {
-        bytes: usize,
-        window_update: Option<u32>,
-    },
-    Eof,
-    Error(io::Error),
-}
-
-enum ShutdownAction {
-    AlreadySent,
-    SendFin,
-}
-
-fn reset_io_error(stream_id: u32, code: ResetCode) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::ConnectionReset,
-        format!("mux stream {stream_id} reset: code={code:?}"),
-    )
-}
-
-fn sdk_to_io_error(err: &SdkError) -> io::Error {
-    match err {
-        SdkError::Closed { code, reason } => io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            format!("mux session closed: code={code} reason={reason}"),
-        ),
-        SdkError::Proto(_)
-        | SdkError::Ws(_)
-        | SdkError::Http(_)
-        | SdkError::Json(_)
-        | SdkError::Io(_)
-        | SdkError::Crypto(_)
-        | SdkError::Handshake(_)
-        | SdkError::HostKeyMismatch { .. }
-        | SdkError::HttpStatus { .. }
-        | SdkError::Timeout(_)
-        | SdkError::UnexpectedFrame(_)
-        | SdkError::Remote { .. }
-        | SdkError::Join(_)
-        | SdkError::Mux(_)
-        | SdkError::StreamLimitExceeded { .. } => {
-            io::Error::other(format!("mux write failed: {err}"))
-        }
-    }
-}
-
-impl StreamEntry {
-    fn new(id: u32) -> Self {
-        Self {
-            id,
-            recv: Mutex::new(RecvState::new()),
-            send: Mutex::new(SendState::new()),
-        }
-    }
-
-    fn on_data(&self, payload: &[u8]) -> Result<(), ResetCode> {
-        let mut recv = lock(&self.recv);
-        if recv.reset.is_some() || recv.session_end.is_some() {
-            return Ok(());
-        }
-        if payload.is_empty() || recv.fin_received {
-            return Err(ResetCode::ProtocolError);
-        }
-        let next_len = recv.buffer.len().saturating_add(payload.len());
-        let window_bytes = usize::try_from(INITIAL_STREAM_WINDOW_BYTES)
-            .map_err(|_| ResetCode::FlowControlError)?;
-        if next_len > window_bytes {
-            return Err(ResetCode::FlowControlError);
-        }
-        recv.buffer.extend(payload);
-        if let Some(waker) = recv.waker.take() {
-            waker.wake();
-        }
-        Ok(())
-    }
-
-    fn on_fin(&self) -> Result<(), ResetCode> {
-        let mut recv = lock(&self.recv);
-        if recv.reset.is_some() || recv.session_end.is_some() {
-            return Ok(());
-        }
-        if recv.fin_received {
-            return Err(ResetCode::ProtocolError);
-        }
-        recv.fin_received = true;
-        if let Some(waker) = recv.waker.take() {
-            waker.wake();
-        }
-        Ok(())
-    }
-
-    fn on_window_update(&self, increment: u32) -> Result<(), ResetCode> {
-        let mut send = lock(&self.send);
-        if send.reset.is_some() || send.session_end.is_some() || send.fin_sent {
-            return Ok(());
-        }
-        let next = send
-            .window
-            .checked_add(increment)
-            .ok_or(ResetCode::FlowControlError)?;
-        if next > INITIAL_STREAM_WINDOW_BYTES {
-            return Err(ResetCode::FlowControlError);
-        }
-        send.window = next;
-        if let Some(waker) = send.waker.take() {
-            waker.wake();
-        }
-        Ok(())
-    }
-
-    fn mark_reset(&self, code: ResetCode) {
-        {
-            let mut recv = lock(&self.recv);
-            if recv.reset.is_none() {
-                recv.reset = Some(code);
-            }
-            recv.buffer.clear();
-            recv.consumed_since_update = 0;
-            if let Some(waker) = recv.waker.take() {
-                waker.wake();
-            }
-        }
-        {
-            let mut send = lock(&self.send);
-            if send.reset.is_none() {
-                send.reset = Some(code);
-            }
-            if let Some(waker) = send.waker.take() {
-                waker.wake();
-            }
-        }
-    }
-
-    fn mark_session_end(&self, end: &SessionEnd) {
-        {
-            let mut recv = lock(&self.recv);
-            if recv.session_end.is_none() {
-                recv.session_end = Some(end.clone());
-            }
-            if let Some(waker) = recv.waker.take() {
-                waker.wake();
-            }
-        }
-        {
-            let mut send = lock(&self.send);
-            if send.session_end.is_none() {
-                send.session_end = Some(end.clone());
-            }
-            if let Some(waker) = send.waker.take() {
-                waker.wake();
-            }
-        }
-    }
-
-    fn poll_read(&self, cx: &Context<'_>, dst: &mut [u8]) -> Poll<ReadAction> {
-        let mut recv = lock(&self.recv);
-        if let Some(code) = recv.reset {
-            return Poll::Ready(ReadAction::Error(reset_io_error(self.id, code)));
-        }
-        if !recv.buffer.is_empty() {
-            let take = recv.buffer.len().min(dst.len());
-            if take > 0 {
-                {
-                    let mut drained = recv.buffer.drain(..take);
-                    for (slot, byte) in dst.iter_mut().zip(drained.by_ref()) {
-                        *slot = byte;
-                    }
-                }
-                let Ok(taken) = u32::try_from(take) else {
-                    return Poll::Ready(ReadAction::Error(io::Error::other(
-                        "mux read size exceeds u32",
-                    )));
-                };
-                recv.consumed_since_update = recv.consumed_since_update.saturating_add(taken);
-                let window_update = if recv.consumed_since_update >= WINDOW_UPDATE_THRESHOLD_BYTES {
-                    let delta = recv.consumed_since_update;
-                    recv.consumed_since_update = 0;
-                    Some(delta)
-                } else {
-                    None
-                };
-                return Poll::Ready(ReadAction::Data {
-                    bytes: take,
-                    window_update,
-                });
-            }
-        }
-        if recv.fin_received {
-            return Poll::Ready(ReadAction::Eof);
-        }
-        if let Some(end) = &recv.session_end {
-            return Poll::Ready(ReadAction::Error(end.to_io_error()));
-        }
-        recv.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-
-    fn poll_write(&self, cx: &Context<'_>, max_len: usize) -> Poll<io::Result<usize>> {
-        let mut send = lock(&self.send);
-        if let Some(code) = send.reset {
-            return Poll::Ready(Err(reset_io_error(self.id, code)));
-        }
-        if let Some(end) = &send.session_end {
-            return Poll::Ready(Err(end.to_io_error()));
-        }
-        if send.fin_sent {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!("mux stream {} write half is closed", self.id),
-            )));
-        }
-        if send.window == 0 {
-            send.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        let window = match usize::try_from(send.window) {
-            Ok(value) => value,
-            Err(_) => {
-                return Poll::Ready(Err(io::Error::other(
-                    "mux send window exceeds platform usize",
-                )));
-            }
-        };
-        let take = max_len.min(window).min(MAX_MUX_DATA_PAYLOAD_BYTES);
-        if take == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let Ok(taken) = u32::try_from(take) else {
-            return Poll::Ready(Err(io::Error::other("mux write size exceeds u32")));
-        };
-        send.window = send.window.saturating_sub(taken);
-        send.waker = None;
-        Poll::Ready(Ok(take))
-    }
-
-    fn begin_shutdown(&self) -> Result<ShutdownAction, io::Error> {
-        let mut send = lock(&self.send);
-        if let Some(code) = send.reset {
-            return Err(reset_io_error(self.id, code));
-        }
-        if let Some(end) = &send.session_end {
-            return Err(end.to_io_error());
-        }
-        if send.fin_sent {
-            return Ok(ShutdownAction::AlreadySent);
-        }
-        send.fin_sent = true;
-        send.waker = None;
-        Ok(ShutdownAction::SendFin)
-    }
-
-    fn should_reset_on_drop(&self) -> bool {
-        let recv_open = {
-            let recv = lock(&self.recv);
-            recv.reset.is_none() && recv.session_end.is_none() && !recv.fin_received
-        };
-        let send_open = {
-            let send = lock(&self.send);
-            send.reset.is_none() && send.session_end.is_none() && !send.fin_sent
-        };
-        recv_open || send_open
-    }
-}
-
-struct StreamCloser {
-    inner: Arc<SessionInner>,
+/// Resets a stream that is dropped before both directions finished cleanly.
+struct StreamHandle {
+    shared: Arc<Shared>,
     entry: Arc<StreamEntry>,
 }
 
-impl Drop for StreamCloser {
+impl Drop for StreamHandle {
     fn drop(&mut self) {
-        if self.entry.should_reset_on_drop() {
-            self.inner.send_reset(self.entry.id, ResetCode::Cancelled);
+        let unfinished = {
+            let state = lock(&self.entry.state);
+            state.reset.is_none() && state.ended.is_none() && !(state.local_fin && state.remote_fin)
+        };
+        self.shared.release(&self.entry);
+        if unfinished {
+            self.shared.send(MuxFrame::Reset {
+                stream_id: self.entry.id,
+                code: ResetCode::Cancelled,
+            });
         }
-        self.inner.remove_stream(self.entry.id, &self.entry);
     }
 }
 
-/// One bidirectional logical stream multiplexed over a [`MuxSession`].
+impl StreamHandle {
+    fn poll_read(&self, cx: &Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut state = lock(&self.entry.state);
+        let mut copied = 0_usize;
+        while buf.remaining() > 0 {
+            let offset = state.front_offset;
+            let Some(front) = state.inbound.front() else {
+                break;
+            };
+            let chunk = front.get(offset..).unwrap_or_default();
+            let take = chunk.len().min(buf.remaining());
+            buf.put_slice(chunk.get(..take).unwrap_or_default());
+            copied += take;
+            if take == chunk.len() {
+                state.inbound.pop_front();
+                state.front_offset = 0;
+            } else {
+                state.front_offset = offset + take;
+            }
+        }
+        if copied > 0 {
+            state.consumed = state
+                .consumed
+                .saturating_add(u32::try_from(copied).unwrap_or(u32::MAX));
+            if state.consumed >= WINDOW_UPDATE_THRESHOLD_BYTES && !state.remote_fin {
+                let increment = std::mem::take(&mut state.consumed);
+                state.inbound_credit = state.inbound_credit.saturating_add(increment);
+                drop(state);
+                self.shared.send(MuxFrame::WindowUpdate {
+                    stream_id: self.entry.id,
+                    increment,
+                });
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = failure(self.entry.id, &state) {
+            return Poll::Ready(Err(error));
+        }
+        if state.remote_fin {
+            return Poll::Ready(Ok(()));
+        }
+        state.read_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn poll_write(&self, cx: &Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let mut state = lock(&self.entry.state);
+        if let Some(error) = failure(self.entry.id, &state) {
+            return Poll::Ready(Err(error));
+        }
+        if state.local_fin {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mux stream write half is closed",
+            )));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let credit = usize::try_from(state.outbound_credit).unwrap_or(usize::MAX);
+        let take = buf.len().min(credit).min(MAX_MUX_DATA_PAYLOAD_BYTES);
+        let Some(payload) = buf.get(..take).filter(|payload| !payload.is_empty()) else {
+            state.write_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        state.outbound_credit -= u32::try_from(take).unwrap_or(u32::MAX);
+        drop(state);
+        self.shared.send(MuxFrame::Data {
+            stream_id: self.entry.id,
+            payload: payload.to_vec(),
+        });
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_shutdown(&self) -> Poll<io::Result<()>> {
+        let mut state = lock(&self.entry.state);
+        if failure(self.entry.id, &state).is_none() && !state.local_fin {
+            state.local_fin = true;
+            drop(state);
+            self.shared.send(MuxFrame::Fin {
+                stream_id: self.entry.id,
+            });
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// One logical stream of a [`MuxSession`].
 pub struct MuxStream {
-    closer: Arc<StreamCloser>,
+    handle: Arc<StreamHandle>,
 }
 
 impl std::fmt::Debug for MuxStream {
@@ -978,113 +664,34 @@ impl std::fmt::Debug for MuxStream {
 }
 
 impl MuxStream {
-    fn new(inner: Arc<SessionInner>, entry: Arc<StreamEntry>) -> Self {
+    fn new(shared: Arc<Shared>, entry: Arc<StreamEntry>) -> Self {
         Self {
-            closer: Arc::new(StreamCloser { inner, entry }),
+            handle: Arc::new(StreamHandle { shared, entry }),
         }
     }
 
-    /// Logical stream identifier.
+    /// Identifier of this stream within its session.
     #[must_use]
     pub fn id(&self) -> u32 {
-        self.closer.entry.id
+        self.handle.entry.id
     }
 
-    /// Immediately resets this stream without affecting other streams.
+    /// Aborts this stream without affecting the others.
     pub fn reset(&mut self, code: ResetCode) {
-        self.closer.entry.mark_reset(code);
-        self.closer.inner.send_reset(self.id(), code);
+        self.handle.shared.reset(&self.handle.entry, code);
     }
 
-    /// Splits into independent read and write halves.
+    /// Splits the stream into independently owned halves.
     #[must_use]
     pub fn into_split(self) -> (MuxStreamReader, MuxStreamWriter) {
-        let closer = self.closer;
         (
             MuxStreamReader {
-                closer: Arc::clone(&closer),
+                handle: Arc::clone(&self.handle),
             },
-            MuxStreamWriter { closer },
+            MuxStreamWriter {
+                handle: self.handle,
+            },
         )
-    }
-
-    fn poll_read_inner(&self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        poll_stream_read(&self.closer, cx, buf)
-    }
-
-    fn poll_write_inner(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        poll_stream_write(&self.closer, cx, buf)
-    }
-
-    fn poll_shutdown_inner(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_stream_shutdown(&self.closer)
-    }
-}
-
-fn poll_stream_read(
-    closer: &StreamCloser,
-    cx: &mut Context<'_>,
-    buf: &mut ReadBuf<'_>,
-) -> Poll<io::Result<()>> {
-    if buf.remaining() == 0 {
-        return Poll::Ready(Ok(()));
-    }
-    match closer.entry.poll_read(cx, buf.initialize_unfilled()) {
-        Poll::Pending => Poll::Pending,
-        Poll::Ready(ReadAction::Eof) => Poll::Ready(Ok(())),
-        Poll::Ready(ReadAction::Error(err)) => Poll::Ready(Err(err)),
-        Poll::Ready(ReadAction::Data {
-            bytes,
-            window_update,
-        }) => {
-            buf.advance(bytes);
-            if let Some(increment) = window_update {
-                closer.inner.send_window_update(closer.entry.id, increment);
-            }
-            Poll::Ready(Ok(()))
-        }
-    }
-}
-
-fn poll_stream_write(
-    closer: &StreamCloser,
-    cx: &mut Context<'_>,
-    buf: &[u8],
-) -> Poll<io::Result<usize>> {
-    if buf.is_empty() {
-        return Poll::Ready(Ok(0));
-    }
-    match closer.entry.poll_write(cx, buf.len()) {
-        Poll::Pending => Poll::Pending,
-        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-        Poll::Ready(Ok(take)) => {
-            let Some(payload) = buf.get(..take) else {
-                return Poll::Ready(Err(io::Error::other(
-                    "mux write slice exceeds caller buffer",
-                )));
-            };
-            let frame = MuxFrame::Data {
-                stream_id: closer.entry.id,
-                payload: payload.to_vec(),
-            };
-            match closer.inner.send_frame(frame) {
-                Ok(()) => Poll::Ready(Ok(take)),
-                Err(err) => Poll::Ready(Err(sdk_to_io_error(&err))),
-            }
-        }
-    }
-}
-
-fn poll_stream_shutdown(closer: &StreamCloser) -> Poll<io::Result<()>> {
-    match closer.entry.begin_shutdown() {
-        Ok(ShutdownAction::AlreadySent) => Poll::Ready(Ok(())),
-        Ok(ShutdownAction::SendFin) => match closer.inner.send_frame(MuxFrame::Fin {
-            stream_id: closer.entry.id,
-        }) {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(err) => Poll::Ready(Err(sdk_to_io_error(&err))),
-        },
-        Err(err) => Poll::Ready(Err(err)),
     }
 }
 
@@ -1094,7 +701,7 @@ impl AsyncRead for MuxStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.poll_read_inner(cx, buf)
+        self.handle.poll_read(cx, buf)
     }
 }
 
@@ -1104,21 +711,21 @@ impl AsyncWrite for MuxStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_write_inner(cx, buf)
+        self.handle.poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_shutdown_inner(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.handle.poll_shutdown()
     }
 }
 
-/// Read half of a split [`MuxStream`].
+/// Read half of a [`MuxStream`].
 pub struct MuxStreamReader {
-    closer: Arc<StreamCloser>,
+    handle: Arc<StreamHandle>,
 }
 
 impl AsyncRead for MuxStreamReader {
@@ -1127,13 +734,13 @@ impl AsyncRead for MuxStreamReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        poll_stream_read(&self.closer, cx, buf)
+        self.handle.poll_read(cx, buf)
     }
 }
 
-/// Write half of a split [`MuxStream`].
+/// Write half of a [`MuxStream`].
 pub struct MuxStreamWriter {
-    closer: Arc<StreamCloser>,
+    handle: Arc<StreamHandle>,
 }
 
 impl AsyncWrite for MuxStreamWriter {
@@ -1142,7 +749,7 @@ impl AsyncWrite for MuxStreamWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        poll_stream_write(&self.closer, cx, buf)
+        self.handle.poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1150,78 +757,28 @@ impl AsyncWrite for MuxStreamWriter {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_stream_shutdown(&self.closer)
+        self.handle.poll_shutdown()
     }
 }
 
-async fn pump_tcp_to_mux(
-    mut reader: OwnedReadHalf,
-    mut writer: MuxStreamWriter,
-) -> Result<(), SdkError> {
-    let mut buf = vec![0_u8; MAX_MUX_DATA_PAYLOAD_BYTES];
-    loop {
-        let read = reader.read(&mut buf).await?;
-        if read == 0 {
-            writer.shutdown().await?;
-            return Ok(());
-        }
-        let Some(chunk) = buf.get(..read) else {
-            return Err(SdkError::Mux(format!(
-                "tcp read returned {read} bytes beyond buffer size {}",
-                buf.len()
-            )));
-        };
-        writer.write_all(chunk).await?;
-    }
-}
-
-async fn pump_mux_to_tcp(
-    mut reader: MuxStreamReader,
-    mut writer: OwnedWriteHalf,
-) -> Result<(), SdkError> {
-    let mut buf = vec![0_u8; MAX_MUX_DATA_PAYLOAD_BYTES];
-    loop {
-        let read = reader.read(&mut buf).await?;
-        if read == 0 {
-            writer.shutdown().await?;
-            return Ok(());
-        }
-        let Some(chunk) = buf.get(..read) else {
-            return Err(SdkError::Mux(format!(
-                "mux read returned {read} bytes beyond buffer size {}",
-                buf.len()
-            )));
-        };
-        writer.write_all(chunk).await?;
-    }
-}
-
-/// Bridges one logical mux stream with a local TCP connection, preserving
-/// half-close (EOF in one direction does not tear down the other).
+/// Bridges a logical stream with a TCP connection. Each direction is closed on
+/// its own: the end of one side's data is passed on as a half-close while the
+/// other direction keeps flowing until it ends too.
 ///
 /// # Errors
-/// Returns the first transport, IO or mux error observed in either direction.
+/// Returns the first IO error of either direction.
 pub async fn bridge_mux_stream_tcp(stream: MuxStream, tcp: TcpStream) -> Result<(), SdkError> {
-    let (mux_reader, mux_writer) = stream.into_split();
-    let (tcp_reader, tcp_writer) = tcp.into_split();
-    let to_remote = pump_tcp_to_mux(tcp_reader, mux_writer);
-    tokio::pin!(to_remote);
-    let to_local = pump_mux_to_tcp(mux_reader, tcp_writer);
-    tokio::pin!(to_local);
-    let mut remote_done = false;
-    let mut local_done = false;
-    while !remote_done || !local_done {
-        tokio::select! {
-            result = &mut to_remote, if !remote_done => {
-                remote_done = true;
-                result?;
-            }
-            result = &mut to_local, if !local_done => {
-                local_done = true;
-                result?;
-            }
-        }
-    }
+    let (mut mux_read, mut mux_write) = stream.into_split();
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let outbound = async {
+        tokio::io::copy(&mut tcp_read, &mut mux_write).await?;
+        mux_write.shutdown().await
+    };
+    let inbound = async {
+        tokio::io::copy(&mut mux_read, &mut tcp_write).await?;
+        tcp_write.shutdown().await
+    };
+    tokio::try_join!(outbound, inbound)?;
     Ok(())
 }
 
