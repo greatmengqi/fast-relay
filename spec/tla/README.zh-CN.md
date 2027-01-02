@@ -2,11 +2,12 @@
 
 # 高可用协议的 TLA+ 规约
 
-五个可执行的 TLA+ 模型，覆盖多个无状态 Director 共享一个 Store、Cell 会故障、
-排空与重启时，保证 fast-relay 正确性的控制面协议。每个模型都对照 Rust 代码写成：
+六个可执行的 TLA+ 模型，覆盖多个无状态 Director 共享一个 Store、Cell 会故障、
+排空与重启时，保证 fast-relay 正确性的控制面协议。其中五个对照 Rust 代码写成：
 文件头列出它依据的函数，变量就是这些函数读写的行与字段，它依赖的每条协议规则都是
-一个可以关掉的开关。TLC 在有界配置内穷举检查每个模型，并检查 28 个变异体：关掉
-一条规则后的同一模型，TLC 必须给出反例拒绝它。
+一个可以关掉的开关。第六个 `DevicePairingAndRollingResume` 先于它的代码写成。TLC 在
+有界配置内穷举检查每个模型，并检查 38 个变异体：关掉一条规则后的同一模型，TLC 必须
+给出反例拒绝它。
 
 | 模型 | 协议 | 不同状态数 | 抓到的变异体 |
 |---|---|---:|---:|
@@ -15,17 +16,18 @@
 | [`RevokeConvergence`](./RevokeConvergence.tla) | 吊销推送、心跳对账、保留期 | 171,249 | 7 |
 | [`AdmissionSelectorCAS`](./AdmissionSelectorCAS.tla) | Cell 准入选择器的 compare-and-set | 52,494 | 5 |
 | [`JwksKeyRotation`](./JwksKeyRotation.tla) | 密钥轮换与 Cell 侧密钥跟随器 | 31,390 | 6 |
+| [`DevicePairingAndRollingResume`](./DevicePairingAndRollingResume.tla) | 一次性邀请码配对设备、滚动 resume 密钥 | 370,091 | 10 |
 
 ## 运行
 
 ```sh
-bash scripts/run-tla-check.sh                  # 5 个模型与 28 个变异体
+bash scripts/run-tla-check.sh                  # 6 个模型与 38 个变异体
 bash scripts/run-tla-check.sh CellEvacuation   # 单个模型及其变异体
 ```
 
 需要 Java 11 或更高版本以及 `curl`。首次运行会从 `tlaplus/tlaplus` 的 release 下载
 `tla2tools.jar` v1.8.0 到 `$TMPDIR/fast-relay-tla` 并校验 SHA-256，仓库内不提交任何
-二进制。整套检查在笔记本上约一分钟。
+二进制。整套检查在笔记本上约一分半钟。
 
 | 变量 | 含义 |
 |---|---|
@@ -34,7 +36,7 @@ bash scripts/run-tla-check.sh CellEvacuation   # 单个模型及其变异体
 | `TLA_WORKERS` | 通过性检查使用的 TLC worker 线程数，默认 `auto` |
 | `TLA_LOG_DIR` | 保留每次运行的完整 TLC 输出 |
 
-运行以 `TLA+ check: PASS (33 runs)` 结束；失败时输出 `FAIL` 以及每个失败项的 TLC
+运行以 `TLA+ check: PASS (44 runs)` 结束；失败时输出 `FAIL` 以及每个失败项的 TLC
 输出末尾。`.github/workflows/tla.yml` 在 `spec/tla/`、脚本或 workflow 变更时，用
 Temurin JDK 17 运行同一个脚本。
 
@@ -78,6 +80,9 @@ Temurin JDK 17 运行同一个脚本。
 
 store 的测试始终在 SQLite 上运行；设置了 `FAST_RELAY_TEST_POSTGRES_URL` 时（CI 即
 如此）也在 PostgreSQL 上运行。
+
+`DevicePairingAndRollingResume` 还没有可以被约束的代码。它那一节列出各条规则对应的
+Store 语句，每条规则的测试随实现一起补上。
 
 ## RouteEpochFencing
 
@@ -327,10 +332,145 @@ Director 用一把密钥签名，并分两步轮换：先把新签名密钥与�
 抽象：抓取不耗时，所以校验时加在刷新间隔上的单次请求期限没有出现；
 `jwks_min_refetch_interval_ms` 是一个 tick；共享一次抓取的并发校验就是一次抓取。
 
+## DevicePairingAndRollingResume
+
+JWT 核心之前的一道可选前门：设备用一次性邀请码配对一次，此后用滚动的 resume 密钥换取
+短时效 JWT。这个模型还没有对应的代码；它定下实现必须遵守的规则，下表列出有待编写的
+部分。
+
+| 模型 | 有待编写的 Store 与 API |
+|---|---|
+| `hostPk` | endpoint 被钉住的 Host 公钥 |
+| `invite[i]` | `pairing_invites` 的一行：`used_at`、`expires_at`、`pinned_pubkey` |
+| `device[i]` | `paired_devices` 的一行：`revoked_at`、`pinned_pubkey`、`current_ver`、`grace_ver`；`age` 即 `now - last_rotated_at`，`graceTtl` 即 `grace_exp - now` |
+| `client[i]` | 持有者持久化的内容：最新的密钥与为换取它而出示的密钥，以及只放在内存里的 JWT |
+| `RedeemStart`、`RedeemCommit` | 兑换：先读邀请码，再执行事务 |
+| `RefreshStart`、`RefreshCommit` | 刷新：先读设备行，再执行事务 |
+| `Replay` | 同一个刷新被第二次处理 |
+| `ReplyDelivered`、`ReplyLost` | 携带新铸造的密钥、其版本与一个 JWT 的应答 |
+| `RevokeDevice` | Admin 吊销 |
+
+两个 Director 竞争兑换同一个邀请码。提交时邀请码从未使用变为已使用，插入密钥版本为 1
+的设备行；如果是 Host 邀请码，还会钉住 endpoint 的 Host 公钥。Client 邀请码从 Admin
+或已配对的 Host 签发的那一刻起就携带被钉住的公钥。第二个 Host 邀请码由同一个 Host 再次
+兑换，或由另一个 Host 兑换；公钥不同则以 `409` 拒绝，邀请码保持未使用。第一把密钥随
+兑换应答下发。应答丢失时该行成为孤儿行，设备需要新的邀请码：已使用的邀请码不会被再次
+兑换。
+
+Store 为每个设备只保存 current 与 grace 两把密钥的哈希，不保存明文，所以一把密钥只能由
+铸造它的那个事务下发。用 current 密钥刷新时，每个轮换间隔轮换一次，被出示的密钥成为
+grace 密钥并在宽限窗口内有效。用 grace 密钥刷新，说明持有者从未收到轮换出的密钥。那把
+密钥无法重发，于是 Director 立刻铸造下一个版本取而代之，grace 槽位及其期限保持
+不变。其他任何密钥都以 `401` 应答且不写入任何东西：它不会吊销设备。持有者同样
+保留两把密钥：收到的那把，以及为换取它而出示的那把。持有者只接受版本更高的应答中的
+密钥；当 Store 拒绝较新的那把时，退回到出示过的那把。
+
+刷新应答会丢失，也会迟到和乱序。请求会被复制，副本在之后任意时刻被处理。Admin 会在
+Director 读取与提交之间吊销设备。时钟让邀请码、grace 密钥、current 密钥和 JWT 过期。
+
+边界：2 个 Director，2 个 Host 邀请码，1 个 Client 邀请码，2 把 Host 公钥；跟踪 Client
+设备的持有者，邀请码都在它拿到第一把密钥之前签发；邀请码 TTL 1，轮换间隔 2，宽限窗口
+2，resume TTL 3，JWT TTL 1 个 tick；计划内轮换最高到版本 4，2 次应答丢失，1 次请求
+复制，因此恢复可达版本 8。
+
+| 性质 | 类别 | 陈述 |
+|---|---|---|
+| `TypeOK` | invariant | 所有变量保持在其类型内 |
+| `InviteAtMostOnce` | invariant | 无论多少 Director 与重试竞争，一个邀请码至多插入一行设备 |
+| `HostPubkeyPinned` | invariant | 每个已配对设备和每个 Client 邀请码都携带 endpoint 被钉住的公钥，因此被钉住的公钥不会被替换 |
+| `VersionOrder` | invariant | grace 密钥比 current 密钥旧，且持有者不会领先于 Store |
+| `AtMostTwoLiveKeys` | invariant | 任一时刻，一个设备至多有两把密钥能通过校验 |
+| `NoSelfLockoutUnderLostReply` | invariant | 无论丢失、复制还是迟到，Store 都不会把持有者手里的密钥全部退役；只有时钟能让持有者失去可用密钥 |
+| `VersionMonotonic` | action | Store 的 current 版本与持有者的最新密钥都不回退 |
+| `RetiredKeyNeverAccepted` | action | 刷新只会在当时为 current 或 grace 且未过期的密钥上得到应答；出示其他密钥绝不吊销设备 |
+| `RevokeDominatesRefresh` | action | 已吊销的行不再被写入，也不再为它铸造任何密钥或 JWT |
+| `LostReplyEventuallyRecovers` | temporal | 落后于 Store 的持有者最终拿到 current 密钥，除非它被吊销或时钟先关闭了它的窗口；对时钟不作公平性假设 |
+| `RevokedDeviceConvergesUnauthorized` | temporal | 一旦时钟前进，被吊销的设备此后不再持有有效 JWT |
+
+| 变异体 | 去掉的规则 | 违反 | 轨迹 |
+|---|---|---|---:|
+| `NonAtomicInviteRedeem` | 兑换仅在提交时邀请码仍未使用才提交 | `InviteAtMostOnce` | 6 个状态 |
+| `HostRedeemOverwritesPin` | 已钉住的 Host 公钥不会被兑换替换 | `HostPubkeyPinned` | 7 个状态 |
+| `RefreshResurrectsRevoked` | 刷新仅在提交时该行未被吊销才提交 | `RevokeDominatesRefresh` | 11 个状态 |
+| `RetiredKeyAccepted` | 只接受 current 与 grace 密钥 | `RetiredKeyNeverAccepted` | 12 个状态 |
+| `RetiredKeyRevokesDevice` | 被拒绝的密钥不让设备付出任何代价 | `RetiredKeyNeverAccepted` | 12 个状态 |
+| `GraceOverwriteOnLostReply` | 只有用 current 密钥的刷新才移动 grace 槽位 | `NoSelfLockoutUnderLostReply` | 13 个状态 |
+| `ClientDropsPresentedKey` | 持有者把出示过的密钥与收到的密钥一同保留 | `NoSelfLockoutUnderLostReply` | 14 个状态 |
+| `ClientDowngradesReorderedReply` | 持有者绝不用更旧的密钥替换手里的密钥 | `VersionMonotonic` | 15 个状态 |
+| `RecoveryRateLimited` | 用 grace 密钥的刷新立即轮换 | `LostReplyEventuallyRecovers` | lasso |
+| `JwtRenewedWithoutStore` | JWT 只由 Store 接受的刷新铸造 | `RevokedDeviceConvergesUnauthorized` | lasso |
+
+`GraceOverwriteOnLostReply` 是把 grace 密钥当作 current 密钥来处理的恢复。版本 2 被
+铸造，应答丢失。持有者用版本 1 重试，此时它是 grace 密钥；Director 铸造版本 3，并把
+grace 槽位移到版本 2，而这把密钥从未被任何人收到。持有者唯一的密钥被退役，版本 3 只存在
+于一个应答里，这个应答再丢失就只能重新配对。最短轨迹用一次请求复制代替第一次丢失到达
+同一状态；关闭复制后就是上述轨迹，长 15 个状态。
+
+`ClientDropsPresentedKey` 说明只靠 Store 侧的规则还不够。出示版本 1 的请求被复制。一份
+副本轮换到版本 2；另一份发现版本 1 在 grace 槽位，恢复到版本 3，版本 2 被丢弃。携带
+版本 2 的应答到达，只保留一把密钥的持有者此时拿着一把已退役的密钥。保留出示过的密钥
+可以堵住这一点：版本 1 仍是 grace 密钥，Store 拒绝版本 2 但不吊销任何东西，持有者用
+版本 1 恢复。没有请求复制时，一把密钥就够了。
+
+`RecoveryRateLimited`：宽限窗口与轮换间隔一样长，所以等到下一次计划内轮换才恢复时，
+grace 密钥已经过期。
+
+这些规则对应的 Store 语句如下。每组是一个事务，每个条件都写在执行写入的语句里，没有改动
+任何行的语句等于没有做出任何决定。表名与列名仅为示意。
+
+```sql
+-- Redeem. 0 rows: the invite is used or expired.
+UPDATE pairing_invites SET used_at = :now
+ WHERE code_hash = :code AND used_at IS NULL AND expires_at > :now;
+-- Host invite only. 0 rows: another pubkey is pinned; roll back, 409.
+INSERT INTO endpoint_hosts (endpoint, host_pubkey) VALUES (:endpoint, :pubkey)
+    ON CONFLICT (endpoint) DO UPDATE SET host_pubkey = excluded.host_pubkey
+ WHERE endpoint_hosts.host_pubkey = excluded.host_pubkey;
+INSERT INTO paired_devices (device_id, role, endpoint, pinned_pubkey, current_ver,
+                            current_key, current_exp, last_rotated_at)
+VALUES (:device, :role, :endpoint, :pinned, 1, :key_hash, :now + :resume_ttl, :now);
+
+-- Refresh on the current key, rotation due.
+UPDATE paired_devices
+   SET grace_ver = current_ver, grace_key = current_key,
+       grace_exp = :now + :grace_window,
+       current_ver = current_ver + 1, current_key = :new_hash,
+       current_exp = :now + :resume_ttl, last_rotated_at = :now
+ WHERE device_id = :device AND revoked_at IS NULL
+   AND current_key = :presented AND current_exp > :now
+   AND last_rotated_at <= :now - :rotation_interval;
+
+-- Refresh on the grace key: no rate limit, and grace_* is not written.
+UPDATE paired_devices
+   SET current_ver = current_ver + 1, current_key = :new_hash,
+       current_exp = :now + :resume_ttl, last_rotated_at = :now
+ WHERE device_id = :device AND revoked_at IS NULL
+   AND grace_key = :presented AND grace_exp > :now;
+
+-- Revoke.
+UPDATE paired_devices SET revoked_at = :now
+ WHERE device_id = :device AND revoked_at IS NULL;
+```
+
+一次刷新按上述顺序执行它的两条更新。两条都没有改动任何行时，在同一事务内用
+`revoked_at IS NULL AND current_key = :presented AND current_exp > :now` 读取仍在轮换
+间隔内的 current 密钥，只应答一个 JWT；其余情况一律 `401`，不写入任何东西。Client
+邀请码只有在其 `pinned_pubkey` 等于该事务内 endpoint 被钉住的公钥时才能兑换。轮换的
+应答携带新的版本与密钥；持有者把它们与出示过的密钥一同保存，只有版本更高的应答带来的
+那一对才能替换这一对。
+
+抽象：被钉住的 Host 公钥只能通过显式的重新绑定改变，模型不包含这一操作；已签发的邀请码
+与签发者无关；不跟踪 Host 设备的持有者，一条有效的 Host 行代表一个持有密钥的 Host；
+持有者一次只发一个刷新，复制的请求充当第二个；在提交前丢失的请求等同于从未发出；丢失与
+复制的次数有限；JWT 的有效期从其应答送达时起算，晚于其铸造时刻；关闭被吊销设备的 splice
+的推送由 RevokeConvergence 描述。
+
 ## 局限
 
 - 检查对上述边界是穷举的，对边界之外不作任何断言。一致性测试是游走，不是证明。
 - 活性只在各模型声明的公平性下成立；没有任何模型假设推送会送达。
+- 设备配对与滚动 resume 密钥尚未实现，所以还没有测试把代码约束到
+  `DevicePairingAndRollingResume` 上。
 - 重启后的 Cell 已经忘记它应用过的 drain generation。在收到第一次心跳应答之前，
   无论什么决定到达它都会被接受，所以跨越重启仍在途的推送可以让它排空一个心跳周期。
 - 吊销推送会关闭它到达时该 Cell 上这个 endpoint 的每一条 splice，包括吊销提交之后

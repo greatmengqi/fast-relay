@@ -459,4 +459,5 @@ not on every attempt.
 revocation, the admission selector and the key follower, written against the
 functions named above and checked by TLC in CI. Its README maps each model onto
 the code, lists what each proves and assumes, and names the tests that hold the
-code to them.
+code to them. A sixth model, of device pairing by one-time invite with a rolling
+resume key, is written ahead of its code: that front door is not implemented.
