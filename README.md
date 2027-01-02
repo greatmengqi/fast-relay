@@ -151,28 +151,45 @@ npm --prefix console-desktop run dev             # Vite dev server + Electron
 npm --prefix console-desktop run dist            # electron-builder macOS .app/.dmg
 ```
 
-The console keeps an obsidian NOC interaction model: the KPI strip and interactive
-topology sit above three dense tables (Cells, Routes, Active Leases) with
-per-column `/` filters and inline `DRAIN` / `REVOKE` actions. Clicking any table
-row synchronizes the matching topology node and opens the right-hand Node
-Inspector; Drain and Revoke use two-step confirmation and show live API result
-cards. The bottom workbench switches between:
+The console keeps an obsidian NOC interaction model, laid out like an IDE. The KPI
+strip sits above the topology canvas, which is the centre stage and takes whatever
+room the panels around it give up.
 
-1. **Live Event Feed** — diffs each `/v1/admin/status` snapshot and streams
+Both topology views (Cluster Topology and Client Connections) pan by dragging and
+zoom around the cursor with the wheel or a pinch, between 25% and 350%. A floating
+toolbar zooms, fits the graph to the canvas and resets it to 1:1; a double-click on
+the background fits it again. A view stays fitted until it is moved by hand, and
+from then on no polling refresh moves it. The dialer side of Client Connections
+lists `splice` leases only: the `host_assign` control ticket a host holds is not a
+client.
+
+A dock at the bottom edge holds six tabs. **Cells**, **Endpoints** and **Leases**
+are the resource tables, each with a `/` filter and inline `DRAIN` / `REVOKE`
+actions. The other three are:
+
+1. **Events** — diffs each `/v1/admin/status` snapshot and streams
    millisecond-timestamped transitions (`CELL ONLINE`, `HEARTBEAT`, `ROUTE ADD`,
    `LEASE ISSUED`, `LEASE REVOKED`, `API DRAIN`, `API REVOKE`, …), with filter and
    clear controls.
-2. **Prometheus Trends** — six sliding trend charts plus parsed metric detail and
-   raw `/metrics` text.
-3. **Admin API Playground** — a live log of issued admin requests with JSON
-   request/response bodies for troubleshooting and copying.
+2. **Metrics** — six sliding trend charts plus parsed metric detail and raw
+   `/metrics` text.
+3. **API** — a live log of issued admin requests with JSON request/response bodies
+   for troubleshooting and copying.
+
+The dock resizes by its top edge, maximizes over the stage, and collapses downward
+into a 32 px bar of its own tabs (`⌘J` / `Ctrl+J`); a tab in that bar opens the
+dock on it. Clicking a table row or a topology node selects it in both places and
+opens the Node Inspector, which docks to the right edge beside the stage and
+resizes by its left edge. Drain and Revoke use two-step confirmation and show live
+API result cards. The dock's height, state and tab and the inspector's width are
+kept in `localStorage`.
 
 `⌘K` / `Ctrl+K` opens the `cmdk` fuzzy command palette over Cells, Endpoints,
 Leases and operations (`drain <cell>`, `revoke <lease|endpoint>`, `refresh`,
 `toggle pause`, `switch director environment`); `j`/`k` moves selection, `d`
-drains, `r` revokes, `/` filters, `Esc` closes. Drain/Revoke and error feedback
-use `sonner` toasts, polling/caching/pause and post-action invalidation use
-`@tanstack/react-query`, and the right-hand Node Inspector is a Radix Sheet. In
+drains, `r` revokes, `/` filters, `Esc` closes the inspector. Drain/Revoke and
+error feedback use `sonner` toasts, and polling/caching/pause and post-action
+invalidation use `@tanstack/react-query`. In
 separated mode the console aggregates Director `/metrics` with each Cell's
 metrics through the admin-only proxy `GET /v1/admin/cells/{cell_id}/metrics`.
 In Electron on macOS, the preload bridge exposes minimal desktop metadata so the

@@ -2,33 +2,37 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
   ArrowDownUp,
   Ban,
   Boxes,
   ChevronDown,
-  ChevronUp,
   Command,
   Gauge,
   KeyRound,
   Layers,
+  LineChart,
   LogOut,
   Network,
   RefreshCw,
+  Route,
   Server,
   ShieldCheck,
+  TerminalSquare,
 } from "lucide-react";
 import { toast } from "sonner";
 import type { AdminStatusResponse, DrainRequest, DrainResponse, RevokeResponse } from "./generated";
 import type { ApiCall, AuthCredential, AuthKind } from "./api";
 import { ApiError, DirectorClient } from "./api";
+import { BottomDock, type DockTabSpec } from "./components/BottomDock";
 import { CommandPalette, type PaletteEntry } from "./components/CommandPalette";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DetailTables } from "./components/DetailTables";
 import { Inspector } from "./components/Inspector";
+import { InspectorDock } from "./components/InspectorDock";
 import { LanguageToggle } from "./components/LanguageToggle";
 import { Topology } from "./components/Topology";
 import { Workbench } from "./components/Workbench";
-import { Sheet, SheetContent } from "./components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
 import { createDiffState, diffStatus, type DiffState, type EventDraft, type LiveEvent } from "./events";
 import { localizedEnvironmentName, translate, useI18n, type Locale } from "./i18n";
@@ -46,6 +50,16 @@ import {
   type DirectorEnvironment,
 } from "./environments";
 import { getDesktopBridge } from "./desktop";
+import {
+  DOCK_LAYOUT_STORAGE_KEY,
+  DOCK_MIN_HEIGHT,
+  STAGE_MIN_HEIGHT,
+  isTablePanel,
+  parseDockLayout,
+  selectDockTab,
+  toggleDockMode,
+  type DockLayout,
+} from "./dockLayout";
 import { DEFAULT_DRAIN_GRACE_MS, formatGraceSeconds } from "./drainForm";
 import { formatBytesRate, formatClock, formatCompact, formatCount } from "./format";
 import { cellLeaseSummary } from "./linkState";
@@ -59,42 +73,22 @@ import {
   type MetricSample,
   type PrometheusRow,
 } from "./metrics";
-import type {
-  CellMetricView,
-  CollapsedPanels,
-  CollapsiblePanel,
-  LowerTab,
-  Selection,
-  TablePanel,
-} from "./types";
+import type { CellMetricView, Selection, TablePanel } from "./types";
 
 const API_LOG_LIMIT = 120;
 const EVENT_LIMIT = 240;
-const COLLAPSED_STORAGE_KEY = "fast-relay.console.collapsedPanels.v1";
-const DEFAULT_COLLAPSED_PANELS: CollapsedPanels = {
-  topology: false,
-  cells: false,
-  routes: false,
-  leases: false,
-  workbench: false,
-};
+// The stylesheet sizes the stage and the dock from the same limits the resize sash clamps to.
+const STAGE_SPLIT_LIMITS = {
+  "--stage-min-height": `${STAGE_MIN_HEIGHT}px`,
+  "--dock-min-height": `${DOCK_MIN_HEIGHT}px`,
+} as React.CSSProperties;
 
-function loadCollapsedPanels(): CollapsedPanels {
+function loadDockLayout(): DockLayout {
   try {
-    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
-    if (!raw) {
-      return { ...DEFAULT_COLLAPSED_PANELS };
-    }
-    const parsed = JSON.parse(raw) as Partial<Record<CollapsiblePanel, unknown>>;
-    const next = { ...DEFAULT_COLLAPSED_PANELS };
-    for (const key of Object.keys(next) as CollapsiblePanel[]) {
-      if (typeof parsed[key] === "boolean") {
-        next[key] = parsed[key];
-      }
-    }
-    return next;
-  } catch {
-    return { ...DEFAULT_COLLAPSED_PANELS };
+    return parseDockLayout(localStorage.getItem(DOCK_LAYOUT_STORAGE_KEY));
+  } catch (error) {
+    console.warn("console: dock layout storage is unreadable, using defaults", error);
+    return parseDockLayout(null);
   }
 }
 
@@ -162,10 +156,11 @@ export default function App() {
     routes: "",
     leases: "",
   });
-  const [activePanel, setActivePanel] = useState<TablePanel>("cells");
-  const [collapsedPanels, setCollapsedPanels] = useState<CollapsedPanels>(loadCollapsedPanels);
-  const [lowerTab, setLowerTab] = useState<LowerTab>("events");
+  const [dockLayout, setDockLayout] = useState<DockLayout>(loadDockLayout);
+  const [lastTablePanel, setLastTablePanel] = useState<TablePanel>("cells");
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // Keyboard row navigation keeps acting on the last table shown while the dock shows a log.
+  const activePanel = isTablePanel(dockLayout.tab) ? dockLayout.tab : lastTablePanel;
 
   const prevStatusRef = useRef<AdminStatusResponse | null>(null);
   const diffStateRef = useRef<DiffState>(createDiffState());
@@ -180,17 +175,19 @@ export default function App() {
     setEvents((current) => [event, ...current].slice(0, EVENT_LIMIT));
   }, []);
 
-  const togglePanelCollapsed = useCallback((panel: CollapsiblePanel) => {
-    setCollapsedPanels((current) => {
-      const next = { ...current, [panel]: !current[panel] };
-      try {
-        localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Persisting panel layout is best-effort only.
-      }
-      return next;
-    });
-  }, []);
+  useEffect(() => {
+    if (isTablePanel(dockLayout.tab)) {
+      setLastTablePanel(dockLayout.tab);
+    }
+  }, [dockLayout.tab]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DOCK_LAYOUT_STORAGE_KEY, JSON.stringify(dockLayout));
+    } catch (error) {
+      console.warn("console: dock layout could not be saved", error);
+    }
+  }, [dockLayout]);
 
   const client = useMemo(() => {
     if (!auth) {
@@ -377,8 +374,6 @@ export default function App() {
     setCellMetrics({});
     cellMetricsPrevRef.current = null;
     setFilters({ cells: "", routes: "", leases: "" });
-    setActivePanel("cells");
-    setLowerTab("events");
     setPollSeconds(2);
     setPaletteOpen(false);
     setHealth(null);
@@ -876,6 +871,14 @@ export default function App() {
         setPaletteOpen((open) => !open);
         return;
       }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "j") {
+        event.preventDefault();
+        setDockLayout((current) => ({
+          ...current,
+          mode: toggleDockMode(current.mode),
+        }));
+        return;
+      }
       if (event.key === "Escape") {
         if (paletteOpen) {
           setPaletteOpen(false);
@@ -895,7 +898,15 @@ export default function App() {
       }
       if (event.key === "/") {
         event.preventDefault();
-        document.getElementById(`filter-${activePanel}`)?.focus();
+        // A tab without a filter gives way to the last table shown, and a closed dock opens.
+        const tab =
+          dockLayout.tab === "events" || isTablePanel(dockLayout.tab)
+            ? dockLayout.tab
+            : activePanel;
+        setDockLayout((current) => selectDockTab(current, tab));
+        const filterId = tab === "events" ? "event-filter" : `filter-${tab}`;
+        // The filter of a tab that was not on show exists only once that tab has rendered.
+        requestAnimationFrame(() => document.getElementById(filterId)?.focus());
         return;
       }
       if (event.key === "j" || event.key === "k") {
@@ -956,6 +967,7 @@ export default function App() {
     paletteOpen,
     selected,
     activePanel,
+    dockLayout.tab,
     cells,
     routes,
     leases,
@@ -1198,6 +1210,48 @@ export default function App() {
   const activeSplices = sample?.splices ?? 0;
   const throughput = sample?.throughputBps ?? 0;
   const nowUnixMs = status?.server_time_unix_ms ?? Date.now();
+  // A table shows how many rows pass its filter only while a filter is narrowing it.
+  const tableCount = (shown: number, total: number): string =>
+    shown === total ? formatCount(total) : `${formatCount(shown)}/${formatCount(total)}`;
+  const dockTabs: DockTabSpec[] = [
+    {
+      id: "cells",
+      label: t("dock.tabCells"),
+      icon: <Boxes className="h-3 w-3" />,
+      count: tableCount(cells.length, status?.cells.length ?? 0),
+    },
+    {
+      id: "routes",
+      label: t("dock.tabRoutes"),
+      icon: <Route className="h-3 w-3" />,
+      count: tableCount(routes.length, status?.routes.length ?? 0),
+    },
+    {
+      id: "leases",
+      label: t("dock.tabLeases"),
+      icon: <KeyRound className="h-3 w-3" />,
+      count: tableCount(leases.length, status?.leases?.length ?? 0),
+    },
+    {
+      id: "events",
+      label: t("dock.tabEvents"),
+      icon: <Activity className="h-3 w-3" />,
+      count: formatCount(events.length),
+    },
+    {
+      id: "metrics",
+      label: t("dock.tabMetrics"),
+      icon: <LineChart className="h-3 w-3" />,
+      count: formatCount(history.length),
+    },
+    {
+      id: "api",
+      label: t("dock.tabApi"),
+      icon: <TerminalSquare className="h-3 w-3" />,
+      count: formatCount(apiCalls.length),
+    },
+  ];
+  const dockPanel = dockLayout.mode === "collapsed" ? null : dockLayout.tab;
 
   return (
     <div className="app-shell">
@@ -1370,61 +1424,43 @@ export default function App() {
             </div>
           </section>
 
-          <section
-            className={`panel topology-panel ${
-              collapsedPanels.topology ? "is-collapsed" : ""
-            }`}
-          >
-            <div className="panel-header compact">
-              <div>
-                <div className="micro-label accent-cyan">{t("topology.realTimeFabric")}</div>
-                <h2 className="panel-title">{t("topology.title")}</h2>
+          <div className="stage-split" style={STAGE_SPLIT_LIMITS}>
+            <section
+              className="panel topology-panel"
+              hidden={dockLayout.mode === "maximized"}
+            >
+              <div className="panel-header compact">
+                <div>
+                  <div className="micro-label accent-cyan">{t("topology.realTimeFabric")}</div>
+                  <h2 className="panel-title">{t("topology.title")}</h2>
+                </div>
+                <div className="panel-header-stats">
+                  <span className="stat-chip">
+                    {t("topology.statCells", { healthy: healthyCells, total: totalCells })}
+                  </span>
+                  <span className="stat-chip">
+                    {t("topology.statRoutes", {
+                      count: formatCount(status?.routes.length ?? 0),
+                    })}
+                  </span>
+                  <span className="stat-chip">
+                    {t("topology.statSplices", { count: formatCount(activeSplices) })}
+                  </span>
+                  <span className="stat-chip">
+                    {t("topology.statLeases", {
+                      count: formatCount(status?.active_leases ?? 0),
+                    })}
+                  </span>
+                  <span className="sync-meta">
+                    <i className={`status-dot ${pollSeconds === 0 ? "paused" : "healthy"}`} />
+                    {pollSeconds === 0
+                      ? t("topology.streamPaused")
+                      : t("topology.live", { seconds: pollSeconds })}
+                    {lastSync ? ` · ${formatClock(lastSync)}` : ""}
+                  </span>
+                </div>
               </div>
-              <div className="panel-header-stats">
-                <span className="stat-chip">
-                  {t("topology.statCells", { healthy: healthyCells, total: totalCells })}
-                </span>
-                <span className="stat-chip">
-                  {t("topology.statRoutes", {
-                    count: formatCount(status?.routes.length ?? 0),
-                  })}
-                </span>
-                <span className="stat-chip">
-                  {t("topology.statSplices", { count: formatCount(activeSplices) })}
-                </span>
-                <span className="stat-chip">
-                  {t("topology.statLeases", {
-                    count: formatCount(status?.active_leases ?? 0),
-                  })}
-                </span>
-                <span className="sync-meta">
-                  <i className={`status-dot ${pollSeconds === 0 ? "paused" : "healthy"}`} />
-                  {pollSeconds === 0
-                    ? t("topology.streamPaused")
-                    : t("topology.live", { seconds: pollSeconds })}
-                  {lastSync ? ` · ${formatClock(lastSync)}` : ""}
-                </span>
-                <button
-                  type="button"
-                  className="collapse-button"
-                  aria-expanded={!collapsedPanels.topology}
-                  aria-label={t(
-                    collapsedPanels.topology ? "panel.expandAria" : "panel.collapseAria",
-                    { name: t("topology.title") },
-                  )}
-                  title={t(collapsedPanels.topology ? "panel.expand" : "panel.collapse")}
-                  onClick={() => togglePanelCollapsed("topology")}
-                >
-                  {collapsedPanels.topology ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-            {!collapsedPanels.topology &&
-              (status ? (
+              {status ? (
                 <Topology
                   status={status}
                   selected={selected}
@@ -1434,79 +1470,66 @@ export default function App() {
                 />
               ) : (
                 <div className="topology-empty">{t("topology.loading")}</div>
-              ))}
-          </section>
+              )}
+            </section>
 
-          <DetailTables
-            cells={cells}
-            routes={routes}
-            leases={leases}
-            allCells={status?.cells ?? []}
-            allRoutes={status?.routes ?? []}
-            totalCells={status?.cells.length ?? 0}
-            totalRoutes={status?.routes.length ?? 0}
-            totalLeases={status?.leases?.length ?? 0}
-            nowUnixMs={nowUnixMs}
-            selected={selected}
-            cellMetrics={cellMetrics}
-            activePanel={activePanel}
-            collapsedPanels={collapsedPanels}
-            onToggleCollapsed={togglePanelCollapsed}
-            filters={filters}
-            onFilterChange={(panel, value) =>
-              setFilters((current) => ({ ...current, [panel]: value }))
-            }
-            onActivatePanel={setActivePanel}
-            onSelect={setSelected}
-            onDrain={quickDrain}
-            onUndrain={quickUndrain}
-            onRevokeLease={quickRevokeLease}
-            onRevokeEndpoint={quickRevokeEndpoint}
-          />
-
-          <Workbench
-            collapsed={collapsedPanels.workbench}
-            onToggleCollapsed={() => togglePanelCollapsed("workbench")}
-            tab={lowerTab}
-            onTabChange={setLowerTab}
-            events={events}
-            onClearEvents={() => setEvents([])}
-            history={history}
-            sample={sample}
-            metricRows={metricRows}
-            rawMetrics={rawMetrics}
-            lastSync={lastSync}
-            pollSeconds={pollSeconds}
-            apiCalls={apiCalls}
-            onClearApiCalls={() => setApiCalls([])}
-          />
+            <BottomDock tabs={dockTabs} layout={dockLayout} onLayoutChange={setDockLayout}>
+              {dockPanel !== null && isTablePanel(dockPanel) && (
+                <DetailTables
+                  panel={dockPanel}
+                  cells={cells}
+                  routes={routes}
+                  leases={leases}
+                  allCells={status?.cells ?? []}
+                  allRoutes={status?.routes ?? []}
+                  nowUnixMs={nowUnixMs}
+                  selected={selected}
+                  cellMetrics={cellMetrics}
+                  filters={filters}
+                  onFilterChange={(panel, value) =>
+                    setFilters((current) => ({ ...current, [panel]: value }))
+                  }
+                  onSelect={setSelected}
+                  onDrain={quickDrain}
+                  onUndrain={quickUndrain}
+                  onRevokeLease={quickRevokeLease}
+                  onRevokeEndpoint={quickRevokeEndpoint}
+                />
+              )}
+              <Workbench
+                tab={dockPanel !== null && !isTablePanel(dockPanel) ? dockPanel : null}
+                events={events}
+                onClearEvents={() => setEvents([])}
+                history={history}
+                sample={sample}
+                metricRows={metricRows}
+                rawMetrics={rawMetrics}
+                lastSync={lastSync}
+                pollSeconds={pollSeconds}
+                apiCalls={apiCalls}
+                onClearApiCalls={() => setApiCalls([])}
+              />
+            </BottomDock>
+          </div>
         </main>
 
         {selected && status && (
-          <Sheet
-            open={selected !== null}
-            onOpenChange={(open) => {
-              if (!open) {
-                setSelected(null);
-              }
-            }}
+          <InspectorDock
+            width={dockLayout.inspectorWidth}
+            onWidthChange={(inspectorWidth) =>
+              setDockLayout((current) => ({ ...current, inspectorWidth }))
+            }
           >
-            <SheetContent
-              side="right"
-              title={t("inspector.nodeInspector")}
-              className="inspector-sheet-content"
-            >
-              <Inspector
-                status={status}
-                selection={selected}
-                cellMetrics={cellMetrics}
-                onClose={() => setSelected(null)}
-                onDrain={handleDrain}
-                onUndrain={handleUndrain}
-                onRevoke={handleRevoke}
-              />
-            </SheetContent>
-          </Sheet>
+            <Inspector
+              status={status}
+              selection={selected}
+              cellMetrics={cellMetrics}
+              onClose={() => setSelected(null)}
+              onDrain={handleDrain}
+              onUndrain={handleUndrain}
+              onRevoke={handleRevoke}
+            />
+          </InspectorDock>
         )}
       </div>
 
@@ -1525,6 +1548,7 @@ export default function App() {
           <span><kbd>d</kbd> {t("shortcut.drain")}</span>
           <span><kbd>r</kbd> {t("shortcut.revoke")}</span>
           <span><kbd>/</kbd> {t("shortcut.filter")}</span>
+          <span><kbd>⌘J</kbd> {t("shortcut.dock")}</span>
           <span><kbd>esc</kbd> {t("shortcut.close")}</span>
         </span>
       </footer>

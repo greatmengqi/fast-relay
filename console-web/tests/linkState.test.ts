@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  cellConnections,
   cellLeaseSummary,
+  dialerLeases,
   endpointLinkInfo,
+  isDialerLease,
   isLeaseActive,
+  leaseHolder,
   leaseLinkInfo,
 } from "../src/linkState.ts";
 
@@ -129,6 +133,88 @@ test("an endpoint link is live when one of its leases is, and stale when it only
   assert.equal(none.active, false);
   assert.equal(none.stale, false);
   assert.equal(none.estimated, false);
+});
+
+test("a splice lease belongs to a dialer and a host_assign ticket to the host", () => {
+  assert.equal(leaseHolder("splice"), "dialer");
+  assert.equal(leaseHolder("host_assign"), "host");
+  assert.equal(isDialerLease(lease("lease-1", "ep-a")), true);
+  assert.equal(isDialerLease(lease("ticket-1", "ep-a", { kind: "host_assign" })), false);
+  // The kind decides, not what the subject happens to be called.
+  assert.equal(isDialerLease(lease("lease-2", "ep-a", { subject: "host-ep-a" })), true);
+  assert.equal(
+    isDialerLease(lease("ticket-2", "ep-a", { kind: "host_assign", subject: "client-ep-a" })),
+    false,
+  );
+});
+
+test("the dialer column lists splice leases only, never a host's control ticket", () => {
+  // The shape seen in the stress test: every endpoint has dialers and its host's long-lived ticket.
+  const ticket = lease("ticket-ep-05", "ep-05", {
+    kind: "host_assign",
+    subject: "host-ep-05",
+    expires_at_unix_ms: 1000 + 35 * 60_000,
+  });
+  const snapshot = status({
+    cells: [cell({ endpoints: ["ep-01", "ep-05"] })],
+    routes: [route("ep-01"), route("ep-05")],
+    leases: [
+      lease("lease-c", "ep-05", { subject: "client-ep-05" }),
+      ticket,
+      lease("lease-a", "ep-01", { subject: "client-ep-01" }),
+      lease("ticket-ep-01", "ep-01", { kind: "host_assign", subject: "host-ep-01" }),
+      lease("lease-b", "ep-05", { subject: "client-ep-05" }),
+      lease("lease-elsewhere", "ep-05", { cell_id: "cell-2", subject: "client-ep-05" }),
+    ],
+  });
+
+  const connections = cellConnections(snapshot, "cell-1");
+  assert.deepEqual(
+    connections.dialers.map((item) => item.lease_id),
+    ["lease-a", "lease-b", "lease-c"],
+  );
+  assert.ok(connections.dialers.every((item) => item.kind === "splice"));
+  assert.ok(!connections.dialers.some((item) => item.subject.startsWith("host-")));
+  assert.deepEqual(connections.endpointIds, ["ep-01", "ep-05"]);
+
+  assert.deepEqual(
+    dialerLeases(snapshot.leases).map((item) => item.lease_id),
+    ["lease-c", "lease-a", "lease-b", "lease-elsewhere"],
+  );
+});
+
+test("a host ticket still places its endpoint on the host side of the Cell", () => {
+  // No route and no seat listed yet: the ticket alone ties the endpoint to the Cell.
+  const snapshot = status({
+    cells: [cell({ endpoints: [] })],
+    routes: [],
+    leases: [lease("ticket-new", "ep-new", { kind: "host_assign", subject: "host-ep-new" })],
+  });
+  const connections = cellConnections(snapshot, "cell-1");
+  assert.deepEqual(connections.endpointIds, ["ep-new"]);
+  assert.deepEqual(connections.dialers, []);
+  // A Cell the status does not know has neither side.
+  assert.deepEqual(cellConnections(snapshot, "cell-gone"), { endpointIds: [], dialers: [] });
+});
+
+test("a host's own ticket does not make its endpoint look dialed", () => {
+  const ticket = lease("ticket-1", "ep-a", { kind: "host_assign", subject: "host-ep-a" });
+  const onlyTicket = endpointLinkInfo("ep-a", "cell-1", status({ leases: [ticket] }));
+  assert.deepEqual(onlyTicket.leases, []);
+  assert.equal(onlyTicket.active, false);
+  assert.equal(onlyTicket.stale, false);
+  assert.equal(onlyTicket.estimated, false);
+
+  const dialed = endpointLinkInfo(
+    "ep-a",
+    "cell-1",
+    status({ leases: [ticket, lease("lease-1", "ep-a")] }),
+  );
+  assert.deepEqual(
+    dialed.leases.map((item) => item.lease_id),
+    ["lease-1"],
+  );
+  assert.equal(dialed.active, true);
 });
 
 test("a Cell summary counts splice leases only and never more live leases than running splices", () => {

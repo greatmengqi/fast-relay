@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { PanelRightClose } from "lucide-react";
 import type {
   AdminStatusResponse,
   CellView,
@@ -243,7 +243,7 @@ export function Inspector({
           onClick={onClose}
           aria-label={t("inspector.closeAria")}
         >
-          <X className="h-3.5 w-3.5" />
+          <PanelRightClose className="h-3.5 w-3.5" />
         </button>
       </div>
 

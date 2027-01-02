@@ -138,25 +138,35 @@ npm --prefix console-desktop run dev             # Vite dev server + Electron
 npm --prefix console-desktop run dist            # electron-builder 打包 macOS .app/.dmg
 ```
 
-控制台延续深色 obsidian NOC 交互：顶部 KPI 指标条与可交互拓扑下方是三列高密度表格
-（Cells、Routes、Active Leases），每列支持 `/` 过滤与行内 `DRAIN` / `REVOKE`。
-点击任意表格行会同步高亮对应拓扑节点并打开右侧 Node Inspector；Drain / Revoke 采用
-两步确认并展示实时 API 结果卡片。底部工作台可在三个标签间切换：
+控制台延续深色 obsidian NOC 交互，布局按 IDE 的方式组织。顶部是 KPI 指标条，其下的
+拓扑画布是中央主舞台：周围面板让出多少空间，它就占多少。
 
-1. **Live Event Feed**：对比每次 `/v1/admin/status` 快照，流式展示毫秒时间戳的变化
+两个拓扑视图（集群拓扑、客户端连接图）都支持拖拽平移，以及用滚轮或触控板捏合以
+光标为锚点缩放，范围 25%–350%。画布内的浮动工具条提供缩小、放大、适应画布和 1:1；
+双击空白处同样会适应画布。视图在用户手动移动之前保持自适应；一旦手动移动，任何
+轮询刷新都不会再改变它。客户端连接图的发起方一侧只列出 `splice` Lease：宿主机
+持有的 `host_assign` 控制票据不是客户端。
+
+底部停靠面板有六个标签。**Cell 节点**、**Endpoint 路由**、**Lease 租约**是资源
+表格，各自支持 `/` 过滤与行内 `DRAIN` / `REVOKE`。另外三个是：
+
+1. **事件流**：对比每次 `/v1/admin/status` 快照，流式展示毫秒时间戳的变化
    （`CELL ONLINE`、`HEARTBEAT`、`ROUTE ADD`、`LEASE ISSUED`、`LEASE REVOKED`、
    `API DRAIN`、`API REVOKE` 等），支持过滤与清空。
-2. **Prometheus Trends**：保留 6 张滑动趋势图，并新增解析后的指标明细表与原始
-   `/metrics` 文本视图。
-3. **Admin API Playground**：记录最近发出的真实管理请求及 JSON 请求/响应体，便于排查
-   与复制。
+2. **指标**：6 张滑动趋势图、解析后的指标明细表与原始 `/metrics` 文本视图。
+3. **API 调试**：记录最近发出的真实管理请求及 JSON 请求/响应体，便于排查与复制。
+
+面板可拖拽上边缘调整高度，可最大化覆盖主舞台，也可向下收起为一条 32 px 的标签栏
+（`⌘J` / `Ctrl+J`）；点击标签栏里的任意标签会直接展开到该标签。点击表格行或拓扑
+节点会在两处同步选中，并打开停靠在右边缘、与主舞台并排的 Node Inspector，可拖拽其
+左边缘调整宽度。Drain / Revoke 采用两步确认并展示实时 API 结果卡片。面板的高度、
+状态、当前标签以及 Inspector 的宽度保存在 `localStorage`。
 
 `⌘K` / `Ctrl+K` 打开 `cmdk` 模糊命令面板，可搜索 Cell、Endpoint、Lease 以及操作
 （`drain <cell>`、`revoke <lease|endpoint>`、`refresh`、`toggle pause`、
 `switch director environment`）；`j`/`k` 移动选择，`d` 执行 drain，`r` 执行
-revoke，`/` 聚焦过滤，`Esc` 关闭。Drain/Revoke 与错误提示使用 `sonner` toast，
-轮询/缓存/暂停以及操作后的缓存失效使用 `@tanstack/react-query`，右侧 Node
-Inspector 是 Radix Sheet。分离模式下，控制台通过仅限管理员的代理
+revoke，`/` 聚焦过滤，`Esc` 关闭 Inspector。Drain/Revoke 与错误提示使用 `sonner`
+toast，轮询/缓存/暂停以及操作后的缓存失效使用 `@tanstack/react-query`。分离模式下，控制台通过仅限管理员的代理
 `GET /v1/admin/cells/{cell_id}/metrics` 将 Director `/metrics` 与各 Cell 指标聚合
 展示。在 macOS Electron 中，preload 桥仅暴露最小桌面元数据，顶部栏会自动预留
 信号灯间距并设置 `-webkit-app-region: drag` / `no-drag` 区域。
