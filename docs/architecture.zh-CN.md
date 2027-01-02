@@ -492,8 +492,8 @@ Cell 仍然只转发不透明密文记录，永远看不到流数量、stream id
 `POST /v1/admin/cells/{cell_id}/drain`，可选请求体 `{deadline_ms}`：
 
 1. 解析生效 deadline（提供 `deadline_ms` 则用之，否则使用
-   `drain_default_deadline_ms`，默认 30000 ms；上限 24 小时；`0` 表示立即强制
-   踢出），先把 Cell 持久化为 draining 并写入绝对 `drain_deadline_ms`
+   `drain_default_deadline_ms`，默认 30000 ms；上限由 `drain_max_deadline_ms`
+   配置，默认 24 小时、最大 7 天；`0` 表示立即强制踢出），先把 Cell 持久化为 draining 并写入绝对 `drain_deadline_ms`
    （`set_cell_drain_state`），使路由解析与 `/v1/assign` 立即排除它，并让任意
    Director 在心跳 ack 中返回权威 `draining` 与 `drain_deadline_ms`。
 2. 带重试尽力向该 Cell 的 `/v1/internal/drain` 推送 `CellDrainRequest`。Cell 设置
@@ -520,7 +520,7 @@ endpoint 的 Cell；已有 splice 会继续运行，直到其中一侧关闭或�
 ### 6.3 可观测性
 
 `GET /healthz` 返回 `{status, role, version}` 作为存活探针；`GET /readyz` 提供供
-负载均衡器使用的就绪探针：Director/Combined 通过短 TTL 共享缓存（约 500 ms）与
+负载均衡器使用的就绪探针：Director/Combined 通过 `readyz_cache_ttl_ms`（默认 500 ms）共享缓存与
 singleflight（正/负结果均共享）调用 `store.ping()`，存储失败返回
 `503 {"error":"dependency_unavailable"}`；Cell draining 时返回
 `503 {"error":"cell_draining"}`，JWKS 校验器没有可用缓存时返回
@@ -598,7 +598,7 @@ React 18 + Vite 5 + TypeScript 单页控制台；构建产物签入 `web/dist/`�
 ### 6.5 就绪生命周期
 
 `GET /readyz` 面向负载均衡器与编排器探针，不替代 `/healthz`，且与 `/healthz` 一样
-豁免限流。Director/Combined 就绪状态跟踪位于短 TTL 共享缓存（约 500 ms）与
+豁免限流。Director/Combined 就绪状态跟踪位于 `readyz_cache_ttl_ms`（默认 500 ms）共享缓存与
 singleflight（正/负结果均共享）之后的 `RelayStore::ping()`，且探针失败告警已节流，
 因此 LB 或恶意探针风暴不会放大 PostgreSQL 连接池消耗；无法访问 PostgreSQL 时会从
 负载均衡轮转中摘除，由 LB 切换到健康无状态 Director。Cell 就绪状态在 draining（由
@@ -628,7 +628,7 @@ SQLite 迁移位于 `crates/relay-store/migrations/`（`0001_init.sql` 加增量
 `sqlx::migrate!("./migrations")`，并在适用时启用外键/WAL；SQLite 仅用于单机/开发，
 不在多个 Director 间共享。
 
-`PostgresStore::open(url)`/`open_with_options(...)` 在由
+`PostgresStore::open_configured(url, max_connections, acquire_timeout)`/`open_with_options(...)` 在由
 `database_max_connections`（默认 32，`4..=256`）与
 `database_acquire_timeout_ms`（默认 10000 ms）配置的连接池上执行
 `sqlx::migrate!("./migrations_postgres")`。启动迁移获取 `pg_advisory_lock`，使并发
@@ -648,8 +648,14 @@ healthy/ready/非 draining 状态；未插入行返回 `StaleRoute`。候选选�
 
 ## 8. 配置与运维说明
 
-- `Role` 与 `ServerConfig` 位于 `relay-core::config`；为测试提供了 builder 方法，CLI
-  先映射 TOML 文件值，再应用显式参数（参数优先）。
+- `Role` 与 `ServerConfig` 位于 `relay-core::config`；全部运行参数都是
+  `ServerConfig` 字段并带内置默认值。解析优先级为 `CLI 参数 > FAST_RELAY_* 环境变量 >
+  TOML 文件 > 默认值`：`ServerConfig::from_toml_file/from_toml_str` 拒绝未知键，
+  `apply_env` 叠加环境变量，CLI 再应用显式参数，启动在打开密钥、存储或监听端口前
+  调用 `validate`。非法或越界值返回 `CoreError::Config`，不会静默 clamp。
+  `config.example.toml` 是带默认值与生产 HA 建议的完整注释模板，可通过
+  `fast-relay config example` 打印，并用 `fast-relay config validate --config <path>`
+  执行与启动一致的校验。测试仍可使用 builder 方法。
 - combined 模式在未设置时会生成随机 `internal_secret` 并使用 `cell_id = cell-local`；
   分离的 Director 与 Cell 角色**必须**提供非空 `internal_secret`，Cell 角色还必须
   提供 `director_url` 与 `cell_id`。
@@ -662,7 +668,7 @@ healthy/ready/非 draining 状态；未插入行返回 `StaleRoute`。候选选�
   离开 Director/combined 进程，除非通过运维工具读取（`token issue` 读取同一文件）。
   HA 部署需在每个 Director 上配置共享密钥，使所有 Director 发布相同的 active `kid`。
   轮换分两步：1）在所有 Director 部署新 active 密钥，同时通过可重复
-  `--verify-key-path` 或 `FAST_RELAY_VERIFY_KEYS_PEM` 保留旧 active 密钥在验证集合
+  `--verify-key-paths`（别名 `--verify-key-path`）或 `FAST_RELAY_VERIFY_KEYS_PEM` 保留旧 active 密钥在验证集合
   中；2）待 Cell 刷新 JWKS 且旧密钥令牌/lease 全部过期后，移除旧验证密钥。
 - **存储与 HA 配置**：`--database-url` / `FAST_RELAY_DATABASE_URL` 对 `postgres://`
   或 `postgresql://` 选择 `PostgresStore`，对 `sqlite://` 或 `--data-dir` 默认文件
@@ -677,12 +683,12 @@ healthy/ready/非 draining 状态；未插入行返回 `StaleRoute`。候选选�
   （默认 `60000`）调节 Cell 校验器（实际刷新阈值
   `min(interval, max_stale / 2)`）。Drain 默认宽限期来自
   `--drain-default-deadline-ms` / `drain_default_deadline_ms` /
-  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`（默认 `30000`，上限 24 小时，`0` 立即强制
-  关闭）。可信代理跳点使用可重复/逗号分隔的 `--trusted-proxy` / `trusted_proxies`
+  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`（默认 `30000`，上限由 `drain_max_deadline_ms` 配置，默认 24 小时、最大 7 天，`0`
+  立即强制关闭）。可信代理跳点使用可重复/逗号分隔的 `--trusted-proxy` / `trusted_proxies`
   （TOML 别名 `trusted_proxy`）/ `FAST_RELAY_TRUSTED_PROXIES`，支持 IP 或 CIDR。
   `fast-relay cell undrain <cell-id>` 清除持久化 drain 状态并取消 Cell 计时器。
   生产 HA 需要共享 PostgreSQL 与共享签名密钥；不得在 Director 间共享 SQLite 文件。
-- **就绪与故障处理**：Director 的 `/readyz` 通过约 500 ms 共享 TTL 缓存与
+- **就绪与故障处理**：Director 的 `/readyz` 通过 `readyz_cache_ttl_ms`（默认 500 ms）共享 TTL 缓存与
   singleflight（正/负结果）检查 `store.ping()`，失败日志已节流（失败返回
   `503 dependency_unavailable`）；Cell 报告 draining（`503 cell_draining`）或 JWKS
   不可用（`503 jwks_unavailable`）。预期的就绪/健康 503 由追踪层记为 DEBUG。在负载
@@ -697,7 +703,7 @@ healthy/ready/非 draining 状态；未插入行返回 `StaleRoute`。候选选�
   压测（无锁超时且 route/lease/epoch 一致）、Director-1 杀死与故障切换、HostAgent
   Cell 迁移以及 revoke。
 - **原生 TLS（rustls + tokio-rustls，不使用 `axum-server`）**：同时设置
-  `--tls-cert <pem>`（证书链）与 `--tls-key <pem>`（私钥），或 TOML 中的
+  `--tls-cert-path`（别名 `--tls-cert`，证书链）与 `--tls-key-path`（别名 `--tls-key`，私钥），或 TOML 中的
   `tls_cert_path`/`tls_key_path`，或 `FAST_RELAY_TLS_CERT`/`FAST_RELAY_TLS_KEY` 后，
   `RelayListener` 会对每个接入流执行 `tokio_rustls::TlsAcceptor` 握手，并将对外 URL
   切换为 `https://` 与 `wss://`。两个参数必须同时设置；未设置时保持明文。

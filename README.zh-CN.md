@@ -216,91 +216,91 @@ Cell；客户端通过 `http://127.0.0.1:9000` 向 Director 做 resolve。只要
 单机分离部署使用 `--data-dir` 中的 SQLite 即可；active-active 多 Director 高可用部署见
 [高可用部署](#高可用部署无状态-director--postgresql)。
 
-常用服务端参数（均有对应的 TOML 配置项）：
+服务端配置按严格优先级解析：`CLI 参数 > FAST_RELAY_* 环境变量 > TOML 文件 > 内置默认值`。
+启动时会在打开密钥、存储与监听端口之前校验全部运行参数；非法或越界值直接返回配置
+错误，不会静默截断或 clamp。带完整注释、默认值与生产 HA 建议的参考模板位于
+[`config.example.toml`](config.example.toml)：
+
+```sh
+fast-relay config example                  # 打印标准 TOML 配置模板
+fast-relay config validate --config ./config.toml  # 执行与启动一致的校验
+fast-relay serve --config ./config.toml
+```
+
+常用服务端参数（每项均有对应的 TOML 配置项与 `FAST_RELAY_*` 环境变量覆盖）：
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--role combined\|director\|cell` | `combined` | 进程角色。 |
-| `--listen <addr>` | `127.0.0.1:9000` | HTTP/WebSocket 监听地址（`:0` 会分配临时端口）。 |
+| `--listen-addr <addr>`（别名 `--listen`） | `127.0.0.1:9000` | HTTP/WebSocket 监听地址（`:0` 会分配临时端口）。 |
 | `--data-dir <dir>` | `.fast-relay` | 本地 SQLite 数据库（未设置 `--database-url` 时）、host 身份与可选开发签名密钥（`signing-key.pem`）。 |
 | `--database-url <url>` | - | 以 `postgres://`/`postgresql://` 开头时选择 `PostgresStore`；`sqlite://<path>` 或未设置时选择 SQLite。PostgreSQL 部署在打开存储前必须提供显式签名密钥。环境变量：`FAST_RELAY_DATABASE_URL`。 |
-| `--database-max-connections <n>` | `32` | PostgreSQL 连接池大小（`4..=256`）。环境变量：`FAST_RELAY_DATABASE_MAX_CONNECTIONS`；TOML：`database_max_connections`。 |
-| `--database-acquire-timeout-ms <ms>` | `10000` | PostgreSQL 连接池获取超时。环境变量：`FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`；TOML：`database_acquire_timeout_ms`。 |
+| `--database-max-connections <n>` | `32` | PostgreSQL 连接池大小，校验 `4..=256`。环境变量：`FAST_RELAY_DATABASE_MAX_CONNECTIONS`。 |
+| `--database-acquire-timeout-ms <ms>` | `10000` | PostgreSQL 连接池获取超时，校验 `1..=600000`。环境变量：`FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`。 |
 | `--signing-key-path <pem>` | `<data-dir>/signing-key.pem` | 共享 PKCS#8 PEM ES256 签名密钥。环境变量：`FAST_RELAY_SIGNING_KEY_PATH`。 |
 | `--signing-key-pem <pem>` | - | 内联 PKCS#8 PEM 签名密钥（生产环境优先用环境变量）。环境变量：`FAST_RELAY_SIGNING_KEY_PEM`。 |
-| `--verify-key-path <pem>` | - | 用于平滑轮换的历史验证密钥 PEM 路径（可重复）；内联 PEM 用 `FAST_RELAY_VERIFY_KEYS_PEM`。 |
-| `--jwks-max-stale-ms <ms>` | `1800000` | Cell 缓存远程 JWKS 的有界 stale-if-error 窗口。 |
-| `--jwks-fetch-retry-after-ms <ms>` | `30000` | 远程 JWKS 刷新失败后的冷却时间。 |
-| `--jwks-refresh-interval-ms <ms>` | `60000` | 远程 JWKS 周期刷新间隔；实际刷新阈值为 `min(interval, max_stale / 2)`。 |
+| `--verify-key-paths <pem>`（别名 `--verify-key-path`） | - | 用于平滑轮换的历史验证密钥 PEM 路径（可重复）；内联 PEM 用 `FAST_RELAY_VERIFY_KEYS_PEM`。 |
+| `--jwks-refresh-interval-ms <ms>` | `60000` | 远程 JWKS 周期刷新间隔；实际刷新阈值为 `min(interval, max_stale / 2)`。环境变量：`FAST_RELAY_JWKS_REFRESH_INTERVAL_MS`。 |
+| `--jwks-fetch-retry-after-ms <ms>` | `30000` | 远程 JWKS 刷新失败后的冷却时间；不得超过 `jwks_max_stale_ms`。环境变量：`FAST_RELAY_JWKS_FETCH_RETRY_AFTER_MS`。 |
+| `--jwks-max-stale-ms <ms>` | `1800000` | Cell 缓存远程 JWKS 的有界 stale-if-error 窗口。环境变量：`FAST_RELAY_JWKS_MAX_STALE_MS`。 |
 | `--cell-id <id>` | `cell-local` | Cell 标识（cell 与 combined 角色）。 |
 | `--director-url <url>` | - | cell 角色必填；Cell 通过该 Director/LB 基础 URL 心跳、拉取 JWKS 并校验 lease。 |
 | `--advertise-url <ws-url>` | 由绑定地址推导 | 面向 dialer 的 Cell WebSocket URL。 |
 | `--internal-url <http-url>` | 由绑定地址推导 | Director 访问 Cell 的内部 HTTP URL。 |
 | `--internal-secret <secret>` | combined 模式随机生成；director/cell 必填 | Director 与 Cell 内部调用共享密钥。 |
 | `--admin-secret <secret>` | - | 可选的基于请求头的管理密钥。 |
-| `--lease-ttl <secs>` | `30` | 租约令牌 TTL。 |
-| `--cell-timeout-ms <ms>` | `5000` | 心跳间隔超过该值时 Director 将 Cell 标记为不健康。 |
+| `--lease-ttl-secs <secs>`（别名 `--lease-ttl`） | `30` | 租约令牌 TTL，校验 `1..=604800`。环境变量：`FAST_RELAY_LEASE_TTL_SECS`。 |
+| `--cell-timeout-ms <ms>` | `5000` | 心跳间隔超过该值时 Director 将 Cell 标记为不健康；必须大于 `heartbeat_interval_ms`。 |
 | `--heartbeat-interval-ms <ms>` | `500` | Cell 心跳周期。 |
-| `--max-splices-per-endpoint <n>` | `4` | 每个 Cell 上每个 endpoint 的并发入站 splice 配额。使用 `mux_v1` 时一条 splice 可承载多条逻辑流，配额设为 `1` 往往已足够。 |
+| `--max-splices-per-endpoint <n>` | `4` | 每个 Cell 上每个 endpoint 的并发入站 splice 配额；不得超过 `cell_capacity`。使用 `mux_v1` 时一条 splice 可承载多条逻辑流，配额设为 `1` 往往已足够。 |
 | `--host-timeout-ms <ms>` | `5000` | Cell 等待 host 加入 `OpenSplice` 的时长。 |
 | `--cell-capacity <n>` | `1024` | 每个 Cell 的并发 splice 硬上限（同时会对外通告）。 |
-| `--tls-cert <pem>` | - | PEM 证书链路径；与 `--tls-key` 同时设置时启用原生 HTTPS + WSS。 |
-| `--tls-key <pem>` | - | PEM 私钥路径；必须与 `--tls-cert` 成对设置。 |
+| `--tls-cert-path <pem>`（别名 `--tls-cert`） | - | PEM 证书链路径；与 `--tls-key-path` 同时设置时启用原生 HTTPS + WSS。 |
+| `--tls-key-path <pem>`（别名 `--tls-key`） | - | PEM 私钥路径；必须与 `--tls-cert-path` 成对设置。 |
 | `--control-idle-timeout-ms <ms>` | `75000` | host Control 连接空闲超时（每隔一半时间发送 Ping，超时以关闭码 `1000 control_idle_timeout` 关闭）。 |
+| `--control-heartbeat-interval-ms <ms>` | `10000` | `HelloAck` 中通告给 host 的心跳间隔。 |
+| `--cell-hello-timeout-ms <ms>` | `5000` | WebSocket 升级后等待首帧 Control `Hello` 的超时。 |
+| `--cell-close-drain-timeout-ms <ms>` | `200` | 发送 splice 关闭帧后有限等待对端帧的排空超时。 |
+| `--readyz-cache-ttl-ms <ms>` | `500` | 共享 `/readyz` 存储探测缓存 TTL。环境变量：`FAST_RELAY_READYZ_CACHE_TTL_MS`。 |
+| `--readyz-warn-interval-ms <ms>` | `5000` | 就绪失败重复告警的最小间隔。 |
 | `--max-request-body-bytes <n>` | `1048576` | HTTP 请求体大小上限；超限返回 `413`。 |
-| `--rate-limit-global-per-second <n>` | `10000` | 所有客户端共享的认证前全局请求速率。 |
+| `--request-timeout-ms <ms>` | `30000` | 单请求 HTTP 超时。环境变量：`FAST_RELAY_REQUEST_TIMEOUT_MS`。 |
+| `--rate-limit-enabled [true\|false]` | `true` | 启用/关闭认证前限流。 |
+| `--rate-limit-global-per-sec <n>`（别名 `--rate-limit-global-per-second`） | `10000` | 所有客户端共享的认证前全局请求速率。 |
 | `--rate-limit-global-burst <n>` | `20000` | 全局令牌桶突发容量。 |
-| `--rate-limit-per-ip-per-second <n>` | `500` | 按客户端 IP 的认证前请求速率。 |
-| `--rate-limit-per-ip-burst <n>` | `1000` | 按客户端 IP 的令牌桶突发容量。 |
-| `--trusted-proxy <ip\|cidr>` | - | 可重复/逗号分隔的可信代理跳点，用于解析 `X-Forwarded-For` 客户端 IP（支持 IPv4/IPv6/CIDR）。环境变量：`FAST_RELAY_TRUSTED_PROXIES`；TOML：`trusted_proxies`（别名 `trusted_proxy`）。 |
-| `--drain-default-deadline-ms <ms>` | `30000` | 未提供 `deadline_ms` 时 drain 强制关闭剩余 splice 的默认宽限期；`0` 表示立即强制关闭，上限 24 小时。环境变量：`FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`；TOML：`drain_default_deadline_ms`。 |
-| `--config <file.toml>` | - | 从 TOML 加载默认值；显式 CLI 参数会覆盖文件值。 |
+| `--rate-limit-ip-per-sec <n>`（别名 `--rate-limit-per-ip-per-second`、`--rate-limit-per-ip-per-sec`） | `500` | 按客户端 IP 的认证前请求速率。 |
+| `--rate-limit-ip-burst <n>`（别名 `--rate-limit-per-ip-burst`） | `1000` | 按客户端 IP 的令牌桶突发容量。 |
+| `--trusted-proxies <ip\|cidr>`（别名 `--trusted-proxy`） | - | 可重复/逗号分隔的可信代理跳点，用于解析 `X-Forwarded-For` 客户端 IP（支持 IPv4/IPv6/CIDR）。环境变量：`FAST_RELAY_TRUSTED_PROXIES`；TOML：`trusted_proxies`（别名 `trusted_proxy`）。 |
+| `--drain-default-deadline-ms <ms>` | `30000` | 未提供 `deadline_ms` 时 drain 强制关闭剩余 splice 的默认宽限期；`0` 表示立即强制关闭，且不得超过 `drain_max_deadline_ms`。 |
+| `--drain-max-deadline-ms <ms>` | `86400000` | drain deadline 允许的最大上限（最大 7 天）。 |
+| `--host-assign-token-ttl-secs <secs>` | `3600` | `/v1/assign` 分配的 host-control token TTL。 |
+| `--revoked-lease-retention-ms <ms>` | `60000` | 清理周期中已吊销/过期 lease 行的保留窗口。 |
+| `--wal-truncate-interval-ms <ms>` | `30000` | WAL truncate checkpoint 间隔。 |
+| `--cell-push-max-attempts <n>` | `3` | Director 向 Cell 推送 revoke/drain 的最大尝试次数。 |
+| `--cell-push-retry-backoff-ms <ms>` | `50` | Director 向 Cell 推送失败的基础退避间隔。 |
+| `--shutdown-grace-ms <ms>` | `5000` | 优雅关闭时等待后台任务的宽限期。 |
+| `--internal-http-timeout-ms <ms>` | `5000` | 内部 HTTP 客户端（Director/Cell/JWKS）超时。 |
+| `--internal-http-pool-idle-timeout-ms <ms>` | `15000` | 内部 HTTP 连接池空闲超时。 |
+| `--internal-http-pool-max-idle-per-host <n>` | `32` | 每个 host 的最大空闲内部 HTTP 连接数。 |
+| `--config <file.toml>` | - | 加载 TOML 配置；环境变量覆盖文件，显式 CLI 参数覆盖两者。 |
 
-示例 TOML 配置：
-
-```toml
-role = "combined"
-listen = "127.0.0.1:9000"
-data_dir = ".fast-relay"
-cell_id = "cell-local"
-lease_ttl_secs = 30
-cell_timeout_ms = 5000
-heartbeat_interval_ms = 500
-max_splices_per_endpoint = 4
-cell_capacity = 1024
-host_timeout_ms = 5000
-drain_default_deadline_ms = 30000
-rate_limit_enabled = true
-rate_limit_global_per_second = 10000
-rate_limit_global_burst = 20000
-rate_limit_per_ip_per_second = 500
-rate_limit_per_ip_burst = 1000
-# trusted_proxies = ["10.0.0.0/8", "192.168.0.0/16"]
-max_request_body_bytes = 1048576
-request_timeout_ms = 30000
-control_idle_timeout_ms = 75000
-# database_url = "postgres://relay:change-me@db:5432/fast_relay"
-# database_max_connections = 32
-# database_acquire_timeout_ms = 10000
-# signing_key_path = "/etc/fast-relay/signing-key.pem"
-# verify_key_path = ["/etc/fast-relay/previous-signing-key.pem"]
-# jwks_max_stale_ms = 1800000
-# jwks_fetch_retry_after_ms = 30000
-# jwks_refresh_interval_ms = 60000
-# tls_cert_path = "cert.pem"
-# tls_key_path = "key.pem"
-```
-
-环境变量：`FAST_RELAY_DIRECTOR`、`FAST_RELAY_ADMIN_TOKEN`、
-`FAST_RELAY_DATA_DIR`、`FAST_RELAY_LOG_FORMAT`（`text` 或 `json`）、
-`FAST_RELAY_INTERNAL_SECRET`、`FAST_RELAY_ADMIN_SECRET`、
-`FAST_RELAY_TLS_CERT`、`FAST_RELAY_TLS_KEY`、`FAST_RELAY_IDENTITY_KEY`、
-`FAST_RELAY_CA_CERT`、`FAST_RELAY_HOST_PUBKEY`、
-`FAST_RELAY_HOST_TOKEN`、`FAST_RELAY_CLIENT_TOKEN`、`FAST_RELAY_DATABASE_URL`、
-`FAST_RELAY_DATABASE_MAX_CONNECTIONS`、`FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`、
-`FAST_RELAY_TRUSTED_PROXIES`、`FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`、
+每个服务端配置项都有对应的 `FAST_RELAY_<UPPER_SNAKE_CASE>` 环境变量（例如
+`FAST_RELAY_DATABASE_URL`、`FAST_RELAY_DATABASE_MAX_CONNECTIONS`、
+`FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`、`FAST_RELAY_RATE_LIMIT_GLOBAL_PER_SEC`、
+`FAST_RELAY_RATE_LIMIT_IP_PER_SEC`、`FAST_RELAY_RATE_LIMIT_IP_BURST`、
+`FAST_RELAY_TRUSTED_PROXIES`、`FAST_RELAY_READYZ_CACHE_TTL_MS`、
+`FAST_RELAY_HEARTBEAT_INTERVAL_MS`、`FAST_RELAY_CELL_TIMEOUT_MS`、
+`FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`、`FAST_RELAY_DRAIN_MAX_DEADLINE_MS`、
 `FAST_RELAY_SIGNING_KEY_PATH`、`FAST_RELAY_SIGNING_KEY_PEM`、
-`FAST_RELAY_VERIFY_KEYS_PEM`、`RUST_LOG`。
+`FAST_RELAY_VERIFY_KEY_PATHS`、`FAST_RELAY_VERIFY_KEYS_PEM`、
+`FAST_RELAY_JWKS_REFRESH_INTERVAL_MS`、`FAST_RELAY_JWKS_FETCH_RETRY_AFTER_MS`、
+`FAST_RELAY_JWKS_MAX_STALE_MS`、`FAST_RELAY_LEASE_TTL_SECS`、
+`FAST_RELAY_CELL_CAPACITY`、`FAST_RELAY_MAX_SPLICES_PER_ENDPOINT`）。CLI/工具类变量仍为
+`FAST_RELAY_DIRECTOR`、`FAST_RELAY_ADMIN_TOKEN`、`FAST_RELAY_DATA_DIR`、
+`FAST_RELAY_LOG_FORMAT`（`text` 或 `json`）、`FAST_RELAY_IDENTITY_KEY`、
+`FAST_RELAY_CA_CERT`、`FAST_RELAY_HOST_PUBKEY`、`FAST_RELAY_HOST_TOKEN`、
+`FAST_RELAY_CLIENT_TOKEN`、`RUST_LOG`。完整注释列表见
+[`config.example.toml`](config.example.toml)。
 
 ## 高可用部署（无状态 Director + PostgreSQL）
 
@@ -374,7 +374,8 @@ flowchart LR
   `drain_deadline_ms` 持久化到 PostgreSQL，再带重试推送 Cell；推送失败不会丢失权威
   状态。省略 `deadline_ms` 时应用 `--drain-default-deadline-ms`/
   `drain_default_deadline_ms`（默认 `30000`，环境变量
-  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`）；上限 24 小时，`0` 表示立即强制关闭。
+  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`）；请求的 deadline 受可配置的
+  `drain_max_deadline_ms` 限制（默认 24 小时，最大 7 天），`0` 表示立即强制关闭。
   心跳上报 `cell_incarnation`、`ready`、负载与 `active_lease_ids`，ack 返回权威
   `draining` 与 `drain_deadline_ms`，Cell 幂等应用并在重启或漏推后按持久化 deadline
   自愈（管理员状态与 drain 响应暴露活跃 splice 视图）。drain 计时器带 generation/取消令牌，因此 `undrain` 会立即
@@ -385,14 +386,14 @@ flowchart LR
   `DrainResponse.active_splices`/`active_leases`/`stale_leases`（心跳请求携带
   `active_lease_ids`）。
 - **就绪探针**：`GET /readyz` 与 `/healthz` 一样公开。Director/Combined 通过带短 TTL
-  共享缓存（约 500 ms）与 singleflight 的 `store.ping()` 检查存储，正/负结果均共享，
+  共享缓存（`readyz_cache_ttl_ms`，默认 500 ms）与 singleflight 的 `store.ping()` 检查存储，正/负结果均共享，
   恶意探针风暴不会放大数据库连接池消耗；失败返回 `503 dependency_unavailable`，探针
   失败告警已节流。Cell draining 时返回 `503 cell_draining`，尚无可用 JWKS 缓存时
   返回 `503 jwks_unavailable`。
 - **客户端 IP、限流豁免与可信代理**：全局与按 IP 限流豁免 `/healthz`、`/readyz`、
   `/metrics`、`/v1/cells/heartbeat`、`/v1/internal/*`、`/v1/jwks.json`、`/ui`、
   `/ui/*` 与 `/`。按 IP 令牌桶默认使用真实 TCP 对端地址，忽略来自非可信对端的
-  `X-Forwarded-For`。可配置可重复/逗号分隔的 `--trusted-proxy`（IP 或 CIDR；
+  `X-Forwarded-For`。可配置可重复/逗号分隔的 `--trusted-proxies`/`--trusted-proxy`（IP 或 CIDR；
   `FAST_RELAY_TRUSTED_PROXIES`，TOML `trusted_proxies`，别名 `trusted_proxy`）信任
   代理跳点：XFF 从右向左跳过可信代理，取第一个有效的非可信地址；畸形 XFF 回退到
   对端地址。
@@ -430,7 +431,9 @@ fast-relay expose --endpoint echo@dev --target 127.0.0.1:8080 \
 
 | 命令 | 说明 |
 | --- | --- |
-| `fast-relay serve [--config file.toml]` | 启动 `combined`、`director` 或 `cell` 服务；Ctrl-C 会优雅关闭。 |
+| `fast-relay serve [--config file.toml]` | 按 CLI > 环境变量 > TOML > 默认值优先级加载配置并启动 `combined`、`director` 或 `cell` 服务；Ctrl-C 会优雅关闭。 |
+| `fast-relay config validate --config <file.toml>` | 加载 TOML 配置（叠加 `FAST_RELAY_*` 环境变量）并执行与启动一致的校验，不绑定端口。 |
+| `fast-relay config example` | 打印完整的标准配置模板（`config.example.toml`）。 |
 | `fast-relay status` | `GET /v1/admin/status`；输出 JSON（Cell、路由、活跃 lease、吊销计数）。 |
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | 吊销 lease 并实时踢出在途 splice。 |
 | `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | 将 Cell 标记为 draining（先持久化，再尽力推送 Cell）；deadline（或配置的默认宽限期，`0` 表示立即）到期后关闭剩余 splice。 |
@@ -634,7 +637,8 @@ CI 的 `web` job 也会重新构建控制台并检查签入的 `web/dist/` 与�
   Cell 不可达，则无法远程踢出其上的在途 splice，但该 Cell 恢复连接后，针对已吊销
   lease 的新 splice 会被 Director 的 lease 校验拒绝。Drain 会立即停止新 splice，并在
   生效 deadline（`deadline_ms`，或配置的 `--drain-default-deadline-ms`，默认 30 秒，
-  上限 24 小时，`0` 立即关闭）到期后关闭剩余 splice。绝对 deadline 持久化在存储中并
+  上限由 `drain_max_deadline_ms` 配置且默认 24 小时、最大 7 天，`0` 立即关闭）到期后
+  关闭剩余 splice。绝对 deadline 持久化在存储中并
   通过心跳 ack 重新应用；`undrain` 会取消待执行的 Cell 计时器使后续 splice 存活，
   重复 drain 会替换旧计时器，只有最新 deadline 生效。
 - **Lease** 是短期能力凭证，并非严格的一次性令牌：有效 lease 在过期或被吊销前，可在

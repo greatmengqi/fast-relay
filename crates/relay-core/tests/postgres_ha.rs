@@ -43,10 +43,10 @@ const REAPER_LOCK_KEY: i64 = 0x66_72_5f_72_65_61_70_31;
 async fn exercise_concurrent_open(database_url: &str) {
     let open = async {
         let (first, second, third, fourth) = tokio::join!(
-            PostgresStore::open(database_url),
-            PostgresStore::open(database_url),
-            PostgresStore::open(database_url),
-            PostgresStore::open(database_url),
+            PostgresStore::open_configured(database_url, 4, Duration::from_secs(10)),
+            PostgresStore::open_configured(database_url, 4, Duration::from_secs(10)),
+            PostgresStore::open_configured(database_url, 4, Duration::from_secs(10)),
+            PostgresStore::open_configured(database_url, 4, Duration::from_secs(10)),
         );
         let stores = [
             first.expect("concurrent postgres open 1"),
@@ -64,7 +64,7 @@ async fn exercise_concurrent_open(database_url: &str) {
 }
 
 async fn exercise_reaper_mutex(database_url: &str, run: &str) {
-    let store = PostgresStore::open(database_url)
+    let store = PostgresStore::open_configured(database_url, 4, Duration::from_secs(10))
         .await
         .expect("open store for reaper check");
     let stale_cell = format!("{run}-stale");

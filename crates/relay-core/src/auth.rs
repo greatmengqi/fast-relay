@@ -555,11 +555,14 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 /// Default stale-if-error grace window for cached JWKS verification.
-pub const DEFAULT_JWKS_MAX_STALE: Duration = Duration::from_secs(30 * 60);
+pub const DEFAULT_JWKS_MAX_STALE: Duration =
+    Duration::from_millis(crate::config::DEFAULT_JWKS_MAX_STALE_MS);
 /// Default cooldown between failed JWKS refresh attempts.
-pub const DEFAULT_JWKS_FETCH_RETRY_AFTER: Duration = Duration::from_secs(30);
+pub const DEFAULT_JWKS_FETCH_RETRY_AFTER: Duration =
+    Duration::from_millis(crate::config::DEFAULT_JWKS_FETCH_RETRY_AFTER_MS);
 /// Default periodic JWKS refresh interval.
-pub const DEFAULT_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_JWKS_REFRESH_INTERVAL: Duration =
+    Duration::from_millis(crate::config::DEFAULT_JWKS_REFRESH_INTERVAL_MS);
 
 #[derive(Default)]
 struct CachedJwks {

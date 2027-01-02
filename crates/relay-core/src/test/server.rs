@@ -98,3 +98,34 @@ async fn sqlite_combined_startup_still_auto_generates_signing_key() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn invalid_runtime_config_fails_before_creating_data_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("invalid-config-data");
+    let config = ServerConfig::default()
+        .with_listen_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .with_data_dir(&data_dir)
+        .with_rate_limits(0, 1, 1, 1);
+    let Err(err) = start_combined(config).await else {
+        panic!("zero rate limit must fail validation");
+    };
+    match &err {
+        CoreError::Config(message) => {
+            assert!(
+                message.contains("rate_limit_global_per_sec"),
+                "message={message}"
+            );
+        }
+        CoreError::Store(_)
+        | CoreError::Auth(_)
+        | CoreError::Io(_)
+        | CoreError::Http(_)
+        | CoreError::Proto(_)
+        | CoreError::Internal(_) => panic!("expected CoreError::Config, got {err:?}"),
+    }
+    assert!(
+        !data_dir.exists(),
+        "invalid config must fail before creating the data directory"
+    );
+}

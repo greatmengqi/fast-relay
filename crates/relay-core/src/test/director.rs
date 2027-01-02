@@ -159,15 +159,15 @@ impl RelayStore for CountingStore {
 fn test_director(store: Arc<dyn RelayStore>) -> Arc<DirectorState> {
     let dir = tempfile::tempdir().expect("tempdir");
     let authority = TokenAuthority::load_or_generate(dir.path()).expect("authority");
+    let mut config = DirectorConfig::from_server_config(
+        &crate::config::ServerConfig::default()
+            .with_role(crate::config::Role::Director)
+            .with_cell_timeout_ms(1_000),
+    );
+    config.internal_secret = "test-secret".to_owned();
+    config.lease_ttl_secs = 60;
     Arc::new(DirectorState {
-        config: DirectorConfig {
-            role_label: "director".to_owned(),
-            internal_secret: "test-secret".to_owned(),
-            admin_secret: None,
-            cell_timeout_ms: 1_000,
-            lease_ttl_secs: 60,
-            drain_default_deadline_ms: 30_000,
-        },
+        config,
         store,
         authority: Arc::new(authority),
         metrics: Arc::new(Metrics::default()),
@@ -178,17 +178,15 @@ fn test_director(store: Arc<dyn RelayStore>) -> Arc<DirectorState> {
 
 #[test]
 fn effective_drain_deadline_defaults_clamps_and_allows_zero() {
-    assert_eq!(effective_drain_deadline_ms(None, 30_000), 30_000);
-    assert_eq!(effective_drain_deadline_ms(Some(0), 30_000), 0);
-    assert_eq!(effective_drain_deadline_ms(Some(1_500), 30_000), 1_500);
+    let max = crate::config::MAX_DRAIN_MAX_DEADLINE_MS;
+    assert_eq!(effective_drain_deadline_ms(None, 30_000, max), 30_000);
+    assert_eq!(effective_drain_deadline_ms(Some(0), 30_000, max), 0);
+    assert_eq!(effective_drain_deadline_ms(Some(1_500), 30_000, max), 1_500);
     assert_eq!(
-        effective_drain_deadline_ms(Some(u64::MAX), 30_000),
-        MAX_DRAIN_DEADLINE_MS
+        effective_drain_deadline_ms(Some(u64::MAX), 30_000, max),
+        max
     );
-    assert_eq!(
-        effective_drain_deadline_ms(None, u64::MAX),
-        MAX_DRAIN_DEADLINE_MS
-    );
+    assert_eq!(effective_drain_deadline_ms(None, u64::MAX, max), max);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -218,7 +216,8 @@ async fn readyz_probe_is_cached_and_singleflighted_for_success_and_failure() {
         "concurrent /readyz probes must share one cached store ping"
     );
 
-    tokio::time::sleep(READY_CACHE_TTL + Duration::from_millis(25)).await;
+    let ready_cache_ttl = Duration::from_millis(state.config.readyz_cache_ttl_ms);
+    tokio::time::sleep(ready_cache_ttl + Duration::from_millis(25)).await;
     counting.fail_ping.store(true, Ordering::SeqCst);
     let mut failing_tasks = Vec::new();
     for _ in 0..32 {
@@ -243,7 +242,7 @@ async fn readyz_probe_is_cached_and_singleflighted_for_success_and_failure() {
         "negative readiness result must be cached within the TTL"
     );
 
-    tokio::time::sleep(READY_CACHE_TTL + Duration::from_millis(25)).await;
+    tokio::time::sleep(ready_cache_ttl + Duration::from_millis(25)).await;
     counting.fail_ping.store(false, Ordering::SeqCst);
     state
         .check_ready()

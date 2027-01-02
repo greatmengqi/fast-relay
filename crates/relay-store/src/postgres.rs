@@ -21,10 +21,8 @@ const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x66_72_5f_6d_69_67_72_61;
 const CELL_REAPER_ADVISORY_LOCK_KEY: i64 = 0x66_72_5f_72_65_61_70_31;
 const LEASE_CLEANUP_ADVISORY_LOCK_KEY: i64 = 0x66_72_5f_72_65_61_70_32;
 const ROUTE_ADVISORY_LOCK_SEED: i32 = 0x72_6f_75_74;
-const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 const MIN_MAX_CONNECTIONS: u32 = 4;
 const MAX_MAX_CONNECTIONS: u32 = 256;
-const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// PostgreSQL-backed [`RelayStore`] for multi-Director HA deployments.
 #[derive(Debug, Clone)]
@@ -33,22 +31,8 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
-    /// Connects to PostgreSQL and applies embedded migrations under
-    /// `pg_advisory_lock` so concurrent Directors never race on DDL.
-    ///
-    /// # Errors
-    /// Returns [`StoreError`] when the URL is invalid, the connection fails, or
-    /// migrations fail.
-    pub async fn open(database_url: &str) -> Result<Self, StoreError> {
-        Self::open_configured(
-            database_url,
-            DEFAULT_MAX_CONNECTIONS,
-            DEFAULT_ACQUIRE_TIMEOUT,
-        )
-        .await
-    }
-
-    /// Connects with explicit pool limits and applies migrations.
+    /// Connects with explicit pool limits and applies embedded migrations
+    /// under `pg_advisory_lock` so concurrent Directors never race on DDL.
     ///
     /// # Errors
     /// Returns [`StoreError`] when the URL or pool configuration is invalid,
@@ -78,6 +62,11 @@ impl PostgresStore {
                 "database_max_connections must be between {MIN_MAX_CONNECTIONS} and \
                  {MAX_MAX_CONNECTIONS}, got {max_connections}"
             )));
+        }
+        if acquire_timeout.is_zero() {
+            return Err(StoreError::Config(
+                "database_acquire_timeout_ms must be greater than zero".to_owned(),
+            ));
         }
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)

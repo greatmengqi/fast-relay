@@ -575,8 +575,9 @@ of endpoint/lease required; admin JWT or admin secret). The Director:
 `POST /v1/admin/cells/{cell_id}/drain` with optional `{deadline_ms}`:
 
 1. Resolves the effective deadline (`deadline_ms` if given, otherwise
-   `drain_default_deadline_ms`, default 30000 ms; capped at 24 h; `0` means
-   immediate force kick) and persists the Cell as draining plus the absolute
+   `drain_default_deadline_ms`, default 30000 ms; capped by
+   `drain_max_deadline_ms`, default 24 h / maximum 7 days; `0` means immediate
+   force kick) and persists the Cell as draining plus the absolute
    `drain_deadline_ms` first (`set_cell_drain_state`), so route resolution and
    `/v1/assign` exclude it immediately and any Director returns the
    authoritative `draining` and `drain_deadline_ms` in heartbeat acks.
@@ -734,7 +735,7 @@ wrapped in `Arc<dyn RelayStore>`. `SqliteStore::open(path)` runs
 `sqlx::migrate!("./migrations")` and enforces foreign keys/WAL where
 applicable; SQLite is single-node/dev only and is not shared across Directors.
 
-`PostgresStore::open(url)`/`open_with_options(...)` runs
+`PostgresStore::open_configured(url, max_connections, acquire_timeout)`/`open_with_options(...)` runs
 `sqlx::migrate!("./migrations_postgres")` on a pool configured by
 `database_max_connections` (default 32, `4..=256`) and
 `database_acquire_timeout_ms` (default 10000 ms). Startup migrations acquire
@@ -758,8 +759,17 @@ return `StoreError::Decode` instead of saturating.
 
 ## 8. Configuration and operation notes
 
-- `Role` and `ServerConfig` live in `relay-core::config`; builder methods exist
-  for tests, and the CLI maps TOML file values then explicit flags (flags win).
+- `Role` and `ServerConfig` live in `relay-core::config`; all operational
+  parameters are fields on `ServerConfig` with built-in defaults. Resolution
+  precedence is `CLI flags > FAST_RELAY_* environment variables > TOML file >
+  defaults`: `ServerConfig::from_toml_file/from_toml_str` rejects unknown keys,
+  `apply_env` overlays environment variables, the CLI applies explicit flags,
+  and `validate` runs before startup opens keys, storage, or sockets. Invalid
+  or out-of-range values return `CoreError::Config` instead of being clamped.
+  `config.example.toml` is the complete commented template with defaults and
+  production HA recommendations, exposed by `fast-relay config example` and
+  checked by `fast-relay config validate --config <path>`. Builder methods
+  remain available for tests.
 - Combined mode generates a random `internal_secret` and `cell_id = cell-local`
   when unset; separated Director and Cell roles **require** a non-empty
   `internal_secret` and Cell role requires `director_url` and `cell_id`.
@@ -774,7 +784,7 @@ return `StoreError::Decode` instead of saturating.
   (`token issue` reads the same file). In HA deployments configure the shared
   key on every Director so all publish the same active `kid`. Rotate in two
   steps: 1) deploy the new active key on every Director while keeping the old
-  active key in the verification set via repeatable `--verify-key-path` or
+  active key in the verification set via repeatable `--verify-key-paths` (alias `--verify-key-path`) or
   `FAST_RELAY_VERIFY_KEYS_PEM`; 2) after Cells refresh JWKS and all old-key
   tokens/leases expire, remove the old verify key.
 - **Store and HA configuration**: `--database-url` / `FAST_RELAY_DATABASE_URL`
@@ -791,8 +801,9 @@ return `StoreError::Decode` instead of saturating.
   `--jwks-refresh-interval-ms` (default `60000`) tune the Cell verifier (effective
   refresh threshold `min(interval, max_stale / 2)`). Drain default grace comes
   from `--drain-default-deadline-ms` / `drain_default_deadline_ms` /
-  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS` (default `30000`, capped at 24 h, `0`
-  immediate force). Trusted proxy hops use repeatable/comma-separated
+  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS` (default `30000`); requested deadlines
+  are capped by `drain_max_deadline_ms` (default 24 h, maximum 7 days), `0`
+  forces immediately. Trusted proxy hops use repeatable/comma-separated
   `--trusted-proxy` / `trusted_proxies` (TOML alias `trusted_proxy`) /
   `FAST_RELAY_TRUSTED_PROXIES` and accept IPs or CIDRs.
   `fast-relay cell undrain <cell-id>` clears persisted drain state and cancels

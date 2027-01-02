@@ -13,7 +13,7 @@ pub mod ui;
 
 pub use auth::{AuthError, TokenAuthority, TokenVerifier};
 pub use cell::{CellConfig, CellState};
-pub use config::{Role, ServerConfig};
+pub use config::{CONFIG_EXAMPLE_TOML, Role, ServerConfig};
 pub use director::{DirectorConfig, DirectorState};
 pub use error::{ApiError, CoreError};
 pub use metrics::{Metrics, TrafficObserver, TrafficSnapshot};

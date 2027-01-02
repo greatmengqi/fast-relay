@@ -62,8 +62,63 @@ pub struct CellConfig {
     pub director_url: String,
     /// Idle timeout for host Control WebSocket sessions in milliseconds.
     pub control_idle_timeout_ms: u64,
+    /// Heartbeat interval advertised to hosts in `HelloAck`.
+    pub control_heartbeat_interval_ms: u64,
+    /// First-frame (`Hello`) timeout in milliseconds.
+    pub hello_timeout_ms: u64,
+    /// Bounded peer-frame drain timeout after sending a splice close frame.
+    pub close_drain_timeout_ms: u64,
     /// Default drain grace deadline in milliseconds when a push omits one.
     pub drain_default_deadline_ms: u64,
+    /// Maximum drain grace deadline in milliseconds.
+    pub drain_max_deadline_ms: u64,
+}
+
+impl CellConfig {
+    /// Builds the Cell configuration from the unified server config.
+    #[must_use]
+    pub fn from_server_config(config: &crate::config::ServerConfig) -> Self {
+        Self {
+            role_label: config.role.as_str().to_owned(),
+            cell_id: config.cell_id.clone(),
+            advertise_url: config.advertise_url.clone().unwrap_or_default(),
+            internal_url: config.internal_url.clone().unwrap_or_default(),
+            internal_secret: config.internal_secret.clone(),
+            capacity: config.cell_capacity,
+            max_splices_per_endpoint: config.max_splices_per_endpoint,
+            host_timeout_ms: config.host_timeout_ms,
+            heartbeat_interval_ms: config.heartbeat_interval_ms,
+            director_url: config.director_url.clone().unwrap_or_default(),
+            control_idle_timeout_ms: config.control_idle_timeout_ms,
+            control_heartbeat_interval_ms: config.control_heartbeat_interval_ms,
+            hello_timeout_ms: config.cell_hello_timeout_ms,
+            close_drain_timeout_ms: config.cell_close_drain_timeout_ms,
+            drain_default_deadline_ms: config.drain_default_deadline_ms,
+            drain_max_deadline_ms: config.drain_max_deadline_ms,
+        }
+    }
+
+    /// Overrides the resolved Cell identity and internal secret.
+    #[must_use]
+    pub fn with_identity(mut self, cell_id: String, internal_secret: String) -> Self {
+        self.cell_id = cell_id;
+        self.internal_secret = internal_secret;
+        self
+    }
+
+    /// Overrides the resolved URLs used by the Cell.
+    #[must_use]
+    pub fn with_resolved_urls(
+        mut self,
+        advertise_url: String,
+        internal_url: String,
+        director_url: String,
+    ) -> Self {
+        self.advertise_url = advertise_url;
+        self.internal_url = internal_url;
+        self.director_url = director_url;
+        self
+    }
 }
 
 /// Reason a splice task is being torn down.
@@ -89,8 +144,6 @@ impl SpliceCancel {
         }
     }
 }
-
-const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn close_info(signal: SpliceCancel) -> (u16, &'static str) {
     match signal {
@@ -343,8 +396,11 @@ impl CellState {
         self.begin_drain();
         let Some(deadline_abs) = drain_deadline_ms else {
             if lock(&self.drain_timer).is_none() {
-                let effective =
-                    effective_drain_deadline_ms(None, self.config.drain_default_deadline_ms);
+                let effective = effective_drain_deadline_ms(
+                    None,
+                    self.config.drain_default_deadline_ms,
+                    self.config.drain_max_deadline_ms,
+                );
                 let deadline = now_unix_ms().saturating_add(effective);
                 self.schedule_drain(deadline, None);
             }
@@ -680,7 +736,8 @@ async fn close_socket(socket: &mut WebSocket, code: u16, reason: &str) {
 }
 
 async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_id: String) {
-    let first = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
+    let hello_timeout = Duration::from_millis(state.config.hello_timeout_ms);
+    let first = tokio::time::timeout(hello_timeout, socket.recv()).await;
     let hello = match first {
         Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<ControlMessage>(&text) {
             Ok(message) => message,
@@ -741,15 +798,15 @@ async fn control_session(state: Arc<CellState>, mut socket: WebSocket, endpoint_
         protocol_version: PROTOCOL_VERSION,
         cell_id: state.config.cell_id.clone(),
         endpoint_id: endpoint_id.clone(),
-        heartbeat_interval_ms: 10_000,
+        heartbeat_interval_ms: state.config.control_heartbeat_interval_ms,
     };
     if send_control_message(&mut socket, &ack).await.is_err() {
         state.unregister_endpoint(&endpoint_id, &conn_id).await;
         return;
     }
 
-    let idle_timeout = Duration::from_millis(state.config.control_idle_timeout_ms.max(1));
-    let ping_interval = (idle_timeout / 2).max(Duration::from_millis(1));
+    let idle_timeout = Duration::from_millis(state.config.control_idle_timeout_ms);
+    let ping_interval = idle_timeout / 2;
     let mut last_seen = tokio::time::Instant::now();
     let mut next_ping = last_seen + ping_interval;
     loop {
@@ -1052,7 +1109,11 @@ async fn proxy_splice(
     let forward_host_to_dialer = run_half(host_rx, dialer_tx, signal, stop, state.clone());
     let (dialer_half, host_half) = tokio::join!(forward_dialer_to_host, forward_host_to_dialer);
     state.metrics.record_splice_closed();
-    tokio::join!(close_half(dialer_half), close_half(host_half));
+    let drain_timeout = Duration::from_millis(state.config.close_drain_timeout_ms);
+    tokio::join!(
+        close_half(dialer_half, drain_timeout),
+        close_half(host_half, drain_timeout)
+    );
     tracing::debug!(endpoint_id = %endpoint_id, lease_id = %lease_id, "splice closed");
 }
 
@@ -1149,16 +1210,16 @@ async fn run_half(
     }
 }
 
-async fn close_half(mut half: HalfExit) {
+async fn close_half(mut half: HalfExit, drain_timeout: Duration) {
     if half.drain_after_close {
-        drain_inbound_after_close(&mut half.rx).await;
+        drain_inbound_after_close(&mut half.rx, drain_timeout).await;
     }
     if let Err(err) = half.tx.close().await {
         tracing::debug!(error = ?err, "failed to close splice sink");
     }
 }
 
-async fn drain_inbound_after_close(rx: &mut SplitStream<WebSocket>) {
+async fn drain_inbound_after_close(rx: &mut SplitStream<WebSocket>, drain_timeout: Duration) {
     let drain = async {
         while let Some(incoming) = rx.next().await {
             match incoming {
@@ -1168,10 +1229,7 @@ async fn drain_inbound_after_close(rx: &mut SplitStream<WebSocket>) {
             }
         }
     };
-    if tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, drain)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(drain_timeout, drain).await.is_err() {
         tracing::debug!("timed out draining peer frames after splice close");
     }
 }
@@ -1277,8 +1335,11 @@ async fn internal_drain(
     state.require_internal(&headers)?;
     let request: CellDrainRequest = parse_optional_json(&body)?;
     state.begin_drain();
-    let effective =
-        effective_drain_deadline_ms(request.deadline_ms, state.config.drain_default_deadline_ms);
+    let effective = effective_drain_deadline_ms(
+        request.deadline_ms,
+        state.config.drain_default_deadline_ms,
+        state.config.drain_max_deadline_ms,
+    );
     let deadline = now_unix_ms().saturating_add(effective);
     state.schedule_drain(deadline, None);
     tracing::info!(cell_id = %state.config.cell_id, "cell entered draining state");
@@ -1298,7 +1359,7 @@ async fn internal_undrain(
 
 /// Periodic HTTP heartbeat loop used by standalone Cells.
 pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: CancellationToken) {
-    let interval = Duration::from_millis(state.config.heartbeat_interval_ms.max(50));
+    let interval = Duration::from_millis(state.config.heartbeat_interval_ms);
     loop {
         if shutdown.is_cancelled() {
             break;
@@ -1359,7 +1420,7 @@ pub(crate) async fn combined_heartbeat_loop(
     store: Arc<dyn RelayStore>,
     shutdown: CancellationToken,
 ) {
-    let interval = Duration::from_millis(state.config.heartbeat_interval_ms.max(50));
+    let interval = Duration::from_millis(state.config.heartbeat_interval_ms);
     loop {
         if shutdown.is_cancelled() {
             break;

@@ -1,0 +1,332 @@
+# fast-relay reference configuration.
+#
+# Resolution precedence (highest to lowest):
+#   CLI flags > FAST_RELAY_* environment variables > this TOML file > built-in defaults
+#
+# Every value is validated at startup; invalid or out-of-range values fail fast
+# with a configuration error instead of being silently clamped. Copy this file,
+# keep only role-appropriate overrides, and validate it with:
+#   fast-relay config validate --config ./config.toml
+# Print this template at any time with:
+#   fast-relay config example
+
+# ---------------------------------------------------------------------------
+# Process role and listener
+# ---------------------------------------------------------------------------
+
+# Role: "combined" (single-process Director + Cell), "director" (control plane
+# only) or "cell" (data plane only).
+# Default: "combined"
+role = "combined"
+
+# HTTP/WebSocket listen address. Use port 0 for an ephemeral port.
+# Default: "127.0.0.1:9000"
+# Production: bind behind a private interface or loopback behind a TLS proxy.
+listen_addr = "127.0.0.1:9000"
+
+# Directory holding the local SQLite database and optional local signing key.
+# Default: ".fast-relay"
+data_dir = ".fast-relay"
+
+# ---------------------------------------------------------------------------
+# Database (shared PostgreSQL for multi-Director HA, SQLite for single host)
+# ---------------------------------------------------------------------------
+
+# Database URL. "postgres://" / "postgresql://" selects PostgreSQL; "sqlite://"
+# selects a SQLite file; unset uses "<data_dir>/director.db".
+# Default: unset (SQLite <data_dir>/director.db)
+# Production HA: set a PostgreSQL URL on every Director and configure a shared
+# signing_key_path or FAST_RELAY_SIGNING_KEY_PATH so all Directors issue tokens
+# with the same key. Cell-only deployments do not use the store.
+# database_url = "postgres://user:password@db.internal:5432/fast_relay"
+
+# PostgreSQL connection pool size, validated to the range 4..=256.
+# Default: 32
+# Production HA: 32-64 per Director; size below PostgreSQL max_connections
+# divided by the number of Director replicas.
+database_max_connections = 32
+
+# PostgreSQL pool acquire timeout in milliseconds, validated to 1..=600000.
+# Default: 10000
+# Production HA: 5000-15000 depending on database latency and failover speed.
+database_acquire_timeout_ms = 10000
+
+# ---------------------------------------------------------------------------
+# Signing keys, verification keys and remote JWKS
+# ---------------------------------------------------------------------------
+
+# Path to the shared PKCS#8 PEM ES256 signing key.
+# Default: unset (combined SQLite generates <data_dir>/signing-key.pem;
+#          PostgreSQL requires an explicit key).
+# Production HA: mount the same secret key file on every Director (for example
+# via the FAST_RELAY_SIGNING_KEY_PATH environment variable) and keep it out of
+# the repository.
+# signing_key_path = "/run/secrets/fast-relay-signing-key.pem"
+
+# Inline PEM ES256 signing key. Prefer FAST_RELAY_SIGNING_KEY_PEM so the key
+# is not written to disk or shell history.
+# Default: unset
+# signing_key_pem = "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+
+# Historical verification key PEM paths used during key rotation. Accepts a
+# single path or an array of paths; FAST_RELAY_VERIFY_KEY_PATHS accepts a
+# comma-separated list. Default: [] (none)
+# verify_key_paths = ["/run/secrets/fast-relay-verify-old.pem"]
+
+# Inline concatenated historical verification key PEMs for rotation.
+# Default: unset
+# verify_keys_pem = "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+
+# Periodic remote JWKS refresh interval in milliseconds (1..=86400000).
+# Default: 60000
+# Production HA: 30000-60000 keeps key rotations visible quickly across Cells.
+jwks_refresh_interval_ms = 60000
+
+# Cooldown between failed remote JWKS refresh attempts in milliseconds
+# (1..=86400000) and must not exceed jwks_max_stale_ms.
+# Default: 30000
+# Production HA: 5000-30000; lower values recover faster from a Director blip.
+jwks_fetch_retry_after_ms = 30000
+
+# Stale-if-error window for cached remote JWKS in milliseconds
+# (1..=86400000).
+# Default: 1800000 (30 minutes)
+# Production HA: keep longer than the longest expected Director outage window.
+jwks_max_stale_ms = 1800000
+
+# ---------------------------------------------------------------------------
+# Cell identity, Director link and internal authentication
+# ---------------------------------------------------------------------------
+
+# Cell identifier, required for the cell role and validated as a protocol id.
+# Default: "cell-local"
+cell_id = "cell-local"
+
+# Director base HTTP URL, required for the cell role (for example
+# "https://director.internal:9000" or "http://127.0.0.1:9000").
+# Default: unset
+# Production HA: point every Cell at a highly available Director endpoint (VIP
+# or L4/L7 load balancer) rather than a single Director pod.
+# director_url = "https://director.example.internal:9000"
+
+# Dialer-facing Cell WebSocket base URL override ("ws://" or "wss://").
+# Default: unset (derived from the bound listener address)
+# Production HA: set explicitly when cells sit behind a load balancer or NAT.
+# advertise_url = "wss://cell.example.internal:9000"
+
+# Director-to-Cell internal HTTP base URL override ("http://" or "https://").
+# Default: unset (derived from the bound listener address)
+# Production HA: set explicitly to the private address the Director can reach.
+# internal_url = "https://cell.example.internal:9000"
+
+# Shared secret authenticating Director <-> Cell internal calls.
+# Required for standalone director and cell roles; combined may leave it empty
+# to generate an ephemeral secret. Prefer FAST_RELAY_INTERNAL_SECRET in
+# production.
+# Default: "" (ephemeral random secret for combined)
+internal_secret = ""
+
+# Optional admin secret accepted via the x-fast-relay-admin-secret header.
+# Prefer FAST_RELAY_ADMIN_SECRET in production.
+# Default: unset
+# admin_secret = "replace-with-a-long-random-secret"
+
+# ---------------------------------------------------------------------------
+# TLS (native HTTPS and WSS)
+# ---------------------------------------------------------------------------
+
+# PEM certificate chain path and PEM private key path. Both must be set
+# together to enable native TLS. Prefer FAST_RELAY_TLS_CERT_PATH and
+# FAST_RELAY_TLS_KEY_PATH in production.
+# Default: unset (plain HTTP/WS, typically terminated by an external proxy)
+# Production HA: terminate TLS at a load balancer or mount the same certificate
+# and key pair on every Director and Cell instance.
+# tls_cert_path = "/run/secrets/tls.crt"
+# tls_key_path = "/run/secrets/tls.key"
+
+# ---------------------------------------------------------------------------
+# Cell liveness, leases and splice capacity
+# ---------------------------------------------------------------------------
+
+# Cell heartbeat interval in milliseconds (1..=60000); must be strictly less
+# than cell_timeout_ms.
+# Default: 500
+# Production HA: 500-2000; keep at least 3 heartbeats within cell_timeout_ms.
+heartbeat_interval_ms = 500
+
+# A Cell is removed from routing when its last heartbeat is older than this
+# timeout in milliseconds (3..=600000).
+# Default: 5000
+# Production HA: 5000-15000 to tolerate GC pauses without excessive false
+# eviction during network blips.
+cell_timeout_ms = 5000
+
+# TTL in seconds of leases issued by /v1/resolve (1..=604800).
+# Default: 30
+# Production HA: 30-60; keep short enough that failover reclaims stale leases.
+lease_ttl_secs = 30
+
+# Maximum concurrent inbound splices per endpoint (1..=1000000) and must not
+# exceed cell_capacity.
+# Default: 4
+# Production HA: tune to expected per-endpoint concurrency; reject excess
+# streams early instead of exhausting Cell resources.
+max_splices_per_endpoint = 4
+
+# Cell-advertised total splice capacity (1..=1000000).
+# Default: 1024
+# Production HA: set below the kernel/file-descriptor limit with headroom for
+# other connections and monitoring load.
+cell_capacity = 1024
+
+# How long the Cell waits for the host to dial back after OpenSplice
+# (1..=600000 ms).
+# Default: 5000
+# Production HA: 3000-10000 depending on host network latency.
+host_timeout_ms = 5000
+
+# ---------------------------------------------------------------------------
+# Probes and lifecycle
+# ---------------------------------------------------------------------------
+
+# Shared /readyz store-probe cache TTL in milliseconds (1..=60000).
+# Default: 500
+# Production HA: 500-2000 reduces database probe load when many replicas or
+# load balancers poll readiness frequently.
+readyz_cache_ttl_ms = 500
+
+# Minimum interval between repeated readiness failure warnings in milliseconds
+# (1..=600000).
+# Default: 5000
+readyz_warn_interval_ms = 5000
+
+# ---------------------------------------------------------------------------
+# Drain contract
+# ---------------------------------------------------------------------------
+
+# Default drain grace deadline in milliseconds when a drain request omits one
+# (0..=604800000). Default: 30000
+# Production HA: align with your load balancer deregistration delay.
+drain_default_deadline_ms = 30000
+
+# Upper bound applied to requested drain deadlines in milliseconds
+# (1..=604800000, maximum 7 days); must be at least drain_default_deadline_ms.
+# Default: 86400000
+# Production HA: cap at 300000-900000 for routine maintenance so a stuck drain
+# cannot hold a Cell out of service indefinitely.
+drain_max_deadline_ms = 86400000
+
+# ---------------------------------------------------------------------------
+# Rate limits and reverse proxy boundary
+# ---------------------------------------------------------------------------
+
+# Whether pre-auth global and per-IP rate limiting is enabled.
+# Default: true
+# Production HA: keep enabled in front of authentication to absorb floods.
+rate_limit_enabled = true
+
+# Sustained global requests per second allowed across all clients
+# (1..=1000000) and global burst capacity (1..=10000000).
+# Default: 10000 requests/sec, 20000 burst
+# Production HA: size to expected peak across all replicas, or 0 is rejected;
+# if you need effectively unlimited local testing set a very large value.
+rate_limit_global_per_sec = 10000
+rate_limit_global_burst = 20000
+
+# Sustained requests per second allowed per client IP (1..=1000000) and
+# per-client-IP burst capacity (1..=10000000).
+# Default: 500 requests/sec, 1000 burst
+# Production HA: lower per-IP limits when traffic is untrusted; raise only when
+# a single NAT gateway fronts many legitimate hosts.
+rate_limit_ip_per_sec = 500
+rate_limit_ip_burst = 1000
+
+# Reverse proxy IPs or CIDRs trusted to supply X-Forwarded-For. Empty means the
+# direct socket peer address is always used. FAST_RELAY_TRUSTED_PROXIES accepts
+# a comma-separated list.
+# Default: [] (trust no proxy headers)
+# Production HA: list only your load balancer/internal proxy CIDRs; never widen
+# this to 0.0.0.0/0 or untrusted clients can spoof source IPs.
+trusted_proxies = []
+
+# ---------------------------------------------------------------------------
+# HTTP request limits and internal HTTP client
+# ---------------------------------------------------------------------------
+
+# Maximum accepted HTTP request body size in bytes (1..=1073741824).
+# Default: 1048576 (1 MiB)
+max_request_body_bytes = 1048576
+
+# Per-request HTTP timeout in milliseconds (1..=3600000).
+# Default: 30000
+# Production HA: keep below the upstream load balancer timeout.
+request_timeout_ms = 30000
+
+# Internal HTTP client timeout in milliseconds (1..=300000), pooled idle
+# connection timeout in milliseconds (1..=3600000), and maximum idle
+# connections per host (1..=1024) for Director/Cell/JWKS requests.
+# Defaults: 5000 ms timeout, 15000 ms idle timeout, 32 idle connections/host
+internal_http_timeout_ms = 5000
+internal_http_pool_idle_timeout_ms = 15000
+internal_http_pool_max_idle_per_host = 32
+
+# ---------------------------------------------------------------------------
+# Control WebSocket session parameters
+# ---------------------------------------------------------------------------
+
+# Idle timeout for host Control WebSocket sessions in milliseconds
+# (2..=86400000). Default: 75000
+# Production HA: keep greater than control_heartbeat_interval_ms so a single
+# missed heartbeat does not drop a healthy host.
+control_idle_timeout_ms = 75000
+
+# Heartbeat interval advertised to hosts in HelloAck in milliseconds
+# (1..=86400000). Default: 10000
+control_heartbeat_interval_ms = 10000
+
+# Timeout for the first Control WebSocket frame (Hello) after upgrade
+# (1..=300000 ms). Default: 5000
+cell_hello_timeout_ms = 5000
+
+# Bounded drain of peer frames after sending a splice close frame
+# (1..=60000 ms). Default: 200
+cell_close_drain_timeout_ms = 200
+
+# ---------------------------------------------------------------------------
+# Director housekeeping, assignment tokens and push retries
+# ---------------------------------------------------------------------------
+
+# TTL in seconds of /v1/assign host-control tokens (1..=604800).
+# Default: 3600
+host_assign_token_ttl_secs = 3600
+
+# Retention window in milliseconds for revoked/expired lease rows during
+# cleanup cycles (1..=604800000).
+# Default: 60000
+# Production HA: retain long enough to reject replay of recently revoked leases
+# while bounding table growth.
+revoked_lease_retention_ms = 60000
+
+# Interval between WAL truncation checkpoints in milliseconds
+# (1..=3600000). Default: 30000
+# Production HA: 30000-300000; lower values bound SQLite/WAL disk growth.
+wal_truncate_interval_ms = 30000
+
+# Maximum attempts for Director-to-Cell revoke/drain pushes (1..=10) and base
+# retry backoff in milliseconds (1..=60000).
+# Defaults: 3 attempts, 50 ms backoff
+# Production HA: 3-5 attempts with 100-500 ms backoff to ride out short Cell
+# restarts without delaying admin requests too long.
+cell_push_max_attempts = 3
+cell_push_retry_backoff_ms = 50
+
+# ---------------------------------------------------------------------------
+# Graceful shutdown
+# ---------------------------------------------------------------------------
+
+# Grace period for background tasks during graceful server shutdown
+# (1..=300000 ms).
+# Default: 5000
+# Production HA: keep below your orchestrator termination grace period so the
+# process exits before SIGKILL.
+shutdown_grace_ms = 5000

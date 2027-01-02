@@ -14,8 +14,8 @@ use relay_sdk::{
     ClientConfig, ClientDialer, HostAgent, HostConfig, HostIdentity, HostIdentityPin, MuxConfig,
     MuxTunnel, bridge_mux_stream_tcp, bridge_secure_tcp, init_crypto_provider,
 };
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -57,6 +57,11 @@ struct Cli {
 enum Command {
     /// Run a combined, director or cell server.
     Serve(ServeArgs),
+    /// Inspect and validate unified server configuration.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Fetch Director status (`GET /v1/admin/status`).
     Status,
     /// Revoke an endpoint or a specific lease.
@@ -87,13 +92,29 @@ struct GenerateTsArgs {
 }
 
 #[derive(Debug, Args)]
+struct ConfigValidateArgs {
+    /// TOML configuration file to load, overlay with FAST_RELAY_* env vars and validate.
+    #[arg(long)]
+    config: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Validate a configuration file using the same checks as server startup.
+    Validate(ConfigValidateArgs),
+    /// Print the complete reference configuration template.
+    Example,
+}
+
+#[derive(Debug, Args)]
+#[allow(clippy::struct_field_names)]
 struct ServeArgs {
     /// Server role: combined, director or cell.
     #[arg(long, value_parser = parse_role)]
     role: Option<Role>,
     /// Listen address, e.g. 127.0.0.1:9000.
-    #[arg(long)]
-    listen: Option<String>,
+    #[arg(long = "listen-addr", alias = "listen")]
+    listen_addr: Option<String>,
     /// Cell identifier (cell and combined roles).
     #[arg(long)]
     cell_id: Option<String>,
@@ -101,25 +122,25 @@ struct ServeArgs {
     #[arg(long)]
     director_url: Option<String>,
     /// Database URL (`postgres://...` or `sqlite://...`).
-    #[arg(long, env = "FAST_RELAY_DATABASE_URL")]
+    #[arg(long)]
     database_url: Option<String>,
     /// Maximum PostgreSQL connection pool size (4..=256).
-    #[arg(long, env = "FAST_RELAY_DATABASE_MAX_CONNECTIONS")]
+    #[arg(long)]
     database_max_connections: Option<u32>,
     /// PostgreSQL pool acquire timeout in milliseconds.
-    #[arg(long, env = "FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS")]
+    #[arg(long)]
     database_acquire_timeout_ms: Option<u64>,
     /// PEM file containing the shared ES256 signing key.
-    #[arg(long, env = "FAST_RELAY_SIGNING_KEY_PATH")]
+    #[arg(long)]
     signing_key_path: Option<PathBuf>,
-    /// Inline PEM ES256 signing key (prefer the environment variable in production).
-    #[arg(long, env = "FAST_RELAY_SIGNING_KEY_PEM", hide_env_values = true)]
+    /// Inline PEM ES256 signing key (prefer FAST_RELAY_SIGNING_KEY_PEM in production).
+    #[arg(long, hide_env_values = true)]
     signing_key_pem: Option<String>,
     /// Additional historical verification key PEM files for smooth rotation.
-    #[arg(long = "verify-key-path")]
-    verify_key_path: Vec<PathBuf>,
+    #[arg(long = "verify-key-paths", alias = "verify-key-path")]
+    verify_key_paths: Vec<PathBuf>,
     /// Inline PEM blocks of additional verification keys.
-    #[arg(long, env = "FAST_RELAY_VERIFY_KEYS_PEM", hide_env_values = true)]
+    #[arg(long, hide_env_values = true)]
     verify_keys_pem: Option<String>,
     /// Maximum stale-if-error window for cached remote JWKS (milliseconds).
     #[arg(long)]
@@ -137,14 +158,14 @@ struct ServeArgs {
     #[arg(long)]
     internal_url: Option<String>,
     /// Shared secret for Director <-> Cell internal calls.
-    #[arg(long, env = "FAST_RELAY_INTERNAL_SECRET")]
+    #[arg(long)]
     internal_secret: Option<String>,
     /// Optional admin secret accepted via the x-fast-relay-admin-secret header.
-    #[arg(long, env = "FAST_RELAY_ADMIN_SECRET")]
+    #[arg(long)]
     admin_secret: Option<String>,
     /// Lease TTL in seconds.
-    #[arg(long)]
-    lease_ttl: Option<u64>,
+    #[arg(long = "lease-ttl-secs", alias = "lease-ttl")]
+    lease_ttl_secs: Option<u64>,
     /// Director Cell heartbeat timeout in milliseconds.
     #[arg(long)]
     cell_timeout_ms: Option<u64>,
@@ -161,88 +182,99 @@ struct ServeArgs {
     #[arg(long)]
     cell_capacity: Option<u32>,
     /// PEM certificate chain path enabling HTTPS and WSS.
-    #[arg(long, env = "FAST_RELAY_TLS_CERT")]
-    tls_cert: Option<PathBuf>,
+    #[arg(long = "tls-cert-path", alias = "tls-cert")]
+    tls_cert_path: Option<PathBuf>,
     /// PEM private key path enabling HTTPS and WSS.
-    #[arg(long, env = "FAST_RELAY_TLS_KEY")]
-    tls_key: Option<PathBuf>,
+    #[arg(long = "tls-key-path", alias = "tls-key")]
+    tls_key_path: Option<PathBuf>,
     /// Control WebSocket idle timeout in milliseconds.
     #[arg(long)]
     control_idle_timeout_ms: Option<u64>,
+    /// Heartbeat interval advertised to hosts in HelloAck (milliseconds).
+    #[arg(long)]
+    control_heartbeat_interval_ms: Option<u64>,
+    /// Timeout for the first Control WebSocket frame (milliseconds).
+    #[arg(long)]
+    cell_hello_timeout_ms: Option<u64>,
+    /// Bounded peer-frame drain timeout after a splice close (milliseconds).
+    #[arg(long)]
+    cell_close_drain_timeout_ms: Option<u64>,
     /// Maximum HTTP request body size in bytes.
     #[arg(long)]
     max_request_body_bytes: Option<usize>,
-    /// Global requests per second limit.
+    /// Per-request HTTP timeout in milliseconds.
     #[arg(long)]
-    rate_limit_global_per_second: Option<u32>,
+    request_timeout_ms: Option<u64>,
+    /// Enable or disable pre-auth rate limiting.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    rate_limit_enabled: Option<bool>,
+    /// Global requests per second limit.
+    #[arg(
+        long = "rate-limit-global-per-sec",
+        alias = "rate-limit-global-per-second"
+    )]
+    rate_limit_global_per_sec: Option<u32>,
     /// Global burst limit.
     #[arg(long)]
     rate_limit_global_burst: Option<u32>,
     /// Per-IP requests per second limit.
-    #[arg(long)]
-    rate_limit_per_ip_per_second: Option<u32>,
+    #[arg(
+        long = "rate-limit-ip-per-sec",
+        aliases = ["rate-limit-per-ip-per-second", "rate-limit-per-ip-per-sec"]
+    )]
+    rate_limit_ip_per_sec: Option<u32>,
     /// Per-IP burst limit.
-    #[arg(long)]
-    rate_limit_per_ip_burst: Option<u32>,
+    #[arg(long = "rate-limit-ip-burst", alias = "rate-limit-per-ip-burst")]
+    rate_limit_ip_burst: Option<u32>,
     /// Reverse proxy IP or CIDR trusted to supply X-Forwarded-For (repeatable).
     #[arg(
-        long = "trusted-proxy",
-        env = "FAST_RELAY_TRUSTED_PROXIES",
+        long = "trusted-proxies",
+        alias = "trusted-proxy",
         value_delimiter = ','
     )]
-    trusted_proxy: Vec<String>,
+    trusted_proxies: Vec<String>,
+    /// Shared /readyz store-probe cache TTL in milliseconds.
+    #[arg(long)]
+    readyz_cache_ttl_ms: Option<u64>,
+    /// Minimum interval between repeated readiness failure warnings (milliseconds).
+    #[arg(long)]
+    readyz_warn_interval_ms: Option<u64>,
     /// Default drain grace deadline in milliseconds when omitted.
-    #[arg(long, env = "FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS")]
+    #[arg(long)]
     drain_default_deadline_ms: Option<u64>,
-    /// Optional TOML config file (CLI flags override file values).
+    /// Upper bound applied to requested drain deadlines in milliseconds.
+    #[arg(long)]
+    drain_max_deadline_ms: Option<u64>,
+    /// TTL in seconds of /v1/assign host-control tokens.
+    #[arg(long)]
+    host_assign_token_ttl_secs: Option<u64>,
+    /// Retention window for revoked/expired lease rows in milliseconds.
+    #[arg(long)]
+    revoked_lease_retention_ms: Option<u64>,
+    /// Interval between WAL truncation checkpoints in milliseconds.
+    #[arg(long)]
+    wal_truncate_interval_ms: Option<u64>,
+    /// Maximum attempts for Director-to-Cell revoke/drain pushes.
+    #[arg(long)]
+    cell_push_max_attempts: Option<u32>,
+    /// Base backoff between Director-to-Cell push attempts in milliseconds.
+    #[arg(long)]
+    cell_push_retry_backoff_ms: Option<u64>,
+    /// Grace period for background tasks during graceful shutdown (milliseconds).
+    #[arg(long)]
+    shutdown_grace_ms: Option<u64>,
+    /// Timeout for internal HTTP clients (milliseconds).
+    #[arg(long)]
+    internal_http_timeout_ms: Option<u64>,
+    /// Idle timeout for pooled internal HTTP connections (milliseconds).
+    #[arg(long)]
+    internal_http_pool_idle_timeout_ms: Option<u64>,
+    /// Maximum idle internal HTTP connections per host.
+    #[arg(long)]
+    internal_http_pool_max_idle_per_host: Option<usize>,
+    /// Optional TOML config file (CLI flags override file and env values).
     #[arg(long)]
     config: Option<PathBuf>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct FileConfig {
-    role: Option<String>,
-    listen: Option<String>,
-    data_dir: Option<PathBuf>,
-    cell_id: Option<String>,
-    director_url: Option<String>,
-    database_url: Option<String>,
-    database_max_connections: Option<u32>,
-    database_acquire_timeout_ms: Option<u64>,
-    signing_key_path: Option<PathBuf>,
-    signing_key_pem: Option<String>,
-    #[serde(default, alias = "verify_key_paths")]
-    verify_key_path: Vec<PathBuf>,
-    verify_keys_pem: Option<String>,
-    jwks_max_stale_ms: Option<u64>,
-    jwks_fetch_retry_after_ms: Option<u64>,
-    jwks_refresh_interval_ms: Option<u64>,
-    advertise_url: Option<String>,
-    internal_url: Option<String>,
-    internal_secret: Option<String>,
-    admin_secret: Option<String>,
-    lease_ttl_secs: Option<u64>,
-    cell_timeout_ms: Option<u64>,
-    heartbeat_interval_ms: Option<u64>,
-    max_splices_per_endpoint: Option<usize>,
-    host_timeout_ms: Option<u64>,
-    cell_capacity: Option<u32>,
-    #[serde(alias = "tls_cert")]
-    tls_cert_path: Option<PathBuf>,
-    #[serde(alias = "tls_key")]
-    tls_key_path: Option<PathBuf>,
-    rate_limit_enabled: Option<bool>,
-    rate_limit_global_per_second: Option<u32>,
-    rate_limit_global_burst: Option<u32>,
-    rate_limit_per_ip_per_second: Option<u32>,
-    rate_limit_per_ip_burst: Option<u32>,
-    #[serde(default, alias = "trusted_proxy")]
-    trusted_proxies: Vec<String>,
-    drain_default_deadline_ms: Option<u64>,
-    max_request_body_bytes: Option<usize>,
-    request_timeout_ms: Option<u64>,
-    control_idle_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -453,32 +485,63 @@ fn require_admin_token(token: Option<String>) -> Result<String> {
     Ok(token)
 }
 
-fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Result<ServerConfig> {
-    let mut config = ServerConfig::default();
-    if let Some(path) = &args.config {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read config file {}", path.display()))?;
-        let file: FileConfig = toml::from_str(&raw)
-            .with_context(|| format!("parse config file {}", path.display()))?;
-        apply_file_config(&mut config, file)?;
-    }
+fn load_config_file_with_env(path: &Path) -> Result<ServerConfig> {
+    let mut config = ServerConfig::from_toml_file(path)?;
+    config.apply_env()?;
+    Ok(config)
+}
+
+fn build_server_config(args: &ServeArgs, global_data_dir: Option<&Path>) -> Result<ServerConfig> {
+    let mut config = match &args.config {
+        Some(path) => load_config_file_with_env(path)?,
+        None => {
+            let mut config = ServerConfig::default();
+            config.apply_env()?;
+            config
+        }
+    };
+    apply_cli_core(&mut config, args, global_data_dir)?;
+    apply_cli_keys(&mut config, args);
+    apply_cli_lifecycle(&mut config, args);
+    apply_cli_http(&mut config, args);
+    config.validate()?;
+    Ok(config)
+}
+
+fn apply_cli_core(
+    config: &mut ServerConfig,
+    args: &ServeArgs,
+    global_data_dir: Option<&Path>,
+) -> Result<()> {
     if let Some(role) = args.role {
         config.role = role;
     }
-    if let Some(listen) = args.listen {
-        config.listen_addr = parse_addr(&listen)?;
+    if let Some(listen_addr) = &args.listen_addr {
+        config.listen_addr = parse_addr(listen_addr)?;
     }
-    if let Some(dir) = global_data_dir {
-        config.data_dir = dir;
+    if let Some(data_dir) = global_data_dir {
+        config.data_dir = data_dir.to_path_buf();
     }
-    if let Some(cell_id) = args.cell_id {
-        config.cell_id = cell_id;
+    if let Some(cell_id) = &args.cell_id {
+        config.cell_id.clone_from(cell_id);
     }
-    if let Some(director_url) = args.director_url {
-        config.director_url = Some(director_url);
+    if let Some(director_url) = &args.director_url {
+        config.director_url = Some(director_url.clone());
     }
-    if let Some(database_url) = args.database_url {
-        config.database_url = Some(database_url);
+    if let Some(advertise_url) = &args.advertise_url {
+        config.advertise_url = Some(advertise_url.clone());
+    }
+    if let Some(internal_url) = &args.internal_url {
+        config.internal_url = Some(internal_url.clone());
+    }
+    if let Some(internal_secret) = &args.internal_secret {
+        config.internal_secret.clone_from(internal_secret);
+    }
+    if let Some(admin_secret) = &args.admin_secret {
+        config.admin_secret = Some(admin_secret.clone());
+    }
+    if let Some(database_url) = &args.database_url {
+        config.database_url = Some(database_url.clone());
     }
     if let Some(value) = args.database_max_connections {
         config.database_max_connections = value;
@@ -486,17 +549,27 @@ fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Res
     if let Some(value) = args.database_acquire_timeout_ms {
         config.database_acquire_timeout_ms = value;
     }
-    if let Some(signing_key_path) = args.signing_key_path {
-        config.signing_key_path = Some(signing_key_path);
+    if let Some(tls_cert_path) = &args.tls_cert_path {
+        config.tls_cert_path = Some(tls_cert_path.clone());
     }
-    if let Some(signing_key_pem) = args.signing_key_pem {
-        config.signing_key_pem = Some(signing_key_pem);
+    if let Some(tls_key_path) = &args.tls_key_path {
+        config.tls_key_path = Some(tls_key_path.clone());
     }
-    if !args.verify_key_path.is_empty() {
-        config.verify_key_paths = args.verify_key_path;
+    Ok(())
+}
+
+fn apply_cli_keys(config: &mut ServerConfig, args: &ServeArgs) {
+    if let Some(path) = &args.signing_key_path {
+        config.signing_key_path = Some(path.clone());
     }
-    if let Some(verify_keys_pem) = args.verify_keys_pem {
-        config.verify_keys_pem = Some(verify_keys_pem);
+    if let Some(pem) = &args.signing_key_pem {
+        config.signing_key_pem = Some(pem.clone());
+    }
+    if !args.verify_key_paths.is_empty() {
+        config.verify_key_paths.clone_from(&args.verify_key_paths);
+    }
+    if let Some(pem) = &args.verify_keys_pem {
+        config.verify_keys_pem = Some(pem.clone());
     }
     if let Some(value) = args.jwks_max_stale_ms {
         config.jwks_max_stale_ms = value;
@@ -507,181 +580,123 @@ fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Res
     if let Some(value) = args.jwks_refresh_interval_ms {
         config.jwks_refresh_interval_ms = value;
     }
-    if let Some(advertise_url) = args.advertise_url {
-        config.advertise_url = Some(advertise_url);
+}
+
+fn apply_cli_lifecycle(config: &mut ServerConfig, args: &ServeArgs) {
+    if let Some(value) = args.lease_ttl_secs {
+        config.lease_ttl_secs = value;
     }
-    if let Some(internal_url) = args.internal_url {
-        config.internal_url = Some(internal_url);
+    if let Some(value) = args.cell_timeout_ms {
+        config.cell_timeout_ms = value;
     }
-    if let Some(internal_secret) = args.internal_secret {
-        config.internal_secret = internal_secret;
+    if let Some(value) = args.heartbeat_interval_ms {
+        config.heartbeat_interval_ms = value;
     }
-    if let Some(admin_secret) = args.admin_secret {
-        config.admin_secret = Some(admin_secret);
+    if let Some(value) = args.max_splices_per_endpoint {
+        config.max_splices_per_endpoint = value;
     }
-    if let Some(lease_ttl) = args.lease_ttl {
-        config.lease_ttl_secs = lease_ttl;
+    if let Some(value) = args.host_timeout_ms {
+        config.host_timeout_ms = value;
     }
-    if let Some(cell_timeout_ms) = args.cell_timeout_ms {
-        config.cell_timeout_ms = cell_timeout_ms;
+    if let Some(value) = args.cell_capacity {
+        config.cell_capacity = value;
     }
-    if let Some(heartbeat_interval_ms) = args.heartbeat_interval_ms {
-        config.heartbeat_interval_ms = heartbeat_interval_ms;
+    if let Some(value) = args.control_idle_timeout_ms {
+        config.control_idle_timeout_ms = value;
     }
-    if let Some(max_splices_per_endpoint) = args.max_splices_per_endpoint {
-        config.max_splices_per_endpoint = max_splices_per_endpoint;
+    if let Some(value) = args.control_heartbeat_interval_ms {
+        config.control_heartbeat_interval_ms = value;
     }
-    if let Some(host_timeout_ms) = args.host_timeout_ms {
-        config.host_timeout_ms = host_timeout_ms;
+    if let Some(value) = args.cell_hello_timeout_ms {
+        config.cell_hello_timeout_ms = value;
     }
-    if let Some(cell_capacity) = args.cell_capacity {
-        config.cell_capacity = cell_capacity;
+    if let Some(value) = args.cell_close_drain_timeout_ms {
+        config.cell_close_drain_timeout_ms = value;
     }
-    if let Some(tls_cert) = args.tls_cert {
-        config.tls_cert_path = Some(tls_cert);
+    if let Some(value) = args.readyz_cache_ttl_ms {
+        config.readyz_cache_ttl_ms = value;
     }
-    if let Some(tls_key) = args.tls_key {
-        config.tls_key_path = Some(tls_key);
-    }
-    if let Some(control_idle_timeout_ms) = args.control_idle_timeout_ms {
-        config.control_idle_timeout_ms = control_idle_timeout_ms;
-    }
-    if let Some(max_request_body_bytes) = args.max_request_body_bytes {
-        config.max_request_body_bytes = max_request_body_bytes;
-    }
-    if let Some(value) = args.rate_limit_global_per_second {
-        config.rate_limit_global_per_second = value;
-    }
-    if let Some(value) = args.rate_limit_global_burst {
-        config.rate_limit_global_burst = value;
-    }
-    if let Some(value) = args.rate_limit_per_ip_per_second {
-        config.rate_limit_per_ip_per_second = value;
-    }
-    if let Some(value) = args.rate_limit_per_ip_burst {
-        config.rate_limit_per_ip_burst = value;
-    }
-    if !args.trusted_proxy.is_empty() {
-        config.trusted_proxies = args.trusted_proxy;
+    if let Some(value) = args.readyz_warn_interval_ms {
+        config.readyz_warn_interval_ms = value;
     }
     if let Some(value) = args.drain_default_deadline_ms {
         config.drain_default_deadline_ms = value;
     }
-    Ok(config)
+    if let Some(value) = args.drain_max_deadline_ms {
+        config.drain_max_deadline_ms = value;
+    }
+    if let Some(value) = args.host_assign_token_ttl_secs {
+        config.host_assign_token_ttl_secs = value;
+    }
+    if let Some(value) = args.revoked_lease_retention_ms {
+        config.revoked_lease_retention_ms = value;
+    }
+    if let Some(value) = args.wal_truncate_interval_ms {
+        config.wal_truncate_interval_ms = value;
+    }
+    if let Some(value) = args.cell_push_max_attempts {
+        config.cell_push_max_attempts = value;
+    }
+    if let Some(value) = args.cell_push_retry_backoff_ms {
+        config.cell_push_retry_backoff_ms = value;
+    }
 }
 
-fn apply_file_config(config: &mut ServerConfig, file: FileConfig) -> Result<()> {
-    if let Some(role) = file.role {
-        config.role = role.parse().map_err(anyhow::Error::msg)?;
+fn apply_cli_http(config: &mut ServerConfig, args: &ServeArgs) {
+    if let Some(value) = args.max_request_body_bytes {
+        config.max_request_body_bytes = value;
     }
-    if let Some(listen) = file.listen {
-        config.listen_addr = parse_addr(&listen)?;
+    if let Some(value) = args.request_timeout_ms {
+        config.request_timeout_ms = value;
     }
-    if let Some(data_dir) = file.data_dir {
-        config.data_dir = data_dir;
+    if let Some(value) = args.rate_limit_enabled {
+        config.rate_limit_enabled = value;
     }
-    if let Some(cell_id) = file.cell_id {
-        config.cell_id = cell_id;
+    if let Some(value) = args.rate_limit_global_per_sec {
+        config.rate_limit_global_per_sec = value;
     }
-    if let Some(director_url) = file.director_url {
-        config.director_url = Some(director_url);
-    }
-    if let Some(database_url) = file.database_url {
-        config.database_url = Some(database_url);
-    }
-    if let Some(value) = file.database_max_connections {
-        config.database_max_connections = value;
-    }
-    if let Some(value) = file.database_acquire_timeout_ms {
-        config.database_acquire_timeout_ms = value;
-    }
-    if let Some(signing_key_path) = file.signing_key_path {
-        config.signing_key_path = Some(signing_key_path);
-    }
-    if let Some(signing_key_pem) = file.signing_key_pem {
-        config.signing_key_pem = Some(signing_key_pem);
-    }
-    if !file.verify_key_path.is_empty() {
-        config.verify_key_paths = file.verify_key_path;
-    }
-    if let Some(verify_keys_pem) = file.verify_keys_pem {
-        config.verify_keys_pem = Some(verify_keys_pem);
-    }
-    if let Some(value) = file.jwks_max_stale_ms {
-        config.jwks_max_stale_ms = value;
-    }
-    if let Some(value) = file.jwks_fetch_retry_after_ms {
-        config.jwks_fetch_retry_after_ms = value;
-    }
-    if let Some(value) = file.jwks_refresh_interval_ms {
-        config.jwks_refresh_interval_ms = value;
-    }
-    if let Some(advertise_url) = file.advertise_url {
-        config.advertise_url = Some(advertise_url);
-    }
-    if let Some(internal_url) = file.internal_url {
-        config.internal_url = Some(internal_url);
-    }
-    if let Some(internal_secret) = file.internal_secret {
-        config.internal_secret = internal_secret;
-    }
-    if let Some(admin_secret) = file.admin_secret {
-        config.admin_secret = Some(admin_secret);
-    }
-    if let Some(lease_ttl_secs) = file.lease_ttl_secs {
-        config.lease_ttl_secs = lease_ttl_secs;
-    }
-    if let Some(cell_timeout_ms) = file.cell_timeout_ms {
-        config.cell_timeout_ms = cell_timeout_ms;
-    }
-    if let Some(heartbeat_interval_ms) = file.heartbeat_interval_ms {
-        config.heartbeat_interval_ms = heartbeat_interval_ms;
-    }
-    if let Some(max_splices_per_endpoint) = file.max_splices_per_endpoint {
-        config.max_splices_per_endpoint = max_splices_per_endpoint;
-    }
-    if let Some(host_timeout_ms) = file.host_timeout_ms {
-        config.host_timeout_ms = host_timeout_ms;
-    }
-    if let Some(cell_capacity) = file.cell_capacity {
-        config.cell_capacity = cell_capacity;
-    }
-    if let Some(tls_cert_path) = file.tls_cert_path {
-        config.tls_cert_path = Some(tls_cert_path);
-    }
-    if let Some(tls_key_path) = file.tls_key_path {
-        config.tls_key_path = Some(tls_key_path);
-    }
-    if let Some(rate_limit_enabled) = file.rate_limit_enabled {
-        config.rate_limit_enabled = rate_limit_enabled;
-    }
-    if let Some(value) = file.rate_limit_global_per_second {
-        config.rate_limit_global_per_second = value;
-    }
-    if let Some(value) = file.rate_limit_global_burst {
+    if let Some(value) = args.rate_limit_global_burst {
         config.rate_limit_global_burst = value;
     }
-    if let Some(value) = file.rate_limit_per_ip_per_second {
-        config.rate_limit_per_ip_per_second = value;
+    if let Some(value) = args.rate_limit_ip_per_sec {
+        config.rate_limit_ip_per_sec = value;
     }
-    if let Some(value) = file.rate_limit_per_ip_burst {
-        config.rate_limit_per_ip_burst = value;
+    if let Some(value) = args.rate_limit_ip_burst {
+        config.rate_limit_ip_burst = value;
     }
-    if !file.trusted_proxies.is_empty() {
-        config.trusted_proxies = file.trusted_proxies;
+    if !args.trusted_proxies.is_empty() {
+        config.trusted_proxies.clone_from(&args.trusted_proxies);
     }
-    if let Some(value) = file.drain_default_deadline_ms {
-        config.drain_default_deadline_ms = value;
+    if let Some(value) = args.shutdown_grace_ms {
+        config.shutdown_grace_ms = value;
     }
-    if let Some(max_request_body_bytes) = file.max_request_body_bytes {
-        config.max_request_body_bytes = max_request_body_bytes;
+    if let Some(value) = args.internal_http_timeout_ms {
+        config.internal_http_timeout_ms = value;
     }
-    if let Some(request_timeout_ms) = file.request_timeout_ms {
-        config.request_timeout_ms = request_timeout_ms;
+    if let Some(value) = args.internal_http_pool_idle_timeout_ms {
+        config.internal_http_pool_idle_timeout_ms = value;
     }
-    if let Some(control_idle_timeout_ms) = file.control_idle_timeout_ms {
-        config.control_idle_timeout_ms = control_idle_timeout_ms;
+    if let Some(value) = args.internal_http_pool_max_idle_per_host {
+        config.internal_http_pool_max_idle_per_host = value;
     }
+}
+
+fn run_config_validate(path: &Path) -> Result<()> {
+    let config = load_config_file_with_env(path)?;
+    config.validate()?;
+    println!(
+        "configuration valid: role={} listen={} file={}",
+        config.role,
+        config.listen_addr,
+        path.display()
+    );
+    Ok(())
+}
+
+fn run_config_example() -> Result<()> {
+    print!("{}", relay_core::config::CONFIG_EXAMPLE_TOML);
+    use std::io::Write as _;
+    std::io::stdout().flush().context("flush config example")?;
     Ok(())
 }
 
@@ -1030,9 +1045,13 @@ async fn main() -> Result<()> {
     let global_data_dir = cli.data_dir.clone();
     match cli.command {
         Command::Serve(args) => {
-            let config = build_server_config(args, global_data_dir)?;
+            let config = build_server_config(&args, global_data_dir.as_deref())?;
             run_serve(config).await
         }
+        Command::Config { command } => match command {
+            ConfigCommand::Validate(args) => run_config_validate(&args.config),
+            ConfigCommand::Example => run_config_example(),
+        },
         Command::Status => {
             run_status(
                 require_director(director)?,

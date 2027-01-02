@@ -230,91 +230,95 @@ For single-node separated deployments SQLite in `--data-dir` is enough. For
 active-active multi-Director HA, see
 [High-availability deployment](#high-availability-deployment-stateless-directors--postgresql).
 
-Useful server flags (all have TOML-file equivalents):
+Unified server configuration is resolved with strict precedence
+`CLI flags > FAST_RELAY_* environment variables > TOML file > defaults`. Every
+operational value is validated before startup opens keys, storage, or sockets;
+invalid values fail with a configuration error instead of being silently
+clamped. The complete commented reference (including defaults and production HA
+recommendations) lives in [`config.example.toml`](config.example.toml):
+
+```sh
+fast-relay config example                  # print the reference TOML template
+fast-relay config validate --config ./config.toml  # same checks as startup
+fast-relay serve --config ./config.toml
+```
+
+Useful server flags (every one has a TOML equivalent and a `FAST_RELAY_*`
+environment override):
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--role combined\|director\|cell` | `combined` | Process role. |
-| `--listen <addr>` | `127.0.0.1:9000` | HTTP/WebSocket listen address (`:0` picks an ephemeral port). |
+| `--listen-addr <addr>` (alias `--listen`) | `127.0.0.1:9000` | HTTP/WebSocket listen address (`:0` picks an ephemeral port). |
 | `--data-dir <dir>` | `.fast-relay` | Local SQLite database (when `--database-url` is unset), host identity, and optional dev signing key (`signing-key.pem`). |
 | `--database-url <url>` | - | `postgres://`/`postgresql://` selects `PostgresStore`; `sqlite://<path>` or unset selects SQLite. PostgreSQL deployments require an explicit signing key before the store is opened. Env: `FAST_RELAY_DATABASE_URL`. |
-| `--database-max-connections <n>` | `32` | PostgreSQL connection-pool size (`4..=256`). Env: `FAST_RELAY_DATABASE_MAX_CONNECTIONS`; TOML: `database_max_connections`. |
-| `--database-acquire-timeout-ms <ms>` | `10000` | PostgreSQL pool acquire timeout. Env: `FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`; TOML: `database_acquire_timeout_ms`. |
+| `--database-max-connections <n>` | `32` | PostgreSQL connection-pool size, validated `4..=256`. Env: `FAST_RELAY_DATABASE_MAX_CONNECTIONS`. |
+| `--database-acquire-timeout-ms <ms>` | `10000` | PostgreSQL pool acquire timeout, validated `1..=600000`. Env: `FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`. |
 | `--signing-key-path <pem>` | `<data-dir>/signing-key.pem` | Shared PKCS#8 PEM ES256 signing key. Env: `FAST_RELAY_SIGNING_KEY_PATH`. |
 | `--signing-key-pem <pem>` | - | Inline PKCS#8 PEM signing key (prefer env). Env: `FAST_RELAY_SIGNING_KEY_PEM`. |
-| `--verify-key-path <pem>` | - | Additional historical verification key PEM path for rotation (repeatable); Env: `FAST_RELAY_VERIFY_KEYS_PEM` for inline PEMs. |
-| `--jwks-max-stale-ms <ms>` | `1800000` | Bounded stale-if-error window for cached remote JWKS keys on Cells. |
-| `--jwks-fetch-retry-after-ms <ms>` | `30000` | Cooldown between failed remote JWKS refresh attempts. |
-| `--jwks-refresh-interval-ms <ms>` | `60000` | Periodic remote JWKS refresh interval; effective refresh threshold is `min(interval, max_stale / 2)`. |
+| `--verify-key-paths <pem>` (alias `--verify-key-path`) | - | Historical verification key PEM paths for rotation (repeatable); inline PEMs via `FAST_RELAY_VERIFY_KEYS_PEM`. |
+| `--jwks-refresh-interval-ms <ms>` | `60000` | Periodic remote JWKS refresh interval; effective refresh threshold is `min(interval, max_stale / 2)`. Env: `FAST_RELAY_JWKS_REFRESH_INTERVAL_MS`. |
+| `--jwks-fetch-retry-after-ms <ms>` | `30000` | Cooldown between failed remote JWKS refresh attempts; must not exceed `jwks_max_stale_ms`. Env: `FAST_RELAY_JWKS_FETCH_RETRY_AFTER_MS`. |
+| `--jwks-max-stale-ms <ms>` | `1800000` | Bounded stale-if-error window for cached remote JWKS keys on Cells. Env: `FAST_RELAY_JWKS_MAX_STALE_MS`. |
 | `--cell-id <id>` | `cell-local` | Cell identifier (cell and combined roles). |
 | `--director-url <url>` | - | Required for the cell role; the Director/LB base URL that Cells heartbeat, fetch JWKS, and verify leases against. |
 | `--advertise-url <ws-url>` | derived from bound address | Dialer-facing Cell WebSocket URL. |
 | `--internal-url <http-url>` | derived from bound address | Director-to-Cell internal HTTP URL. |
 | `--internal-secret <secret>` | random in combined; required for director/cell | Shared secret for internal Director <-> Cell calls. |
 | `--admin-secret <secret>` | - | Optional header-based admin secret. |
-| `--lease-ttl <secs>` | `30` | Lease token TTL. |
-| `--cell-timeout-ms <ms>` | `5000` | Director marks a Cell unhealthy after this heartbeat gap. |
+| `--lease-ttl-secs <secs>` (alias `--lease-ttl`) | `30` | Lease token TTL, validated `1..=604800`. Env: `FAST_RELAY_LEASE_TTL_SECS`. |
+| `--cell-timeout-ms <ms>` | `5000` | Director marks a Cell unhealthy after this heartbeat gap; must exceed `heartbeat_interval_ms`. |
 | `--heartbeat-interval-ms <ms>` | `500` | Cell heartbeat cadence. |
-| `--max-splices-per-endpoint <n>` | `4` | Concurrent inbound splice quota per endpoint per Cell. With `mux_v1`, one splice carries many logical streams, so a quota of `1` is often enough. |
+| `--max-splices-per-endpoint <n>` | `4` | Concurrent inbound splice quota per endpoint per Cell; must not exceed `cell_capacity`. With `mux_v1`, one splice carries many logical streams, so a quota of `1` is often enough. |
 | `--host-timeout-ms <ms>` | `5000` | How long the Cell waits for the host to join an `OpenSplice`. |
 | `--cell-capacity <n>` | `1024` | Hard cap on concurrent splices per Cell (also advertised). |
-| `--tls-cert <pem>` | - | PEM certificate chain path; enables native HTTPS + WSS when paired with `--tls-key`. |
-| `--tls-key <pem>` | - | PEM private key path; required together with `--tls-cert`. |
+| `--tls-cert-path <pem>` (alias `--tls-cert`) | - | PEM certificate chain path; enables native HTTPS + WSS when paired with `--tls-key-path`. |
+| `--tls-key-path <pem>` (alias `--tls-key`) | - | PEM private key path; required together with `--tls-cert-path`. |
 | `--control-idle-timeout-ms <ms>` | `75000` | Close idle host Control connections (Ping every half interval, close code `1000 control_idle_timeout`). |
+| `--control-heartbeat-interval-ms <ms>` | `10000` | Heartbeat interval advertised to hosts in `HelloAck`. |
+| `--cell-hello-timeout-ms <ms>` | `5000` | Timeout for the first Control WebSocket frame (`Hello`) after upgrade. |
+| `--cell-close-drain-timeout-ms <ms>` | `200` | Bounded peer-frame drain timeout after sending a splice close frame. |
+| `--readyz-cache-ttl-ms <ms>` | `500` | Shared `/readyz` store-probe cache TTL. Env: `FAST_RELAY_READYZ_CACHE_TTL_MS`. |
+| `--readyz-warn-interval-ms <ms>` | `5000` | Minimum interval between repeated readiness failure warnings. |
 | `--max-request-body-bytes <n>` | `1048576` | Maximum HTTP request body size; larger bodies are rejected with `413`. |
-| `--rate-limit-global-per-second <n>` | `10000` | Global pre-auth request rate across all clients. |
+| `--request-timeout-ms <ms>` | `30000` | Per-request HTTP timeout. Env: `FAST_RELAY_REQUEST_TIMEOUT_MS`. |
+| `--rate-limit-enabled [true\|false]` | `true` | Enable/disable pre-auth rate limiting. |
+| `--rate-limit-global-per-sec <n>` (alias `--rate-limit-global-per-second`) | `10000` | Global pre-auth request rate across all clients. |
 | `--rate-limit-global-burst <n>` | `20000` | Global token bucket burst capacity. |
-| `--rate-limit-per-ip-per-second <n>` | `500` | Per-client-IP pre-auth request rate. |
-| `--rate-limit-per-ip-burst <n>` | `1000` | Per-client-IP token bucket burst capacity. |
-| `--trusted-proxy <ip\|cidr>` | - | Repeatable/comma-separated proxy hops trusted for `X-Forwarded-For` client-IP resolution (IPv4/IPv6/CIDR). Env: `FAST_RELAY_TRUSTED_PROXIES`; TOML: `trusted_proxies` (`trusted_proxy` alias). |
-| `--drain-default-deadline-ms <ms>` | `30000` | Default grace period before a drain force-closes remaining splices when `deadline_ms` is omitted; `0` forces immediately and values are capped at 24 hours. Env: `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`; TOML: `drain_default_deadline_ms`. |
-| `--config <file.toml>` | - | Load defaults from TOML; explicit CLI flags override file values. |
+| `--rate-limit-ip-per-sec <n>` (aliases `--rate-limit-per-ip-per-second`, `--rate-limit-per-ip-per-sec`) | `500` | Per-client-IP pre-auth request rate. |
+| `--rate-limit-ip-burst <n>` (alias `--rate-limit-per-ip-burst`) | `1000` | Per-client-IP token bucket burst capacity. |
+| `--trusted-proxies <ip\|cidr>` (alias `--trusted-proxy`) | - | Repeatable/comma-separated proxy hops trusted for `X-Forwarded-For` client-IP resolution (IPv4/IPv6/CIDR). Env: `FAST_RELAY_TRUSTED_PROXIES`; TOML: `trusted_proxies` (`trusted_proxy` alias). |
+| `--drain-default-deadline-ms <ms>` | `30000` | Default grace period before a drain force-closes remaining splices when `deadline_ms` is omitted; `0` forces immediately and must not exceed `drain_max_deadline_ms`. |
+| `--drain-max-deadline-ms <ms>` | `86400000` | Upper bound for requested drain deadlines (maximum 7 days). |
+| `--host-assign-token-ttl-secs <secs>` | `3600` | TTL of `/v1/assign` host-control tokens. |
+| `--revoked-lease-retention-ms <ms>` | `60000` | Retention window for revoked/expired lease rows during cleanup. |
+| `--wal-truncate-interval-ms <ms>` | `30000` | Interval between WAL truncation checkpoints. |
+| `--cell-push-max-attempts <n>` | `3` | Maximum attempts for Director-to-Cell revoke/drain pushes. |
+| `--cell-push-retry-backoff-ms <ms>` | `50` | Base backoff between Director-to-Cell push attempts. |
+| `--shutdown-grace-ms <ms>` | `5000` | Grace period for background tasks during graceful shutdown. |
+| `--internal-http-timeout-ms <ms>` | `5000` | Timeout for internal HTTP clients (Director/Cell/JWKS). |
+| `--internal-http-pool-idle-timeout-ms <ms>` | `15000` | Idle timeout for pooled internal HTTP connections. |
+| `--internal-http-pool-max-idle-per-host <n>` | `32` | Maximum idle internal HTTP connections per host. |
+| `--config <file.toml>` | - | Load TOML configuration; environment variables override the file and explicit CLI flags override both. |
 
-Example TOML config:
-
-```toml
-role = "combined"
-listen = "127.0.0.1:9000"
-data_dir = ".fast-relay"
-cell_id = "cell-local"
-lease_ttl_secs = 30
-cell_timeout_ms = 5000
-heartbeat_interval_ms = 500
-max_splices_per_endpoint = 4
-cell_capacity = 1024
-host_timeout_ms = 5000
-drain_default_deadline_ms = 30000
-rate_limit_enabled = true
-rate_limit_global_per_second = 10000
-rate_limit_global_burst = 20000
-rate_limit_per_ip_per_second = 500
-rate_limit_per_ip_burst = 1000
-# trusted_proxies = ["10.0.0.0/8", "192.168.0.0/16"]
-max_request_body_bytes = 1048576
-request_timeout_ms = 30000
-control_idle_timeout_ms = 75000
-# database_url = "postgres://relay:change-me@db:5432/fast_relay"
-# database_max_connections = 32
-# database_acquire_timeout_ms = 10000
-# signing_key_path = "/etc/fast-relay/signing-key.pem"
-# verify_key_path = ["/etc/fast-relay/previous-signing-key.pem"]
-# jwks_max_stale_ms = 1800000
-# jwks_fetch_retry_after_ms = 30000
-# jwks_refresh_interval_ms = 60000
-# tls_cert_path = "cert.pem"
-# tls_key_path = "key.pem"
-```
-
-Environment variables: `FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`,
-`FAST_RELAY_DATA_DIR`, `FAST_RELAY_LOG_FORMAT` (`text` or `json`),
-`FAST_RELAY_INTERNAL_SECRET`, `FAST_RELAY_ADMIN_SECRET`,
-`FAST_RELAY_TLS_CERT`, `FAST_RELAY_TLS_KEY`, `FAST_RELAY_IDENTITY_KEY`,
-`FAST_RELAY_CA_CERT`, `FAST_RELAY_HOST_PUBKEY`,
-`FAST_RELAY_HOST_TOKEN`, `FAST_RELAY_CLIENT_TOKEN`, `FAST_RELAY_DATABASE_URL`,
+Every server config field has a corresponding `FAST_RELAY_<UPPER_SNAKE_CASE>`
+environment variable (for example `FAST_RELAY_DATABASE_URL`,
 `FAST_RELAY_DATABASE_MAX_CONNECTIONS`, `FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`,
-`FAST_RELAY_TRUSTED_PROXIES`, `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`,
-`FAST_RELAY_SIGNING_KEY_PATH`, `FAST_RELAY_SIGNING_KEY_PEM`,
-`FAST_RELAY_VERIFY_KEYS_PEM`, `RUST_LOG`.
+`FAST_RELAY_RATE_LIMIT_GLOBAL_PER_SEC`, `FAST_RELAY_RATE_LIMIT_IP_PER_SEC`,
+`FAST_RELAY_RATE_LIMIT_IP_BURST`, `FAST_RELAY_TRUSTED_PROXIES`,
+`FAST_RELAY_READYZ_CACHE_TTL_MS`, `FAST_RELAY_HEARTBEAT_INTERVAL_MS`,
+`FAST_RELAY_CELL_TIMEOUT_MS`, `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`,
+`FAST_RELAY_DRAIN_MAX_DEADLINE_MS`, `FAST_RELAY_SIGNING_KEY_PATH`,
+`FAST_RELAY_SIGNING_KEY_PEM`, `FAST_RELAY_VERIFY_KEY_PATHS`,
+`FAST_RELAY_VERIFY_KEYS_PEM`, `FAST_RELAY_JWKS_REFRESH_INTERVAL_MS`,
+`FAST_RELAY_JWKS_FETCH_RETRY_AFTER_MS`, `FAST_RELAY_JWKS_MAX_STALE_MS`,
+`FAST_RELAY_LEASE_TTL_SECS`, `FAST_RELAY_CELL_CAPACITY`,
+`FAST_RELAY_MAX_SPLICES_PER_ENDPOINT`). CLI-only/tooling variables remain
+`FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`, `FAST_RELAY_DATA_DIR`,
+`FAST_RELAY_LOG_FORMAT` (`text` or `json`), `FAST_RELAY_IDENTITY_KEY`,
+`FAST_RELAY_CA_CERT`, `FAST_RELAY_HOST_PUBKEY`, `FAST_RELAY_HOST_TOKEN`,
+`FAST_RELAY_CLIENT_TOKEN`, and `RUST_LOG`. See
+[`config.example.toml`](config.example.toml) for the complete commented list.
 
 ## High-availability deployment (stateless Directors + PostgreSQL)
 
@@ -405,8 +409,9 @@ Key behaviors:
   retries; a failed push never loses the authoritative state. When
   `deadline_ms` is omitted, `--drain-default-deadline-ms`/
   `drain_default_deadline_ms` (default `30000`, env
-  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`) applies; values are capped at 24 hours
-  and `0` forces an immediate close. Heartbeats report `cell_incarnation`,
+  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`) applies and requested deadlines are
+  capped at configurable `drain_max_deadline_ms` (default 24 hours, maximum 7
+  days); `0` forces an immediate close. Heartbeats report `cell_incarnation`,
   `ready`, load, and `active_lease_ids`; the ack returns the authoritative
   `draining` and `drain_deadline_ms`, which Cells apply idempotently and use to
   self-heal a persisted deadline after restart or missed push (administrator
@@ -420,7 +425,8 @@ Key behaviors:
   `DrainResponse.active_splices`/`active_leases`/`stale_leases` (with
   `active_lease_ids` in heartbeat requests).
 - **Readiness**: `GET /readyz` is public like `/healthz`. Director/Combined
-  probes `store.ping()` through a short shared TTL cache (~500 ms) with
+  probes `store.ping()` through a shared TTL cache (`readyz_cache_ttl_ms`,
+  default 500 ms) with
   singleflight so positive and negative results are shared and hostile probes
   cannot amplify DB pool usage; failures return `503 dependency_unavailable`.
   Probe-failure warnings are throttled. Cell returns `503 cell_draining` while
@@ -468,7 +474,9 @@ fast-relay expose --endpoint echo@dev --target 127.0.0.1:8080 \
 
 | Command | Description |
 | --- | --- |
-| `fast-relay serve [--config file.toml]` | Start a `combined`, `director` or `cell` server; Ctrl-C shuts down gracefully. |
+| `fast-relay serve [--config file.toml]` | Start a `combined`, `director` or `cell` server using CLI > env > TOML > default config precedence; Ctrl-C shuts down gracefully. |
+| `fast-relay config validate --config <file.toml>` | Load a TOML config (with `FAST_RELAY_*` env overlays) and run the same startup validation without binding sockets. |
+| `fast-relay config example` | Print the complete reference configuration template (`config.example.toml`). |
 | `fast-relay status` | `GET /v1/admin/status`; prints JSON (cells, routes, active leases, revocation counters). |
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | Revoke leases and kick in-flight splices in real time. |
 | `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | Mark a Cell draining (persisted first, then best-effort Cell push); the deadline (or configured default grace, `0` for immediate) closes remaining splices. |
@@ -721,7 +729,8 @@ Read this before exposing anything sensitive.
   new splice on that Cell fails the Director lease check for revoked leases once
   connectivity returns. Drain stops new splices immediately; remaining splices
   are closed after the effective deadline (`deadline_ms`, or the configured
-  `--drain-default-deadline-ms`, default 30 s, capped at 24 h, `0` immediate).
+  `--drain-default-deadline-ms`, default 30 s, capped at `drain_max_deadline_ms`,
+  default 24 h and maximum 7 days, `0` immediate).
   The absolute deadline is persisted in the store and re-applied from
   heartbeat acks; `undrain` cancels the pending Cell timer so later splices
   survive, and a repeated drain replaces the old timer so only the latest

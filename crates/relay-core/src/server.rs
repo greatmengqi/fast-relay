@@ -1,7 +1,6 @@
 //! Server startup, role wiring and graceful shutdown.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,8 +38,6 @@ use crate::rate_limit::{RateLimitState, rate_limit_middleware};
 use crate::tls::{ClientAddr, RelayListener, init_crypto_provider, load_tls_acceptor};
 use crate::ui::ui_routes;
 
-const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
 /// A running server process context with handles for tests and graceful shutdown.
 pub struct RunningServer {
     /// Role this server was started with.
@@ -56,6 +53,7 @@ pub struct RunningServer {
     cell: Option<Arc<CellState>>,
     shutdown: Option<CancellationToken>,
     tracker: TaskTracker,
+    shutdown_grace: Duration,
 }
 
 impl RunningServer {
@@ -89,7 +87,7 @@ impl RunningServer {
             token.cancel();
         }
         self.tracker.close();
-        if tokio::time::timeout(SERVER_SHUTDOWN_GRACE, self.tracker.wait())
+        if tokio::time::timeout(self.shutdown_grace, self.tracker.wait())
             .await
             .is_err()
         {
@@ -119,12 +117,14 @@ fn base_host(addr: SocketAddr) -> String {
     }
 }
 
-fn build_http_client(trust_cert_path: Option<&Path>) -> Result<reqwest::Client, CoreError> {
+fn build_http_client(config: &ServerConfig) -> Result<reqwest::Client, CoreError> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .pool_max_idle_per_host(32)
-        .pool_idle_timeout(Duration::from_secs(15));
-    if let Some(path) = trust_cert_path {
+        .timeout(Duration::from_millis(config.internal_http_timeout_ms))
+        .pool_max_idle_per_host(config.internal_http_pool_max_idle_per_host)
+        .pool_idle_timeout(Duration::from_millis(
+            config.internal_http_pool_idle_timeout_ms,
+        ));
+    if let Some(path) = config.tls_cert_path.as_deref() {
         let pem = std::fs::read(path).map_err(|err| {
             CoreError::Config(format!(
                 "failed to read TLS certificate {} for internal HTTP trust: {err}",
@@ -203,7 +203,7 @@ fn with_http_layers(
     metrics: Arc<Metrics>,
 ) -> Result<Router, CoreError> {
     let rate_state = Arc::new(RateLimitState::try_new(config, metrics)?);
-    let timeout = Duration::from_millis(config.request_timeout_ms.max(1));
+    let timeout = Duration::from_millis(config.request_timeout_ms);
     Ok(router
         .layer(DefaultBodyLimit::disable())
         .layer(from_fn(stamp_response_path))
@@ -241,18 +241,11 @@ fn spawn_serve(
 }
 
 fn effective_database_url(config: &ServerConfig) -> Option<String> {
-    let env_url = std::env::var("FAST_RELAY_DATABASE_URL").ok();
     config
         .database_url
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .or_else(|| {
-            env_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
         .map(str::to_owned)
 }
 
@@ -297,37 +290,26 @@ async fn open_store(config: &ServerConfig) -> Result<Arc<dyn RelayStore>, CoreEr
 }
 
 fn load_authority(config: &ServerConfig) -> Result<Arc<TokenAuthority>, CoreError> {
-    let env_signing_pem = std::env::var("FAST_RELAY_SIGNING_KEY_PEM").ok();
-    let env_signing_path = std::env::var("FAST_RELAY_SIGNING_KEY_PATH").ok();
-    let env_verify = std::env::var("FAST_RELAY_VERIFY_KEYS_PEM").ok();
     let signing_pem = config
         .signing_key_pem
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            env_signing_pem
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-        });
-    let env_path = env_signing_path
+        .filter(|value| !value.trim().is_empty());
+    let signing_path = config
+        .signing_key_path
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let signing_path = config.signing_key_path.clone().or(env_path);
+        .filter(|path| !path.as_os_str().is_empty());
     let uses_postgres = effective_database_url(config).is_some_and(|url| is_postgres_url(&url));
     if uses_postgres && signing_pem.is_none() && signing_path.is_none() {
         return Err(CoreError::Config(
             "postgresql store requires an explicit signing key via signing_key_path or signing_key_pem (FAST_RELAY_SIGNING_KEY_PATH / FAST_RELAY_SIGNING_KEY_PEM)".into(),
         ));
     }
-    let verify_pem = config.verify_keys_pem.as_deref().or(env_verify.as_deref());
     let authority = TokenAuthority::load_configured(
         &config.data_dir,
-        signing_path.as_deref(),
+        signing_path,
         signing_pem,
         &config.verify_key_paths,
-        verify_pem,
+        config.verify_keys_pem.as_deref(),
     )?;
     Ok(Arc::new(authority))
 }
@@ -350,6 +332,7 @@ async fn combined_ready(
 /// # Errors
 /// Returns [`CoreError`] when configuration, key material, storage or binding fails.
 pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreError> {
+    config.validate()?;
     init_crypto_provider();
     let tls = tls_acceptor(&config)?;
     let authority = load_authority(&config)?;
@@ -380,19 +363,13 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
 
     let metrics = Arc::new(Metrics::default());
     let observer = Arc::new(TrafficObserver::default());
-    let http = build_http_client(config.tls_cert_path.as_deref())?;
+    let http = build_http_client(&config)?;
     let cancel = CancellationToken::new();
     let tracker = TaskTracker::new();
 
     let director = Arc::new(DirectorState {
-        config: DirectorConfig {
-            role_label: Role::Combined.as_str().to_owned(),
-            internal_secret: internal_secret.clone(),
-            admin_secret: config.admin_secret.clone(),
-            cell_timeout_ms: config.cell_timeout_ms,
-            lease_ttl_secs: config.lease_ttl_secs,
-            drain_default_deadline_ms: config.drain_default_deadline_ms,
-        },
+        config: DirectorConfig::from_server_config(&config)
+            .with_internal_secret(internal_secret.clone()),
         store: store.clone(),
         authority: authority.clone(),
         metrics: metrics.clone(),
@@ -400,20 +377,13 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
         ready_cache: tokio::sync::Mutex::new(ReadyState::default()),
     });
     let cell = build_cell_state(
-        CellConfig {
-            role_label: Role::Combined.as_str().to_owned(),
-            cell_id: cell_id.clone(),
-            advertise_url: advertise_url.clone(),
-            internal_url: internal_url.clone(),
-            internal_secret: internal_secret.clone(),
-            capacity: config.cell_capacity,
-            max_splices_per_endpoint: config.max_splices_per_endpoint,
-            host_timeout_ms: config.host_timeout_ms,
-            heartbeat_interval_ms: config.heartbeat_interval_ms,
-            director_url: http_url.clone(),
-            control_idle_timeout_ms: config.control_idle_timeout_ms,
-            drain_default_deadline_ms: config.drain_default_deadline_ms,
-        },
+        CellConfig::from_server_config(&config)
+            .with_identity(cell_id.clone(), internal_secret.clone())
+            .with_resolved_urls(
+                advertise_url.clone(),
+                internal_url.clone(),
+                http_url.clone(),
+            ),
         TokenVerifier::Local(authority.clone()),
         Some(store.clone()),
         metrics.clone(),
@@ -482,6 +452,7 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
         cell: Some(cell),
         shutdown: Some(cancel),
         tracker,
+        shutdown_grace: Duration::from_millis(config.shutdown_grace_ms),
     })
 }
 
@@ -490,6 +461,7 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
 /// # Errors
 /// Returns [`CoreError`] when configuration, key material, storage or binding fails.
 pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreError> {
+    config.validate()?;
     init_crypto_provider();
     if config.internal_secret.trim().is_empty() {
         return Err(CoreError::Config(
@@ -503,19 +475,12 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
     let addr = listener.local_addr()?;
     let (http_url, ws_url) = scheme_urls(addr, tls.is_some());
     let metrics = Arc::new(Metrics::default());
-    let http = build_http_client(config.tls_cert_path.as_deref())?;
+    let http = build_http_client(&config)?;
     let cancel = CancellationToken::new();
     let tracker = TaskTracker::new();
 
     let director = Arc::new(DirectorState {
-        config: DirectorConfig {
-            role_label: Role::Director.as_str().to_owned(),
-            internal_secret: config.internal_secret.clone(),
-            admin_secret: config.admin_secret.clone(),
-            cell_timeout_ms: config.cell_timeout_ms,
-            lease_ttl_secs: config.lease_ttl_secs,
-            drain_default_deadline_ms: config.drain_default_deadline_ms,
-        },
+        config: DirectorConfig::from_server_config(&config),
         store,
         authority: authority.clone(),
         metrics: metrics.clone(),
@@ -545,6 +510,7 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
         cell: None,
         shutdown: Some(cancel),
         tracker,
+        shutdown_grace: Duration::from_millis(config.shutdown_grace_ms),
     })
 }
 
@@ -553,6 +519,7 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
 /// # Errors
 /// Returns [`CoreError`] when configuration, storage or binding fails.
 pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError> {
+    config.validate()?;
     init_crypto_provider();
     let director_url = config
         .director_url
@@ -563,12 +530,6 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
             "cell role requires a non-empty internal_secret".into(),
         ));
     }
-    let cell_id = if config.cell_id.trim().is_empty() {
-        return Err(CoreError::Config("cell role requires cell_id".into()));
-    } else {
-        config.cell_id.clone()
-    };
-    validate_cell_id(&cell_id)?;
     let tls = tls_acceptor(&config)?;
     let listener = TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
@@ -583,7 +544,7 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
         .unwrap_or_else(|| http_url.clone());
     let metrics = Arc::new(Metrics::default());
     let observer = Arc::new(TrafficObserver::default());
-    let http = build_http_client(config.tls_cert_path.as_deref())?;
+    let http = build_http_client(&config)?;
     let cancel = CancellationToken::new();
     let tracker = TaskTracker::new();
     let jwks = Arc::new(
@@ -597,20 +558,11 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
     let verifier = TokenVerifier::Jwks(jwks);
 
     let cell = build_cell_state(
-        CellConfig {
-            role_label: Role::Cell.as_str().to_owned(),
-            cell_id,
+        CellConfig::from_server_config(&config).with_resolved_urls(
             advertise_url,
             internal_url,
-            internal_secret: config.internal_secret.clone(),
-            capacity: config.cell_capacity,
-            max_splices_per_endpoint: config.max_splices_per_endpoint,
-            host_timeout_ms: config.host_timeout_ms,
-            heartbeat_interval_ms: config.heartbeat_interval_ms,
             director_url,
-            control_idle_timeout_ms: config.control_idle_timeout_ms,
-            drain_default_deadline_ms: config.drain_default_deadline_ms,
-        },
+        ),
         verifier,
         None,
         metrics.clone(),
@@ -641,6 +593,7 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
         cell: Some(cell),
         shutdown: Some(cancel),
         tracker,
+        shutdown_grace: Duration::from_millis(config.shutdown_grace_ms),
     })
 }
 

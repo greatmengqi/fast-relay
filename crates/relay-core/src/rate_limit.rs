@@ -120,6 +120,28 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Parses and validates configured reverse proxy IPs/CIDRs.
+///
+/// # Errors
+/// Returns [`CoreError::Config`] when any configured proxy entry is invalid.
+fn parse_trusted_proxies(configured: &[String]) -> Result<Vec<TrustedProxy>, CoreError> {
+    let mut trusted_proxies = Vec::with_capacity(configured.len());
+    for raw in configured {
+        let parsed = TrustedProxy::parse(raw)
+            .map_err(|err| CoreError::Config(format!("invalid trusted proxy {raw:?}: {err}")))?;
+        trusted_proxies.push(parsed);
+    }
+    Ok(trusted_proxies)
+}
+
+/// Validates configured reverse proxy IPs/CIDRs without retaining parsed values.
+///
+/// # Errors
+/// Returns [`CoreError::Config`] when any configured proxy entry is invalid.
+pub(crate) fn validate_trusted_proxies(configured: &[String]) -> Result<(), CoreError> {
+    parse_trusted_proxies(configured).map(|_| ())
+}
+
 /// Shared rate limiters attached to the Axum router.
 #[derive(Debug)]
 pub(crate) struct RateLimitState {
@@ -132,21 +154,17 @@ pub(crate) struct RateLimitState {
 
 impl RateLimitState {
     pub(crate) fn try_new(config: &ServerConfig, metrics: Arc<Metrics>) -> Result<Self, CoreError> {
-        let mut trusted_proxies = Vec::with_capacity(config.trusted_proxies.len());
-        for raw in &config.trusted_proxies {
-            let parsed = TrustedProxy::parse(raw).map_err(|err| {
-                CoreError::Config(format!("invalid trusted proxy {raw:?}: {err}"))
-            })?;
-            trusted_proxies.push(parsed);
-        }
+        let trusted_proxies = parse_trusted_proxies(&config.trusted_proxies)?;
         let global = governor_quota(
-            config.rate_limit_global_per_second,
+            "rate_limit_global_per_sec",
+            config.rate_limit_global_per_sec,
             config.rate_limit_global_burst,
-        );
+        )?;
         let per_ip = governor_quota(
-            config.rate_limit_per_ip_per_second,
-            config.rate_limit_per_ip_burst,
-        );
+            "rate_limit_ip_per_sec",
+            config.rate_limit_ip_per_sec,
+            config.rate_limit_ip_burst,
+        )?;
         Ok(Self {
             enabled: config.rate_limit_enabled,
             global: DefaultDirectRateLimiter::direct(global),
@@ -157,13 +175,15 @@ impl RateLimitState {
     }
 }
 
-fn nonzero(value: u32) -> NonZeroU32 {
-    NonZeroU32::new(value.max(1)).unwrap_or(NonZeroU32::MIN)
+fn nonzero(field: &str, value: u32) -> Result<NonZeroU32, CoreError> {
+    NonZeroU32::new(value)
+        .ok_or_else(|| CoreError::Config(format!("{field} must be greater than 0")))
 }
 
-fn governor_quota(per_second: u32, burst: u32) -> Quota {
-    let rate = nonzero(per_second);
-    Quota::per_second(rate).allow_burst(nonzero(burst))
+fn governor_quota(rate_field: &str, per_second: u32, burst: u32) -> Result<Quota, CoreError> {
+    let rate = nonzero(rate_field, per_second)?;
+    let burst = nonzero("rate limit burst", burst)?;
+    Ok(Quota::per_second(rate).allow_burst(burst))
 }
 
 fn client_ip(request: &axum::extract::Request, trusted: &[TrustedProxy]) -> IpAddr {

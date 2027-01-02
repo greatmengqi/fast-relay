@@ -44,20 +44,64 @@ pub struct DirectorConfig {
     pub lease_ttl_secs: u64,
     /// Default drain grace deadline in milliseconds when a request omits one.
     pub drain_default_deadline_ms: u64,
+    /// Maximum drain grace deadline in milliseconds.
+    pub drain_max_deadline_ms: u64,
+    /// Shared readiness cache TTL in milliseconds.
+    pub readyz_cache_ttl_ms: u64,
+    /// Minimum interval between readiness failure warning logs.
+    pub readyz_warn_interval_ms: u64,
+    /// TTL in seconds of host assignment tokens.
+    pub host_assign_token_ttl_secs: u64,
+    /// Retention window for revoked/expired leases during cleanup.
+    pub revoked_lease_retention_ms: u64,
+    /// Interval between WAL truncation checkpoints.
+    pub wal_truncate_interval_ms: u64,
+    /// Maximum attempts for Director-to-Cell control pushes.
+    pub cell_push_max_attempts: u32,
+    /// Base backoff between Director-to-Cell push attempts.
+    pub cell_push_retry_backoff_ms: u64,
 }
 
-/// Upper bound for any drain grace deadline (24 hours).
-pub(crate) const MAX_DRAIN_DEADLINE_MS: u64 = 24 * 60 * 60 * 1000;
+impl DirectorConfig {
+    /// Builds the Director configuration from the unified server config.
+    #[must_use]
+    pub fn from_server_config(config: &crate::config::ServerConfig) -> Self {
+        Self {
+            role_label: config.role.as_str().to_owned(),
+            internal_secret: config.internal_secret.clone(),
+            admin_secret: config.admin_secret.clone(),
+            cell_timeout_ms: config.cell_timeout_ms,
+            lease_ttl_secs: config.lease_ttl_secs,
+            drain_default_deadline_ms: config.drain_default_deadline_ms,
+            drain_max_deadline_ms: config.drain_max_deadline_ms,
+            readyz_cache_ttl_ms: config.readyz_cache_ttl_ms,
+            readyz_warn_interval_ms: config.readyz_warn_interval_ms,
+            host_assign_token_ttl_secs: config.host_assign_token_ttl_secs,
+            revoked_lease_retention_ms: config.revoked_lease_retention_ms,
+            wal_truncate_interval_ms: config.wal_truncate_interval_ms,
+            cell_push_max_attempts: config.cell_push_max_attempts,
+            cell_push_retry_backoff_ms: config.cell_push_retry_backoff_ms,
+        }
+    }
+
+    /// Overrides the internal secret after role-specific fallback generation.
+    #[must_use]
+    pub fn with_internal_secret(mut self, internal_secret: String) -> Self {
+        self.internal_secret = internal_secret;
+        self
+    }
+}
 
 /// Resolves an optional requested drain deadline against the configured default
-/// and clamps the result to [`MAX_DRAIN_DEADLINE_MS`].
+/// and clamps the result to the configured maximum.
 #[must_use]
-pub(crate) fn effective_drain_deadline_ms(requested: Option<u64>, default_ms: u64) -> u64 {
-    requested.unwrap_or(default_ms).min(MAX_DRAIN_DEADLINE_MS)
+pub(crate) fn effective_drain_deadline_ms(
+    requested: Option<u64>,
+    default_ms: u64,
+    max_ms: u64,
+) -> u64 {
+    requested.unwrap_or(default_ms).min(max_ms)
 }
-
-const READY_CACHE_TTL: Duration = Duration::from_millis(500);
-const READY_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct ReadyState {
@@ -97,8 +141,9 @@ impl DirectorState {
     pub async fn check_ready(&self) -> Result<(), String> {
         let mut guard = self.ready_cache.lock().await;
         let now = Instant::now();
+        let cache_ttl = Duration::from_millis(self.config.readyz_cache_ttl_ms);
         if let Some(checked_at) = guard.checked_at
-            && now.duration_since(checked_at) < READY_CACHE_TTL
+            && now.duration_since(checked_at) < cache_ttl
         {
             return if guard.ready {
                 Ok(())
@@ -120,9 +165,10 @@ impl DirectorState {
             Err(err) => {
                 guard.ready = false;
                 guard.last_error = Some(err.clone());
+                let warn_interval = Duration::from_millis(self.config.readyz_warn_interval_ms);
                 let should_warn = guard
                     .last_warn
-                    .is_none_or(|last| now.duration_since(last) >= READY_WARN_INTERVAL);
+                    .is_none_or(|last| now.duration_since(last) >= warn_interval);
                 if should_warn {
                     guard.last_warn = Some(now);
                     tracing::warn!(error = %err, "readiness probe failed");
@@ -186,7 +232,7 @@ impl DirectorState {
         R: DeserializeOwned,
     {
         let url = format!("{}{}", cell.internal_url.trim_end_matches('/'), path);
-        let attempts = 3_u32;
+        let attempts = self.config.cell_push_max_attempts;
         let mut last_error = String::from("no push attempt made");
         for attempt in 1..=attempts {
             let result = async {
@@ -216,7 +262,11 @@ impl DirectorState {
                         "cell push failed"
                     );
                     if attempt < attempts {
-                        tokio::time::sleep(Duration::from_millis(u64::from(attempt) * 50)).await;
+                        let base = self.config.cell_push_retry_backoff_ms;
+                        tokio::time::sleep(Duration::from_millis(
+                            base.saturating_mul(u64::from(attempt)),
+                        ))
+                        .await;
                     }
                 }
             }
@@ -467,7 +517,7 @@ async fn resolve(
     }))
 }
 
-const HOST_ASSIGN_TOKEN_TTL_SECS: u64 = 3_600;
+// Host assignment tokens use the configured host_assign_token_ttl_secs value.
 
 async fn assign(
     State(state): State<Arc<DirectorState>>,
@@ -485,7 +535,7 @@ async fn assign(
     let healthy_after = state.healthy_after(now);
     let lease_id = random_id("lease");
     let now_secs = now / 1000;
-    let exp_secs = now_secs.saturating_add(HOST_ASSIGN_TOKEN_TTL_SECS);
+    let exp_secs = now_secs.saturating_add(state.config.host_assign_token_ttl_secs);
     let expires_at_unix_ms = exp_secs.saturating_mul(1000);
     let resolution = {
         let mut retried = false;
@@ -795,8 +845,11 @@ async fn admin_drain(
             format!("cell {cell_id} is unknown"),
         ));
     }
-    let effective =
-        effective_drain_deadline_ms(request.deadline_ms, state.config.drain_default_deadline_ms);
+    let effective = effective_drain_deadline_ms(
+        request.deadline_ms,
+        state.config.drain_default_deadline_ms,
+        state.config.drain_max_deadline_ms,
+    );
     let deadline_at = now.saturating_add(effective);
     let Some(cell) = state
         .store
@@ -923,15 +976,13 @@ async fn internal_verify_lease(
     Ok(Json(LeaseVerifyResponse { valid, reason }))
 }
 
-const REVOKED_LEASE_RETENTION_MS: u64 = 60_000;
-const WAL_TRUNCATE_INTERVAL: Duration = Duration::from_secs(30);
-
 /// Background reaper that removes stale Cells and prunes expired lease and WAL state.
 pub async fn director_reaper_loop(
     state: Arc<DirectorState>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let interval = Duration::from_millis((state.config.cell_timeout_ms / 3).max(50));
+    let interval = Duration::from_millis(state.config.cell_timeout_ms / 3);
+    let wal_truncate_interval = Duration::from_millis(state.config.wal_truncate_interval_ms);
     let mut last_wal_truncate = Instant::now();
     loop {
         if shutdown.is_cancelled() {
@@ -948,7 +999,7 @@ pub async fn director_reaper_loop(
         }
         match state
             .store
-            .cleanup_expired_leases(now, REVOKED_LEASE_RETENTION_MS)
+            .cleanup_expired_leases(now, state.config.revoked_lease_retention_ms)
             .await
         {
             Ok(deleted) if deleted > 0 => {
@@ -957,7 +1008,7 @@ pub async fn director_reaper_loop(
             Ok(_) => {}
             Err(err) => tracing::warn!(error = %err, "lease cleanup failed"),
         }
-        let checkpoint_mode = if last_wal_truncate.elapsed() >= WAL_TRUNCATE_INTERVAL {
+        let checkpoint_mode = if last_wal_truncate.elapsed() >= wal_truncate_interval {
             last_wal_truncate = Instant::now();
             WalCheckpointMode::Truncate
         } else {
