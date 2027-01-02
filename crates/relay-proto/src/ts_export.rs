@@ -9,12 +9,16 @@ use ts_rs::TS;
 use crate::claims::{CapabilityClaims, TokenScope};
 use crate::e2ee::{HandshakeFrame, HandshakeMode};
 use crate::protocol::{
-    AdminStatusResponse, CellDrainRequest, CellDrainResponse, CellRevokeRequest,
+    ActiveLease, AddMigrationCellsRequest, AdminStatusResponse, AdmissionMembership,
+    AdmissionResponse, AdmissionSelectorView, ApplyAdmissionRequest, AssignRequest, AssignResponse,
+    AuthRefreshOutcome, CellAdmissionState, CellDrainRequest, CellDrainResponse, CellRevokeRequest,
     CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse, ErrorResponse,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView, LeaseGrant,
-    LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, ResolveRequest, ResolveResponse,
-    RevokeRequest, RevokeResponse, RouteView,
+    FencedSeat, HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView, LeaseGrant,
+    LeaseKind, LeaseVerdict, LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, ResolveRequest,
+    ResolveResponse, RevokeRequest, RevokeResponse, RouteView, TokenCheckRequest,
+    TokenCheckResponse, TokenRevokeRequest, TokenRevokeResponse,
 };
+use crate::seat::{SeatChange, SeatChangeKind, SeatFeed, SeatState, SeatView};
 
 /// Header written at the top of every generated TypeScript file.
 pub const GENERATED_HEADER: &str = "// GENERATED CODE! DO NOT MODIFY BY HAND!\n";
@@ -29,7 +33,7 @@ pub enum TsExportError {
     /// Filesystem access failed.
     #[error("typescript export io error: {0}")]
     Io(#[from] std::io::Error),
-    /// A rendered type did not declare an output path.
+    /// A rendered type did not declare a usable `.ts` output path.
     #[error("type {0} has no TypeScript output path")]
     MissingOutputPath(&'static str),
     /// The rendered binding did not start with the expected ts-rs banner.
@@ -44,84 +48,90 @@ pub enum TsExportError {
 /// Returns [`TsExportError`] when rendering or writing any binding fails.
 pub fn export_typescript(out_dir: &Path) -> Result<(), TsExportError> {
     fs::create_dir_all(out_dir)?;
-    let mut file_stems = BTreeSet::new();
-    export_types(out_dir, &mut file_stems)?;
-    write_index(out_dir, &file_stems)?;
-    Ok(())
-}
-
-fn export_types(out_dir: &Path, file_stems: &mut BTreeSet<String>) -> Result<(), TsExportError> {
+    let mut stems = BTreeSet::new();
     macro_rules! export {
-        ($($ty:ty),* $(,)?) => {
-            $(export_type::<$ty>(out_dir, file_stems)?;)*
-        };
+        ($($ty:ty),* $(,)?) => { $(export_type::<$ty>(out_dir, &mut stems)?;)* };
     }
     export!(
         ResolveRequest,
         ResolveResponse,
+        AssignRequest,
+        AssignResponse,
+        LeaseKind,
         LeaseGrant,
         LeaseView,
+        ActiveLease,
         HeartbeatRequest,
         HeartbeatResponse,
+        FencedSeat,
         CellView,
         RouteView,
         AdminStatusResponse,
         RevokeRequest,
         RevokeResponse,
+        TokenRevokeRequest,
+        TokenRevokeResponse,
+        TokenCheckRequest,
+        TokenCheckResponse,
         DrainRequest,
         DrainResponse,
+        LeaseVerdict,
         LeaseVerifyRequest,
         LeaseVerifyResponse,
         CellRevokeRequest,
         CellRevokeResponse,
         CellDrainRequest,
         CellDrainResponse,
+        CellAdmissionState,
+        AdmissionMembership,
+        AdmissionSelectorView,
+        ApplyAdmissionRequest,
+        AddMigrationCellsRequest,
+        AdmissionResponse,
         ErrorResponse,
         HealthResponse,
         JwkView,
         JwksView,
+        AuthRefreshOutcome,
         ControlMessage,
+        SeatState,
+        SeatView,
+        SeatChangeKind,
+        SeatChange,
+        SeatFeed,
         CapabilityClaims,
         TokenScope,
         HandshakeMode,
         HandshakeFrame,
     );
+    let mut index = String::from(GENERATED_HEADER);
+    for stem in &stems {
+        index.push_str(&format!("export type {{ {stem} }} from \"./{stem}\";\n"));
+    }
+    fs::write(out_dir.join("index.ts"), index)?;
     Ok(())
 }
 
 fn export_type<T: TS + 'static>(
     out_dir: &Path,
-    file_stems: &mut BTreeSet<String>,
+    stems: &mut BTreeSet<String>,
 ) -> Result<(), TsExportError> {
+    let name = std::any::type_name::<T>();
     let rendered = T::export_to_string()?;
-    let raw =
-        T::output_path().ok_or(TsExportError::MissingOutputPath(std::any::type_name::<T>()))?;
-    let filename = raw
+    let path = T::output_path().ok_or(TsExportError::MissingOutputPath(name))?;
+    let filename = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
-        .ok_or(TsExportError::MissingOutputPath(std::any::type_name::<T>()))?;
+        .ok_or(TsExportError::MissingOutputPath(name))?;
     let stem = filename
         .strip_suffix(".ts")
-        .ok_or(TsExportError::MissingOutputPath(std::any::type_name::<T>()))?;
-    let body = strip_ts_rs_header(&rendered)
-        .ok_or(TsExportError::MissingHeader(std::any::type_name::<T>()))?;
-    let content = format!("{GENERATED_HEADER}{body}");
-    fs::write(out_dir.join(filename), content)?;
-    file_stems.insert(stem.to_owned());
-    Ok(())
-}
-
-fn strip_ts_rs_header(rendered: &str) -> Option<&str> {
-    let rest = rendered.strip_prefix(TS_RS_HEADER_PREFIX)?;
-    let (_, body) = rest.split_once('\n')?;
-    Some(body)
-}
-
-fn write_index(out_dir: &Path, file_stems: &BTreeSet<String>) -> Result<(), TsExportError> {
-    let mut index = String::from(GENERATED_HEADER);
-    for stem in file_stems {
-        index.push_str(&format!("export type {{ {stem} }} from \"./{stem}\";\n"));
-    }
-    fs::write(out_dir.join("index.ts"), index)?;
+        .ok_or(TsExportError::MissingOutputPath(name))?;
+    let body = rendered
+        .strip_prefix(TS_RS_HEADER_PREFIX)
+        .and_then(|rest| rest.split_once('\n'))
+        .map(|(_, body)| body)
+        .ok_or(TsExportError::MissingHeader(name))?;
+    fs::write(out_dir.join(filename), format!("{GENERATED_HEADER}{body}"))?;
+    stems.insert(stem.to_owned());
     Ok(())
 }

@@ -22,18 +22,10 @@ iat: number,
  */
 exp: number, 
 /**
- * Unique token / lease identifier.
+ * Unique token identifier (revocation handle for host-base tokens).
  */
 jti: string, 
 /**
  * Capability granted by this token.
  */
-scope: TokenScope, 
-/**
- * Endpoint this token is bound to (required for client, host and lease scopes).
- */
-endpoint?: string | null, 
-/**
- * Cell this token is bound to (set on lease tokens).
- */
-cell_id?: string | null, };
+scope: TokenScope, };

@@ -9,7 +9,7 @@ export type RevokeRequest = {
  */
 endpoint_id?: string | null, 
 /**
- * Revoke a single lease / in-flight splice.
+ * Revoke a single lease and its in-flight splice.
  */
 lease_id?: string | null, 
 /**

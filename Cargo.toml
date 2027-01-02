@@ -41,6 +41,9 @@ tower-http = { version = "0.6", default-features = false, features = [
     "trace",
     "limit",
     "timeout",
+    "cors",
+    "fs",
+    "set-header",
 ] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = [
     "connect",
@@ -59,6 +62,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "sqlite",
+    "postgres",
+    "tls-rustls-aws-lc-rs",
     "migrate",
     "macros",
 ] }
@@ -75,6 +80,7 @@ snow = { version = "0.10", default-features = false, features = [
 ] }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
+pem = { version = "3", default-features = false, features = ["std"] }
 
 # Ecosystem utilities
 ts-rs = { version = "11", default-features = false, features = [
@@ -95,6 +101,7 @@ clap = { version = "4", default-features = false, features = [
     "usage",
     "error-context",
     "suggestions",
+    "string",
 ] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }

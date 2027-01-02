@@ -1091,6 +1091,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-range-header"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1447,6 +1453,16 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
 
 [[package]]
 name = "minimal-lexical"
@@ -1969,6 +1985,7 @@ dependencies = [
  "futures-util",
  "governor",
  "jsonwebtoken",
+ "pem 3.0.6",
  "pretty_assertions",
  "prometheus-client",
  "rcgen",
@@ -1981,12 +1998,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "snow",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.28.0",
  "tokio-util",
+ "toml",
  "tower-http",
  "tracing",
  "zeroize",
@@ -1996,6 +2016,7 @@ dependencies = [
 name = "relay-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "pretty_assertions",
  "rand_core 0.6.4",
  "serde",
@@ -2003,7 +2024,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "ts-rs",
- "zeroize",
 ]
 
 [[package]]
@@ -2019,6 +2039,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -2032,10 +2053,13 @@ dependencies = [
 name = "relay-store"
 version = "0.1.0"
 dependencies = [
+ "backon",
+ "futures-util",
  "pretty_assertions",
  "relay-proto",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -2490,6 +2514,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2499,6 +2524,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2531,6 +2557,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx-core",
+ "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
  "thiserror",
@@ -2956,12 +2983,19 @@ checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "bitflags",
  "bytes",
+ "futures-core",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
+ "http-range-header",
+ "httpdate",
+ "mime",
+ "mime_guess",
+ "percent-encoding",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",
@@ -3110,6 +3144,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

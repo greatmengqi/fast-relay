@@ -1,0 +1,212 @@
+# fast-relay configuration.
+# Precedence: command line > FAST_RELAY_* environment > this file > defaults.
+# Every setting below shows its default; optional ones are commented out.
+
+# Role to run: "combined", "director" or "cell".
+role = "combined"
+
+# Address to listen on. Port 0 picks a free port.
+listen_addr = "127.0.0.1:9000"
+
+# Directory for the SQLite database and a generated signing key.
+data_dir = ".fast-relay"
+
+# Identifier of this Cell (cell and combined roles).
+cell_id = "cell-local"
+
+# Interval between Cell heartbeats, in milliseconds.
+heartbeat_interval_ms = 500
+
+# A Cell whose last heartbeat is older than this is unhealthy.
+cell_timeout_ms = 5000
+
+# Lifetime of a dialer lease issued by /v1/resolve, in seconds.
+lease_ttl_secs = 30
+
+# Lifetime of a host control ticket issued by /v1/assign, in seconds.
+host_ticket_ttl_secs = 3600
+
+# How long a Cell waits for a host to join a splice, in milliseconds.
+host_timeout_ms = 5000
+
+# How long a new Control connection has to say hello and prove its key.
+control_hello_timeout_ms = 5000
+
+# A Control connection silent for this long is closed.
+control_idle_timeout_ms = 75000
+
+# After its credential expires a seat keeps existing splices this long.
+expired_auth_grace_ms = 60000
+
+# Longest a seat is held past expiry while no verification key can be fetched.
+keys_unavailable_grace_ms = 1800000
+
+# Per-request HTTP timeout, in milliseconds.
+request_timeout_ms = 30000
+
+# Deadline of one request between a Director and a Cell.
+internal_request_timeout_ms = 5000
+
+# How long shutdown waits for connections and tasks to finish.
+shutdown_grace_ms = 5000
+
+# How long a TLS handshake may take before the connection is dropped.
+tls_handshake_timeout_ms = 5000
+
+# Maximum TLS handshakes in progress at once.
+max_tls_handshakes = 512
+
+# Deadline of the readiness dependency probe, in milliseconds.
+readiness_timeout_ms = 1500
+
+# How long a readiness verdict is reused, in milliseconds.
+readiness_cache_ms = 1000
+
+# How long a failing dependency stays "ready" after its last success.
+readiness_grace_ms = 0
+
+# Maximum concurrent splices on this Cell.
+cell_capacity = 1024
+
+# Maximum hosts seated on this Cell.
+cell_max_hosts = 100000
+
+# Maximum concurrent splices per endpoint.
+max_splices_per_endpoint = 4
+
+# Maximum HTTP request body, in bytes.
+max_request_body_bytes = 1048576
+
+# Maximum body of a Cell heartbeat, in bytes.
+heartbeat_body_bytes = 4194304
+
+# Whether pre-auth rate limiting is on.
+rate_limit_enabled = true
+
+# Sustained requests per second across all clients.
+rate_limit_global_per_second = 10000
+
+# Burst allowed across all clients.
+rate_limit_global_burst = 20000
+
+# Sustained requests per second per client address.
+rate_limit_per_ip_per_second = 500
+
+# Burst allowed per client address.
+rate_limit_per_ip_burst = 1000
+
+# Proxies (addresses or CIDRs) whose X-Forwarded-For entries are trusted.
+trusted_proxies = []
+
+# Shared secrets of ingresses allowed to sign the client address (current first).
+ingress_secrets = []
+
+# Cells notified of a revocation at the same time.
+revoke_concurrency = 16
+
+# Deadline for one Cell to confirm a pushed revocation or drain.
+revoke_cell_timeout_ms = 2000
+
+# Longest an admin request waits for Cells to confirm.
+revoke_budget_ms = 5000
+
+# Interval between maintenance passes, in milliseconds.
+maintenance_interval_ms = 1000
+
+# How long an unhealthy Cell keeps its seats and routes.
+dead_cell_retention_ms = 600000
+
+# How long revocations are kept for reconciliation.
+revocation_retention_ms = 604800000
+
+# Longest a cached key set is trusted while the Director cannot be reached.
+jwks_max_stale_ms = 1800000
+
+# Pause between key fetches after one failed, once keys are cached.
+jwks_retry_cooldown_ms = 30000
+
+# Interval of the background key refresh.
+jwks_refresh_interval_ms = 300000
+
+# First retry delay while no key set was ever fetched.
+jwks_initial_backoff_min_ms = 100
+
+# Longest retry delay while no key set was ever fetched.
+jwks_initial_backoff_max_ms = 1000
+
+# Deadline of one key fetch, in milliseconds.
+jwks_request_timeout_ms = 2000
+
+# A key set fetched this recently is not fetched again for an unknown key id.
+jwks_min_refetch_interval_ms = 1000
+
+# A splice direction making no progress for this long is closed.
+splice_wedged_timeout_ms = 10000
+
+# Slowest drain rate a backpressured splice may sustain, in bytes per second.
+splice_min_drain_bytes_per_sec = 65536
+
+# Frames queued per splice direction before the sender is paused.
+splice_queue_frames = 256
+
+# Bytes queued per splice direction before the sender is paused.
+splice_queue_bytes = 1048576
+
+# Bytes queued across all splices before new frames are refused.
+process_queued_bytes = 67108864
+
+# Maximum PostgreSQL connections.
+db_max_connections = 16
+
+# How long a request waits for a free database connection.
+db_acquire_timeout_ms = 5000
+
+# PostgreSQL statement_timeout, in milliseconds.
+db_statement_timeout_ms = 5000
+
+# PostgreSQL lock_timeout, in milliseconds.
+db_lock_timeout_ms = 1000
+
+# Origins allowed to call the API from a browser. No wildcard.
+cors_origins = []
+
+# PEM files of additional keys whose tokens are still accepted.
+verify_key_paths = []
+
+# Database: postgres://, postgresql://, sqlite://<path> or a file path.
+# Defaults to a SQLite file under data_dir.
+# database_url = "postgres://relay:secret@db.example/fast_relay"
+
+# Base HTTP URL of the Director (cell role).
+# director_url = "https://director.example"
+
+# WebSocket base URL hosts and dialers use to reach this Cell.
+# advertise_url = "wss://cell-1.example"
+
+# HTTP base URL the Director uses to reach this Cell.
+# internal_url = "https://cell-1.internal.example"
+
+# Shared secret authenticating Director and Cell internal calls.
+# internal_secret = "change-me"
+
+# Optional secret accepted by admin endpoints instead of an admin token.
+# admin_secret = "change-me"
+
+# ES256 private key (PKCS#8 PEM) that signs tokens. Required with PostgreSQL.
+# signing_key_path = "/etc/fast-relay/signing-key.pem"
+
+# PEM certificate chain enabling HTTPS and WSS.
+# tls_cert_path = "/etc/fast-relay/tls-cert.pem"
+
+# PEM private key enabling HTTPS and WSS.
+# tls_key_path = "/etc/fast-relay/tls-key.pem"
+
+# Directory of a built console bundle to serve at /ui.
+# ui_dir = "/srv/fast-relay/console"
+
+# PostgreSQL idle_session_timeout, in milliseconds. Unset leaves idle sessions open.
+# db_idle_session_timeout_ms = 600000
+
+# Grace given to a drain that names none, in milliseconds. Unset: a drain
+# never closes the splices a Cell still carries.
+# drain_default_grace_ms = 300000

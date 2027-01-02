@@ -1,7 +1,7 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 /**
- * JSON Web Key describing the Director's public ES256 signing key.
+ * JSON Web Key describing one public ES256 verification key.
  */
 export type JwkView = { 
 /**

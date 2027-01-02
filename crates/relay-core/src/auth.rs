@@ -1,497 +1,694 @@
-//! ES256 capability tokens, JWKS publication and JWKS-based verification.
-//!
-//! The Director owns an ES256 signing key persisted in `<data_dir>/signing-key.pem`
-//! and publishes the corresponding public key as a JWK set on `/v1/jwks.json`.
-//! Standalone Cells fetch that JWK set and verify tokens offline; lease
-//! revocation is checked against the Director at splice time.
+//! ES256 capability tokens: key files, issuing, local verification and the
+//! Cell-side verifier that follows the Director's published key set.
 
-use std::fs;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use jsonwebtoken::jwk::{
-    AlgorithmParameters, CommonParameters, EllipticCurve, EllipticCurveKeyParameters,
-    EllipticCurveKeyType, Jwk, JwkSet, KeyAlgorithm, PublicKeyUse,
-};
-use jsonwebtoken::{
-    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
-};
-use relay_proto::{
-    CapabilityClaims, JwkView, JwksView, TOKEN_ISSUER, TokenScope, hex, ids::random_id, now_unix_ms,
-};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use relay_proto::{CapabilityClaims, JwkView, JwksView, ScopeKind, TOKEN_ISSUER, TokenScope};
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 
-/// Header carrying the shared Director ↔ Cell internal secret.
-pub const INTERNAL_SECRET_HEADER: &str = "x-fast-relay-internal";
-/// Header carrying an optional operator admin secret.
-pub const ADMIN_SECRET_HEADER: &str = "x-fast-relay-admin-secret";
+/// File name of the signing key generated inside the data directory.
+pub const GENERATED_KEY_FILE: &str = "signing-key.pem";
+/// Uncompressed P-256 point: `0x04 ‖ X ‖ Y`.
+const P256_POINT_BYTES: usize = 65;
 
-/// Errors produced while minting or verifying capability tokens.
-#[derive(Debug, thiserror::Error)]
+/// Why a token was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
-    /// Signature, format, issuer or expiry validation failed.
-    #[error("invalid token: {0}")]
-    InvalidToken(String),
-    /// The token scope does not grant the attempted operation.
-    #[error("wrong token scope: expected {:?}, got {:?}", expected, got)]
+    /// No credential was presented.
+    #[error("a bearer token is required")]
+    Missing,
+    /// The token is not a well-formed fast-relay token.
+    #[error("malformed token: {0}")]
+    Malformed(String),
+    /// The signature does not verify.
+    #[error("invalid token signature")]
+    InvalidSignature,
+    /// The token expired.
+    #[error("token expired")]
+    Expired,
+    /// The token was issued by someone else.
+    #[error("unexpected token issuer")]
+    WrongIssuer,
+    /// The issuer published its keys and this token's key is not among them.
+    #[error("token signed by an unknown key")]
+    UnknownKey,
+    /// No usable key set could be obtained; the token was not judged.
+    #[error("verification keys are unavailable")]
+    KeysUnavailable,
+    /// The token's scope does not allow the operation.
+    #[error("token scope {actual} is not allowed here; expected {expected}")]
     WrongScope {
-        /// Required scope.
-        expected: TokenScope,
-        /// Scope carried by the token.
-        got: TokenScope,
+        /// Scope the operation needs.
+        expected: &'static str,
+        /// Scope the token carries.
+        actual: ScopeKind,
     },
-    /// The token is not bound to an endpoint.
-    #[error("token is not bound to an endpoint")]
-    MissingEndpoint,
-    /// The token is bound to a different endpoint.
-    #[error("token is bound to endpoint {got}, not {expected}")]
-    EndpointMismatch {
-        /// Endpoint requested by the caller.
-        expected: String,
-        /// Endpoint embedded in the token.
-        got: String,
-    },
-    /// The token is bound to a different Cell.
-    #[error("token is bound to cell {got}, not {expected}")]
-    CellMismatch {
-        /// Cell handling the request.
-        expected: String,
-        /// Cell embedded in the token.
-        got: String,
-    },
-    /// The Director JWKS endpoint could not be fetched.
-    #[error("jwks unavailable: {0}")]
-    JwksUnavailable(String),
-    /// Key generation, parsing or signing failed.
-    #[error("crypto error: {0}")]
-    Crypto(String),
+    /// The token is bound to another endpoint.
+    #[error("token is bound to another endpoint")]
+    EndpointMismatch,
+    /// The token is bound to another Cell.
+    #[error("token is bound to another cell")]
+    WrongCell,
+    /// The token was revoked.
+    #[error("token revoked")]
+    Revoked,
+    /// Key material could not be used.
+    #[error("key error: {0}")]
+    Key(String),
 }
 
-/// Local ES256 signing authority (Director / combined / CLI token issuer).
-pub struct TokenAuthority {
-    kid: String,
-    encoding: EncodingKey,
+/// One public verification key.
+#[derive(Clone)]
+pub(crate) struct VerifyKey {
+    jwk: JwkView,
     decoding: DecodingKey,
-    jwks: JwkSet,
-    public_jwks: JwksView,
+}
+
+impl VerifyKey {
+    fn from_point(point: &[u8]) -> Result<Self, AuthError> {
+        let (&[tag], coordinates) = point.split_at_checked(1).ok_or_else(bad_point)? else {
+            return Err(bad_point());
+        };
+        let (x, y) = coordinates.split_at_checked(32).ok_or_else(bad_point)?;
+        if tag != 0x04 || y.len() != 32 {
+            return Err(bad_point());
+        }
+        let kid = URL_SAFE_NO_PAD
+            .encode(Sha256::digest(point))
+            .chars()
+            .take(16)
+            .collect();
+        Self::from_jwk(JwkView {
+            kty: "EC".into(),
+            crv: "P-256".into(),
+            x: URL_SAFE_NO_PAD.encode(x),
+            y: URL_SAFE_NO_PAD.encode(y),
+            public_key_use: "sig".into(),
+            alg: "ES256".into(),
+            kid,
+        })
+    }
+
+    fn from_jwk(jwk: JwkView) -> Result<Self, AuthError> {
+        if jwk.kty != "EC" || jwk.crv != "P-256" || jwk.alg != "ES256" || jwk.kid.is_empty() {
+            return Err(AuthError::Key("only ES256 P-256 keys are supported".into()));
+        }
+        let decoding = DecodingKey::from_ec_components(&jwk.x, &jwk.y)
+            .map_err(|error| AuthError::Key(format!("invalid public key: {error}")))?;
+        Ok(Self { jwk, decoding })
+    }
+}
+
+fn bad_point() -> AuthError {
+    AuthError::Key("public key is not an uncompressed P-256 point".into())
+}
+
+/// Verifies `token` against `keys` and returns its claims.
+fn verify_with(keys: &[VerifyKey], token: &str) -> Result<CapabilityClaims, AuthError> {
+    let kid = token_kid(token)?;
+    let key = keys
+        .iter()
+        .find(|key| key.jwk.kid == kid)
+        .ok_or(AuthError::UnknownKey)?;
+    let mut validation = Validation::new(Algorithm::ES256);
+    validation.leeway = 0;
+    validation.set_issuer(&[TOKEN_ISSUER]);
+    validation.set_required_spec_claims(&["exp", "iss"]);
+    let claims = jsonwebtoken::decode::<CapabilityClaims>(token, &key.decoding, &validation)
+        .map(|data| data.claims)
+        .map_err(|error| {
+            use jsonwebtoken::errors::ErrorKind;
+            // Three kinds have an answer of their own; every other kind is a token that is not well formed.
+            let kind = error.kind();
+            if matches!(kind, ErrorKind::ExpiredSignature) {
+                AuthError::Expired
+            } else if matches!(kind, ErrorKind::InvalidSignature) {
+                AuthError::InvalidSignature
+            } else if matches!(kind, ErrorKind::InvalidIssuer) {
+                AuthError::WrongIssuer
+            } else {
+                AuthError::Malformed(error.to_string())
+            }
+        })?;
+    // The library still accepts a token during the second it expires; every
+    // other part of the relay treats that second as expired.
+    if claims.is_expired_at(relay_proto::now_unix_ms()) {
+        return Err(AuthError::Expired);
+    }
+    Ok(claims)
+}
+
+fn token_kid(token: &str) -> Result<String, AuthError> {
+    let header = jsonwebtoken::decode_header(token)
+        .map_err(|error| AuthError::Malformed(error.to_string()))?;
+    if header.alg != Algorithm::ES256 {
+        return Err(AuthError::Malformed("unsupported algorithm".into()));
+    }
+    header
+        .kid
+        .ok_or_else(|| AuthError::Malformed("missing key id".into()))
+}
+
+/// Signs tokens and verifies them against the signing key plus any keys still accepted.
+pub struct TokenAuthority {
+    encoding: EncodingKey,
+    keys: Vec<VerifyKey>,
+}
+
+impl std::fmt::Debug for TokenAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenAuthority")
+            .field("kid", &self.kid())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Generates a fresh ES256 private key as a PKCS#8 PEM document.
+///
+/// # Errors
+/// Returns [`AuthError::Key`] when the system random source fails.
+pub fn generate_signing_key_pem() -> Result<String, AuthError> {
+    let document =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .map_err(|_| AuthError::Key("failed to generate a signing key".into()))?;
+    Ok(pem::encode(&pem::Pem::new(
+        "PRIVATE KEY",
+        document.as_ref(),
+    )))
+}
+
+/// Writes a private key so that it never exists with wider permissions than its owner.
+///
+/// # Errors
+/// Returns [`CoreError`] when the file exists, cannot be written, or its
+/// permissions cannot be restricted.
+pub fn write_private_file(path: &Path, contents: &str) -> Result<(), CoreError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(format!(".{}.tmp", relay_proto::ids::random_id("key")));
+    let staged = PathBuf::from(staged);
+    let written = (|| -> Result<(), CoreError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&staged)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                return Err(CoreError::Config(format!(
+                    "could not restrict {} to its owner",
+                    path.display()
+                )));
+            }
+        }
+        // `hard_link` fails if the target exists, so a concurrent writer never replaces a key.
+        std::fs::hard_link(&staged, path)?;
+        Ok(())
+    })();
+    if let Err(error) = std::fs::remove_file(&staged)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %staged.display(), error = %error, "failed to remove staged key file");
+    }
+    written
+}
+
+fn read_key_file(path: &Path) -> Result<String, CoreError> {
+    let contents = std::fs::read_to_string(path).map_err(|error| {
+        CoreError::Config(format!("cannot read key file {}: {error}", path.display()))
+    })?;
+    if contents.trim().is_empty() {
+        return Err(CoreError::Config(format!(
+            "key file {} is empty; refusing to generate a replacement",
+            path.display()
+        )));
+    }
+    Ok(contents)
+}
+
+fn public_point_of(pem: &str, path: &Path) -> Result<Vec<u8>, CoreError> {
+    let invalid = |what: &str| CoreError::Config(format!("key file {}: {what}", path.display()));
+    if let Ok(private) = PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes()) {
+        let pair = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            private.secret_pkcs8_der(),
+            &SystemRandom::new(),
+        )
+        .map_err(|_| invalid("not an ES256 PKCS#8 private key"))?;
+        return Ok(pair.public_key().as_ref().to_vec());
+    }
+    let public = SubjectPublicKeyInfoDer::from_pem_slice(pem.as_bytes())
+        .map_err(|_| invalid("neither a PKCS#8 private key nor a public key in PEM"))?;
+    public
+        .as_ref()
+        .len()
+        .checked_sub(P256_POINT_BYTES)
+        .and_then(|start| public.as_ref().get(start..))
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| invalid("not a P-256 public key"))
 }
 
 impl TokenAuthority {
-    /// Loads `<data_dir>/signing-key.pem` or generates a fresh P-256 key if absent.
+    /// Builds an authority from a PKCS#8 PEM signing key and PEM files of extra accepted keys.
     ///
     /// # Errors
-    /// Returns [`CoreError`] when the directory or key file cannot be read/written
-    /// or the key material is invalid.
-    pub fn load_or_generate(data_dir: &Path) -> Result<Self, CoreError> {
-        fs::create_dir_all(data_dir)?;
-        let path = data_dir.join("signing-key.pem");
-        if path.exists() {
-            let pem = fs::read_to_string(&path)?;
-            return Ok(Self::from_pem(&pem)?);
+    /// Returns [`CoreError::Config`] when any key cannot be used.
+    pub fn from_pem(
+        signing_key_pem: &str,
+        accepted: &[(PathBuf, String)],
+    ) -> Result<Self, CoreError> {
+        let invalid = |what: &str| CoreError::Config(format!("signing key: {what}"));
+        let private = PrivatePkcs8KeyDer::from_pem_slice(signing_key_pem.as_bytes())
+            .map_err(|_| invalid("not a PKCS#8 private key in PEM"))?;
+        let pair = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            private.secret_pkcs8_der(),
+            &SystemRandom::new(),
+        )
+        .map_err(|_| invalid("not an ES256 key"))?;
+        let mut keys = vec![VerifyKey::from_point(pair.public_key().as_ref())?];
+        for (path, pem) in accepted {
+            let key = VerifyKey::from_point(&public_point_of(pem, path)?)?;
+            if !keys.iter().any(|known| known.jwk.kid == key.jwk.kid) {
+                keys.push(key);
+            }
         }
-        let rng = SystemRandom::new();
-        let document = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-            .map_err(|err| AuthError::Crypto(err.to_string()))?;
-        let pem = pem_encode("PRIVATE KEY", document.as_ref());
-        fs::write(&path, &pem)?;
-        restrict_permissions(&path);
-        Ok(Self::from_der(document.as_ref())?)
-    }
-
-    /// Loads a P-256 PKCS#8 private key from PEM text.
-    ///
-    /// # Errors
-    /// Returns [`AuthError::Crypto`] when the PEM or key is invalid.
-    pub fn from_pem(pem: &str) -> Result<Self, AuthError> {
-        let der = pem_decode(pem)?;
-        Self::from_der(&der)
-    }
-
-    fn from_der(der: &[u8]) -> Result<Self, AuthError> {
-        let rng = SystemRandom::new();
-        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &rng)
-            .map_err(|err| AuthError::Crypto(format!("invalid P-256 PKCS#8 key: {err}")))?;
-        let public = key_pair.public_key().as_ref();
-        if public.len() != 65 || public.first() != Some(&0x04) {
-            return Err(AuthError::Crypto("unexpected public key encoding".into()));
-        }
-        let Some(rest) = public.strip_prefix(&[0x04]) else {
-            return Err(AuthError::Crypto("unexpected public key encoding".into()));
-        };
-        let Some((x_bytes, y_bytes)) = rest.split_at_checked(32) else {
-            return Err(AuthError::Crypto("unexpected public key encoding".into()));
-        };
-        if y_bytes.len() != 32 {
-            return Err(AuthError::Crypto("unexpected public key encoding".into()));
-        }
-        let x = URL_SAFE_NO_PAD.encode(x_bytes);
-        let y = URL_SAFE_NO_PAD.encode(y_bytes);
-        let digest = Sha256::digest(public);
-        let kid_bytes: Vec<u8> = digest.iter().take(8).copied().collect();
-        let kid = format!("fr-{}", hex::encode(&kid_bytes));
-        let decoding = DecodingKey::from_ec_components(&x, &y)
-            .map_err(|err| AuthError::Crypto(err.to_string()))?;
-        let public_jwks = JwksView {
-            keys: vec![JwkView {
-                kty: "EC".to_owned(),
-                crv: "P-256".to_owned(),
-                x: x.clone(),
-                y: y.clone(),
-                public_key_use: "sig".to_owned(),
-                alg: "ES256".to_owned(),
-                kid: kid.clone(),
-            }],
-        };
-        let jwk = Jwk {
-            common: CommonParameters {
-                public_key_use: Some(PublicKeyUse::Signature),
-                key_operations: None,
-                key_algorithm: Some(KeyAlgorithm::ES256),
-                key_id: Some(kid.clone()),
-                x509_url: None,
-                x509_chain: None,
-                x509_sha1_fingerprint: None,
-                x509_sha256_fingerprint: None,
-            },
-            algorithm: AlgorithmParameters::EllipticCurve(EllipticCurveKeyParameters {
-                key_type: EllipticCurveKeyType::EC,
-                curve: EllipticCurve::P256,
-                x,
-                y,
-            }),
-        };
         Ok(Self {
-            kid,
-            encoding: EncodingKey::from_ec_der(der),
-            decoding,
-            jwks: JwkSet { keys: vec![jwk] },
-            public_jwks,
+            encoding: EncodingKey::from_ec_der(private.secret_pkcs8_der()),
+            keys,
         })
     }
 
-    /// Returns the public JWK set for `/v1/jwks.json`.
-    #[must_use]
-    pub fn jwks(&self) -> &JwkSet {
-        &self.jwks
+    /// Loads the configured signing key, or the generated one of a single node.
+    ///
+    /// A configured path must hold a key: a missing or empty file is an error,
+    /// never a reason to mint a new key. Only when no path is configured is a
+    /// key generated, once, inside `data_dir`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] when a key file is missing, empty, unreadable or invalid.
+    pub fn load(
+        signing_key_path: Option<&Path>,
+        data_dir: &Path,
+        verify_key_paths: &[String],
+    ) -> Result<Self, CoreError> {
+        let signing_pem = match signing_key_path {
+            Some(path) => read_key_file(path)?,
+            None => {
+                let path = data_dir.join(GENERATED_KEY_FILE);
+                if !path.exists() {
+                    match write_private_file(&path, &generate_signing_key_pem()?) {
+                        Ok(()) => tracing::info!(path = %path.display(), "generated a signing key"),
+                        // Another process of the same node won the race; use its key.
+                        Err(CoreError::Io(error))
+                            if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                read_key_file(&path)?
+            }
+        };
+        let accepted = verify_key_paths
+            .iter()
+            .map(|path| Ok((PathBuf::from(path), read_key_file(Path::new(path))?)))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        Self::from_pem(&signing_pem, &accepted)
     }
 
-    /// Returns the TypeScript-exported public JWK document for `/v1/jwks.json`.
-    #[must_use]
-    pub fn public_jwks(&self) -> &JwksView {
-        &self.public_jwks
-    }
-
-    /// Key id embedded in token headers and JWKs.
+    /// Key id of the signing key.
     #[must_use]
     pub fn kid(&self) -> &str {
-        &self.kid
+        self.keys.first().map_or("", |key| key.jwk.kid.as_str())
     }
 
-    /// Signs arbitrary claims as an ES256 JWT.
-    ///
-    /// # Errors
-    /// Returns [`AuthError::Crypto`] when signing fails.
-    pub fn sign_claims(&self, claims: &CapabilityClaims) -> Result<String, AuthError> {
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(self.kid.clone());
-        encode(&header, claims, &self.encoding).map_err(|err| AuthError::Crypto(err.to_string()))
+    /// Published key set: the signing key first, then keys still accepted.
+    #[must_use]
+    pub fn jwks(&self) -> JwksView {
+        JwksView {
+            keys: self.keys.iter().map(|key| key.jwk.clone()).collect(),
+        }
     }
 
-    /// Mints a new short-lived capability token.
+    /// Signs a token for `scope` that expires `ttl_secs` from now.
     ///
     /// # Errors
-    /// Returns [`AuthError::Crypto`] when signing fails.
-    pub fn issue_token(
+    /// Returns [`AuthError::Key`] when signing fails.
+    pub fn issue(
         &self,
         scope: TokenScope,
         subject: &str,
-        endpoint: Option<&str>,
         ttl_secs: u64,
     ) -> Result<(String, CapabilityClaims), AuthError> {
-        let now_secs = now_unix_ms() / 1000;
+        let now = relay_proto::now_unix_ms() / 1_000;
         let claims = CapabilityClaims {
             iss: TOKEN_ISSUER.to_owned(),
             sub: subject.to_owned(),
-            iat: now_secs,
-            exp: now_secs.saturating_add(ttl_secs),
-            jti: random_id("tok"),
+            iat: now,
+            exp: now.saturating_add(ttl_secs),
+            jti: relay_proto::ids::random_id("tok"),
             scope,
-            endpoint: endpoint.map(str::to_owned),
-            cell_id: None,
         };
-        let token = self.sign_claims(&claims)?;
-        Ok((token, claims))
+        self.sign(&claims).map(|token| (token, claims))
     }
 
-    /// Verifies a token against the local public key and claim validation rules.
+    /// Signs exactly `claims`.
     ///
     /// # Errors
-    /// Returns [`AuthError::InvalidToken`] when the token is malformed, expired,
-    /// signed by another key or carries the wrong algorithm/issuer.
+    /// Returns [`AuthError::Key`] when signing fails.
+    pub fn sign(&self, claims: &CapabilityClaims) -> Result<String, AuthError> {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(self.kid().to_owned());
+        jsonwebtoken::encode(&header, claims, &self.encoding)
+            .map_err(|error| AuthError::Key(format!("failed to sign token: {error}")))
+    }
+
+    /// Verifies a token against the signing key and every accepted key.
+    ///
+    /// # Errors
+    /// Returns why the token was not accepted.
     pub fn verify(&self, token: &str) -> Result<CapabilityClaims, AuthError> {
-        let header =
-            decode_header(token).map_err(|err| AuthError::InvalidToken(err.to_string()))?;
-        ensure_es256(&header.alg)?;
-        if let Some(kid) = &header.kid
-            && kid != &self.kid
-        {
-            return Err(AuthError::InvalidToken(format!("unknown kid {kid}")));
-        }
-        decode_and_validate(token, &self.decoding)
+        verify_with(&self.keys, token)
     }
 }
 
-fn ensure_es256(alg: &Algorithm) -> Result<(), AuthError> {
-    if *alg == Algorithm::ES256 {
-        Ok(())
-    } else {
-        Err(AuthError::InvalidToken(format!(
-            "unsupported algorithm: {alg:?}"
-        )))
-    }
+/// Timing of the Cell-side key follower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JwksSettings {
+    /// Longest a fetched set is trusted while no newer one can be fetched.
+    pub max_stale: Duration,
+    /// Pause between fetches after a failure, once a set is cached.
+    pub retry_cooldown: Duration,
+    /// Interval of the background refresh.
+    pub refresh_interval: Duration,
+    /// First retry delay while no set was ever fetched.
+    pub initial_backoff_min: Duration,
+    /// Longest retry delay while no set was ever fetched.
+    pub initial_backoff_max: Duration,
+    /// Deadline of one fetch.
+    pub request_timeout: Duration,
+    /// A set fetched this recently is not fetched again for an unknown key id.
+    pub min_refetch_interval: Duration,
 }
 
-fn token_validation() -> Validation {
-    let mut validation = Validation::new(Algorithm::ES256);
-    validation.leeway = 0;
-    validation.validate_aud = false;
-    validation.set_issuer(&[TOKEN_ISSUER]);
-    validation.set_required_spec_claims(&["exp", "iss", "sub", "jti"]);
-    validation
+/// Whether a key set was ever obtained. Keeping the two cases apart is what
+/// lets a Cell that started before its Director retry quickly, while a Cell
+/// that already holds keys backs off for the full cooldown.
+#[derive(Clone)]
+enum JwksState {
+    Unloaded {
+        retry_at: Option<Instant>,
+        backoff: Duration,
+    },
+    Loaded {
+        keys: Arc<[VerifyKey]>,
+        fetched_at: Instant,
+        failed_at: Option<Instant>,
+    },
 }
 
-fn decode_and_validate(token: &str, key: &DecodingKey) -> Result<CapabilityClaims, AuthError> {
-    let data = decode::<CapabilityClaims>(token, key, &token_validation())
-        .map_err(|err| AuthError::InvalidToken(err.to_string()))?;
-    if data.claims.iss != TOKEN_ISSUER {
-        return Err(AuthError::InvalidToken("unexpected issuer".into()));
-    }
-    Ok(data.claims)
-}
-
-fn pem_encode(label: &str, der: &[u8]) -> String {
-    let encoded = STANDARD.encode(der);
-    let mut out = format!("-----BEGIN {label}-----\n");
-    for chunk in encoded.as_bytes().chunks(64) {
-        out.push_str(&String::from_utf8_lossy(chunk));
-        out.push('\n');
-    }
-    out.push_str(&format!("-----END {label}-----\n"));
-    out
-}
-
-fn pem_decode(pem: &str) -> Result<Vec<u8>, AuthError> {
-    let mut body = String::new();
-    let mut in_body = false;
-    for line in pem.lines() {
-        let line = line.trim();
-        if line.starts_with("-----BEGIN ") {
-            in_body = true;
-            continue;
-        }
-        if line.starts_with("-----END ") {
-            break;
-        }
-        if in_body {
-            body.push_str(line);
-        }
-    }
-    if body.is_empty() {
-        return Err(AuthError::Crypto("empty or malformed PEM".into()));
-    }
-    STANDARD
-        .decode(body.as_bytes())
-        .map_err(|err| AuthError::Crypto(format!("invalid PEM base64: {err}")))
-}
-
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        tracing::warn!(
-            error = %err,
-            path = %path.display(),
-            "failed to restrict signing key permissions"
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) {}
-
-/// Ensures the token scope matches the required capability.
-///
-/// # Errors
-/// Returns [`AuthError::WrongScope`] on mismatch.
-pub fn require_scope(claims: &CapabilityClaims, expected: TokenScope) -> Result<(), AuthError> {
-    if claims.scope != expected {
-        return Err(AuthError::WrongScope {
-            expected,
-            got: claims.scope,
-        });
-    }
-    Ok(())
-}
-
-/// Ensures the token is bound to the requested endpoint.
-///
-/// # Errors
-/// Returns [`AuthError::MissingEndpoint`] or [`AuthError::EndpointMismatch`].
-pub fn require_endpoint(claims: &CapabilityClaims, expected: &str) -> Result<(), AuthError> {
-    let Some(got) = claims.endpoint.as_deref() else {
-        return Err(AuthError::MissingEndpoint);
-    };
-    if got != expected {
-        return Err(AuthError::EndpointMismatch {
-            expected: expected.to_owned(),
-            got: got.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Ensures the token cell binding (if present) matches the serving Cell.
-///
-/// # Errors
-/// Returns [`AuthError::CellMismatch`] on mismatch.
-pub fn require_cell(claims: &CapabilityClaims, expected: &str) -> Result<(), AuthError> {
-    if let Some(got) = claims.cell_id.as_deref()
-        && got != expected
-    {
-        return Err(AuthError::CellMismatch {
-            expected: expected.to_owned(),
-            got: got.to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Constant-time byte comparison for shared secrets.
-#[must_use]
-pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-struct CachedJwk {
-    kid: Option<String>,
-    key: DecodingKey,
-}
-
-/// Fetches and caches the Director's public JWK set for offline token verification.
+/// Verifies tokens against the key set a Director publishes at `/v1/jwks.json`.
 pub struct JwksVerifier {
-    jwks_url: String,
+    url: String,
     http: reqwest::Client,
-    cache: RwLock<Option<Arc<CachedJwk>>>,
+    settings: JwksSettings,
+    state: Mutex<JwksState>,
+    fetching: tokio::sync::Mutex<()>,
+    warned_at: Mutex<Option<Instant>>,
+}
+
+impl std::fmt::Debug for JwksVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwksVerifier")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl JwksVerifier {
-    /// Creates a verifier pointing at `<director_url>/v1/jwks.json`.
+    /// Creates a verifier that has not fetched anything yet.
     #[must_use]
-    pub fn new(director_url: &str, http: reqwest::Client) -> Self {
-        let base = director_url.trim_end_matches('/');
+    pub fn new(director_url: &str, http: reqwest::Client, settings: JwksSettings) -> Self {
         Self {
-            jwks_url: format!("{base}/v1/jwks.json"),
+            url: format!("{}/v1/jwks.json", director_url.trim_end_matches('/')),
             http,
-            cache: RwLock::new(None),
+            settings,
+            state: Mutex::new(JwksState::Unloaded {
+                retry_at: None,
+                backoff: settings.initial_backoff_min,
+            }),
+            fetching: tokio::sync::Mutex::new(()),
+            warned_at: Mutex::new(None),
         }
     }
 
-    /// Verifies a token using the cached JWK (refetching on cache miss).
+    fn state(&self) -> JwksState {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether a key set is cached and still within its trust window.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        match self.state() {
+            JwksState::Unloaded { .. } => false,
+            JwksState::Loaded { fetched_at, .. } => fetched_at.elapsed() <= self.settings.max_stale,
+        }
+    }
+
+    /// Verifies a token, fetching keys when the cached set cannot judge it.
     ///
     /// # Errors
-    /// Returns [`AuthError::InvalidToken`], [`AuthError::JwksUnavailable`] or
-    /// check-related auth errors.
+    /// Returns [`AuthError::KeysUnavailable`] when nothing could be decided, and
+    /// the specific refusal otherwise.
     pub async fn verify(&self, token: &str) -> Result<CapabilityClaims, AuthError> {
-        let header =
-            decode_header(token).map_err(|err| AuthError::InvalidToken(err.to_string()))?;
-        ensure_es256(&header.alg)?;
-        let key = self.resolve_key(header.kid.as_deref()).await?;
-        decode_and_validate(token, &key.key)
+        let kid = token_kid(token)?;
+        let mut fetched_here = false;
+        loop {
+            let (keys, fetched_at, failed_at) = match self.state() {
+                JwksState::Loaded {
+                    keys,
+                    fetched_at,
+                    failed_at,
+                } => (keys, fetched_at, failed_at),
+                JwksState::Unloaded { retry_at, .. } => {
+                    let due = retry_at.is_none_or(|at| Instant::now() >= at);
+                    if fetched_here || !due || !self.fetch().await {
+                        return Err(AuthError::KeysUnavailable);
+                    }
+                    fetched_here = true;
+                    continue;
+                }
+            };
+            let stale = fetched_at.elapsed() > self.settings.max_stale;
+            let known = keys.iter().any(|key| key.jwk.kid == kid);
+            if known && !stale {
+                return verify_with(&keys, token);
+            }
+            let cooling = failed_at.is_some_and(|at| at.elapsed() < self.settings.retry_cooldown);
+            let just_fetched = fetched_at.elapsed() < self.settings.min_refetch_interval;
+            if !fetched_here && !cooling && (!just_fetched || stale) && self.fetch().await {
+                fetched_here = true;
+                continue;
+            }
+            // No fresher set could be obtained. A set the Director did serve that
+            // lacks the key is an answer; a failed fetch leaves the token unjudged.
+            let unjudged = stale
+                || matches!(
+                    self.state(),
+                    JwksState::Loaded {
+                        failed_at: Some(_),
+                        ..
+                    }
+                );
+            return Err(if unjudged {
+                AuthError::KeysUnavailable
+            } else {
+                AuthError::UnknownKey
+            });
+        }
     }
 
-    async fn resolve_key(&self, kid: Option<&str>) -> Result<Arc<CachedJwk>, AuthError> {
-        if let Some(cached) = self.cache.read().await.clone()
-            && (kid.is_none() || cached.kid.as_deref() == kid)
+    /// Fetches the key set once, sharing the request between concurrent callers.
+    /// Returns whether a usable set is now cached from this or a concurrent fetch.
+    async fn fetch(&self) -> bool {
+        let asked_at = Instant::now();
+        let _single = self.fetching.lock().await;
+        if let JwksState::Loaded { fetched_at, .. } = self.state()
+            && fetched_at >= asked_at
         {
-            return Ok(cached);
+            return true;
         }
-        let mut last_error = String::from("no attempt made");
-        for attempt in 0..5_u32 {
-            match self.fetch_key(kid).await {
-                Ok(key) => {
-                    let key = Arc::new(key);
-                    *self.cache.write().await = Some(key.clone());
-                    return Ok(key);
-                }
-                Err(err) => {
-                    last_error = err;
-                    if attempt < 4 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
+        let fetched = self.request().await;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match fetched {
+            Ok(keys) => {
+                *state = JwksState::Loaded {
+                    keys,
+                    fetched_at: Instant::now(),
+                    failed_at: None,
+                };
+                true
+            }
+            Err(reason) => {
+                let (next, quiet_for) = match &*state {
+                    JwksState::Unloaded { backoff, .. } => (
+                        JwksState::Unloaded {
+                            retry_at: Some(Instant::now() + *backoff),
+                            backoff: backoff
+                                .saturating_mul(2)
+                                .min(self.settings.initial_backoff_max),
+                        },
+                        self.settings.initial_backoff_max.saturating_mul(5),
+                    ),
+                    JwksState::Loaded {
+                        keys, fetched_at, ..
+                    } => (
+                        JwksState::Loaded {
+                            keys: Arc::clone(keys),
+                            fetched_at: *fetched_at,
+                            failed_at: Some(Instant::now()),
+                        },
+                        self.settings.retry_cooldown,
+                    ),
+                };
+                *state = next;
+                drop(state);
+                self.warn_throttled(&reason, quiet_for);
+                false
             }
         }
-        Err(AuthError::JwksUnavailable(last_error))
     }
 
-    async fn fetch_key(&self, kid: Option<&str>) -> Result<CachedJwk, String> {
+    fn warn_throttled(&self, reason: &str, quiet_for: Duration) {
+        let mut warned_at = self
+            .warned_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if warned_at.is_none_or(|at| at.elapsed() >= quiet_for) {
+            *warned_at = Some(Instant::now());
+            tracing::warn!(url = %self.url, reason, "could not fetch verification keys");
+        }
+    }
+
+    /// One request. A response that is not a well-formed, non-empty ES256 key
+    /// set is a failure, so it never replaces the last good set.
+    async fn request(&self) -> Result<Arc<[VerifyKey]>, String> {
         let response = self
             .http
-            .get(&self.jwks_url)
+            .get(&self.url)
+            .timeout(self.settings.request_timeout)
             .send()
             .await
-            .map_err(|err| err.to_string())?
-            .error_for_status()
-            .map_err(|err| err.to_string())?;
-        let set: JwkSet = response.json().await.map_err(|err| err.to_string())?;
-        let jwk = match kid {
-            Some(kid) => set
-                .find(kid)
-                .or_else(|| set.keys.first())
-                .ok_or_else(|| format!("no JWK for kid {kid}"))?,
-            None => set.keys.first().ok_or_else(|| "empty JWK set".to_owned())?,
-        };
-        let key = DecodingKey::from_jwk(jwk).map_err(|err| err.to_string())?;
-        Ok(CachedJwk {
-            kid: jwk.common.key_id.clone(),
-            key,
-        })
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "timeout".to_owned()
+                } else {
+                    "unreachable".to_owned()
+                }
+            })?;
+        if !response.status().is_success() {
+            return Err(format!("status {}", response.status().as_u16()));
+        }
+        let set: JwksView = response
+            .json()
+            .await
+            .map_err(|_| "malformed key set".to_owned())?;
+        let keys = set
+            .keys
+            .into_iter()
+            .map(VerifyKey::from_jwk)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "unusable key in set".to_owned())?;
+        if keys.is_empty() {
+            Err("empty key set".to_owned())
+        } else {
+            Ok(keys.into())
+        }
+    }
+
+    /// Keeps the key set fresh until `cancel` fires, so a Cell that verifies
+    /// nothing for a while still follows key rotations and stays ready.
+    pub async fn run_refresher(self: Arc<Self>, cancel: CancellationToken) {
+        loop {
+            let wait = match self.state() {
+                JwksState::Unloaded { retry_at, .. } => retry_at.map_or(Duration::ZERO, |at| {
+                    at.saturating_duration_since(Instant::now())
+                }),
+                JwksState::Loaded {
+                    fetched_at,
+                    failed_at,
+                    ..
+                } => match failed_at {
+                    Some(at) => self.settings.retry_cooldown.saturating_sub(at.elapsed()),
+                    None => self
+                        .settings
+                        .refresh_interval
+                        .saturating_sub(fetched_at.elapsed()),
+                },
+            };
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            self.fetch().await;
+        }
     }
 }
 
-/// Token verifier used by Cells: local authority in combined mode, JWKS otherwise.
-#[derive(Clone)]
+/// How a role verifies tokens.
+#[derive(Debug, Clone)]
 pub enum TokenVerifier {
-    /// Combined mode: shares the Director's signing authority directly.
+    /// With the signing authority itself (director and combined roles).
     Local(Arc<TokenAuthority>),
-    /// Separated mode: verifies against the Director's JWKS endpoint.
+    /// Against the Director's published keys (cell role).
     Jwks(Arc<JwksVerifier>),
 }
 
 impl TokenVerifier {
-    /// Verifies a token and returns its validated claims.
+    /// Verifies a token.
     ///
     /// # Errors
-    /// Returns [`AuthError`] when signature or claim validation fails.
+    /// Returns why the token was not accepted.
     pub async fn verify(&self, token: &str) -> Result<CapabilityClaims, AuthError> {
         match self {
             Self::Local(authority) => authority.verify(token),
             Self::Jwks(verifier) => verifier.verify(token).await,
+        }
+    }
+
+    /// Whether tokens can currently be judged.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Jwks(verifier) => verifier.is_ready(),
         }
     }
 }

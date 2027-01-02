@@ -1,4 +1,6 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
+import type { ActiveLease } from "./ActiveLease";
+import type { SeatFeed } from "./SeatFeed";
 
 /**
  * Cell → Director heartbeat payload.
@@ -13,26 +15,34 @@ protocol_version: number,
  */
 cell_id: string, 
 /**
- * URL dialers use to reach the Cell data plane (e.g. `ws://host:port`).
+ * URL dialers and hosts use to reach the Cell data plane.
  */
 advertise_url: string, 
 /**
- * URL the Director uses for internal pushes (e.g. `http://host:port`).
+ * URL the Director uses for internal pushes.
  */
 internal_url: string, 
 /**
- * Maximum concurrent splices across all endpoints on this Cell.
+ * Maximum concurrent splices on this Cell (non-zero).
  */
 capacity: number, 
+/**
+ * Maximum hosts this Cell accepts (non-zero).
+ */
+max_hosts: number, 
 /**
  * Currently active splices on this Cell.
  */
 active_splices: number, 
 /**
- * Endpoints currently registered via Control connections on this Cell.
+ * Whether the Cell can verify credentials and serve traffic.
  */
-endpoints: Array<string>, 
+ready: boolean, 
 /**
- * Whether the Cell is draining.
+ * Page of the Cell's seat feed.
  */
-draining: boolean, };
+seats: SeatFeed, 
+/**
+ * A bounded window of the splices the Cell is carrying.
+ */
+active_leases?: Array<ActiveLease>, };

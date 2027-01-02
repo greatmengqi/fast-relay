@@ -1,4 +1,4 @@
-//! Small dependency-free hex codec used for handshake public keys and random ids.
+//! Dependency-free hex codec used for handshake messages, public keys and random ids.
 
 use crate::ProtoError;
 
@@ -24,23 +24,29 @@ fn hex_digit(nibble: u8) -> char {
 /// Decodes a hexadecimal string into raw bytes.
 ///
 /// # Errors
-/// Returns [`ProtoError::InvalidHex`] when the input has odd length or contains
-/// characters outside `[0-9a-fA-F]`.
+/// Returns [`ProtoError::InvalidHex`] for odd lengths or non-hex characters.
 pub fn decode(input: &str) -> Result<Vec<u8>, ProtoError> {
     let raw = input.as_bytes();
     if !raw.len().is_multiple_of(2) {
         return Err(ProtoError::InvalidHex("odd number of hex digits".into()));
     }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        let Ok([hi_byte, lo_byte]) = <[u8; 2]>::try_from(pair) else {
-            return Err(ProtoError::InvalidHex("odd number of hex digits".into()));
-        };
-        let hi = nibble(hi_byte)?;
-        let lo = nibble(lo_byte)?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
+    raw.chunks_exact(2)
+        .map(|pair| match pair {
+            [hi, lo] => Ok((nibble(*hi)? << 4) | nibble(*lo)?),
+            _ => Err(ProtoError::InvalidHex("odd number of hex digits".into())),
+        })
+        .collect()
+}
+
+/// Decodes exactly `N` bytes of hexadecimal.
+///
+/// # Errors
+/// Returns [`ProtoError::InvalidHex`] when the input is not `2 * N` hex digits.
+pub fn decode_array<const N: usize>(input: &str) -> Result<[u8; N], ProtoError> {
+    let raw = decode(input)?;
+    let len = raw.len();
+    raw.try_into()
+        .map_err(|_| ProtoError::InvalidHex(format!("expected {N} bytes, got {len}")))
 }
 
 fn nibble(byte: u8) -> Result<u8, ProtoError> {

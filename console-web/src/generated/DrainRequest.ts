@@ -5,6 +5,7 @@
  */
 export type DrainRequest = { 
 /**
- * Optional grace deadline in milliseconds after which remaining splices are closed.
+ * Milliseconds after which remaining splices are closed. Absent: the
+ * Director's configured default, which may be "never".
  */
-deadline_ms?: number, };
+grace_ms?: number | null, };

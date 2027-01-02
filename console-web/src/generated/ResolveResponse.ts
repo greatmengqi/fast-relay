@@ -9,11 +9,11 @@ export type ResolveResponse = {
  */
 endpoint_id: string, 
 /**
- * Cell chosen by the Director.
+ * Cell holding the host's seat.
  */
 cell_id: string, 
 /**
- * WebSocket base URL of the chosen Cell (e.g. `ws://127.0.0.1:9101`).
+ * WebSocket base URL of that Cell.
  */
 cell_url: string, 
 /**
@@ -21,7 +21,7 @@ cell_url: string,
  */
 lease_id: string, 
 /**
- * Short-TTL ES256 lease token accepted by the Cell's splice endpoint.
+ * Short-TTL lease token accepted by the Cell's splice endpoint.
  */
 lease_token: string, 
 /**
@@ -29,6 +29,6 @@ lease_token: string,
  */
 expires_at_unix_ms: number, 
 /**
- * Routing epoch for the endpoint (increments when the route moves).
+ * Route epoch of the endpoint.
  */
 epoch: number, };

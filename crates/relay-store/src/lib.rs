@@ -1,39 +1,42 @@
-//! Persistent state layer for fast-relay.
+//! Authoritative state of a fast-relay deployment.
 //!
-//! V1 ships a SQLite implementation behind the [`RelayStore`] trait. The trait is
-//! object-safe and asynchronous (boxed futures) so a PostgreSQL backend can be
-//! plugged in without touching `relay-core`: every SQL statement in
-//! `migrations/0001_init.sql` uses portable column types and no SQLite-only
-//! syntax.
+//! Directors keep nothing in memory that another Director could not read back
+//! from here. [`PostgresStore`] is the shared store of a multi-Director
+//! deployment; [`SqliteStore`] serves a single node. Both run the same engine
+//! over a small set of SQL primitives, so placement, fencing, seat
+//! reconciliation and admission behave identically on either.
 
+pub mod admission;
+mod delegate;
+mod dialect;
+mod engine;
 pub mod models;
+mod portable;
+pub mod postgres;
+pub mod seat;
 pub mod sqlite;
+pub mod txn;
+pub mod url;
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
-use relay_proto::LeaseGrant;
+use relay_proto::{LeaseGrant, LeaseKind};
 
-pub use models::{CellHeartbeat, CellRecord, LeaseRecord, RouteRecord, RouteResolution};
-pub use sqlite::SqliteStore;
-
-/// SQLite WAL checkpoint mode requested by store maintenance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WalCheckpointMode {
-    /// Copies eligible WAL frames without blocking active readers or writers.
-    Passive,
-    /// Copies all WAL frames and truncates the WAL file once readers allow it.
-    Truncate,
-}
-
-impl WalCheckpointMode {
-    pub(crate) const fn sql(self) -> &'static str {
-        match self {
-            Self::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
-            Self::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
-        }
-    }
-}
+pub use admission::AdmissionError;
+pub use models::{
+    AdmissionApplied, AdmissionChange, AdmissionInspection, AdmissionIntent, AssignInput,
+    AssignOutcome, CellHeartbeat, CellRecord, DrainChange, HeartbeatOutcome, IntentState,
+    LeaseCheck, LeaseRecord, MaintenancePolicy, MaintenanceReport, Placement, ResolveOutcome,
+    RouteRecord,
+};
+pub use postgres::{PgBackend, PostgresStore};
+pub use sqlite::{SqliteBackend, SqliteStore};
+pub use txn::{DbError, FailureClass, RetryPolicy};
+pub use url::{DatabaseTarget, redact_database_url};
 
 /// Boxed future returned by [`RelayStore`] methods.
 pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
@@ -41,10 +44,10 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>>
 /// Errors returned by the state layer.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// Underlying database error.
-    #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
-    /// Migration failure.
+    /// A classified database failure.
+    #[error(transparent)]
+    Database(#[from] DbError),
+    /// Schema migration failed.
     #[error("migration error: {0}")]
     Migration(String),
     /// Filesystem error while preparing the database path.
@@ -53,62 +56,164 @@ pub enum StoreError {
     /// Invalid store configuration.
     #[error("configuration error: {0}")]
     Config(String),
+    /// An admission selector rule refused the operation.
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
+    /// An unknown Cell reported after operators took control of admission.
+    #[error("cell {0:?} is not admitted; add it through the admission selector")]
+    CellNotAdmitted(String),
+    /// A stored value could not be interpreted.
+    #[error("corrupt stored value: {0}")]
+    Corrupt(String),
 }
 
-/// Abstract state store shared by the Director and the combined role.
+impl StoreError {
+    /// Whether the caller may simply try again later.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        match self {
+            Self::Database(error) => matches!(
+                error.class,
+                FailureClass::Retryable
+                    | FailureClass::StalePlan
+                    | FailureClass::LostReply
+                    | FailureClass::Unavailable
+            ),
+            Self::Migration(_)
+            | Self::Io(_)
+            | Self::Config(_)
+            | Self::Admission(_)
+            | Self::CellNotAdmitted(_)
+            | Self::Corrupt(_) => false,
+        }
+    }
+}
+
+/// Connection pool and timeout settings of the PostgreSQL store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolSettings {
+    /// Maximum pooled connections.
+    pub max_connections: NonZeroU32,
+    /// How long a caller waits for a free connection.
+    pub acquire_timeout: Duration,
+    /// Server-side limit on one statement.
+    pub statement_timeout: Duration,
+    /// Server-side limit on waiting for a lock.
+    pub lock_timeout: Duration,
+    /// Server closes sessions idle longer than this; `None` leaves them open.
+    pub idle_session_timeout: Option<Duration>,
+}
+
+impl Default for PoolSettings {
+    fn default() -> Self {
+        Self {
+            max_connections: NonZeroU32::new(16).unwrap_or(NonZeroU32::MIN),
+            acquire_timeout: Duration::from_secs(5),
+            statement_timeout: Duration::from_secs(5),
+            lock_timeout: Duration::from_secs(1),
+            idle_session_timeout: Some(Duration::from_secs(600)),
+        }
+    }
+}
+
+impl PoolSettings {
+    /// Checks every bound.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Config`] naming the first setting out of range.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        let within = |name: &str, value: Duration, min: Duration, max: Duration| {
+            if value < min || value > max {
+                Err(StoreError::Config(format!(
+                    "{name} must be between {min:?} and {max:?}"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        if self.max_connections.get() > 1_000 {
+            return Err(StoreError::Config(
+                "max_connections must be at most 1000".into(),
+            ));
+        }
+        let second = Duration::from_secs(1);
+        within(
+            "acquire_timeout",
+            self.acquire_timeout,
+            Duration::from_millis(50),
+            60 * second,
+        )?;
+        within(
+            "statement_timeout",
+            self.statement_timeout,
+            Duration::from_millis(50),
+            300 * second,
+        )?;
+        within(
+            "lock_timeout",
+            self.lock_timeout,
+            Duration::from_millis(10),
+            self.statement_timeout,
+        )?;
+        self.idle_session_timeout.map_or(Ok(()), |idle| {
+            within("idle_session_timeout", idle, second, 86_400 * second)
+        })
+    }
+}
+
+/// Authoritative store shared by Directors.
 pub trait RelayStore: Send + Sync + 'static {
-    /// Inserts or refreshes a Cell heartbeat and synchronises its endpoint routes.
-    fn upsert_cell_heartbeat<'a>(&'a self, hb: &'a CellHeartbeat) -> StoreFuture<'a, CellRecord>;
+    /// Round-trips one trivial statement.
+    fn ping(&self) -> StoreFuture<'_, ()>;
 
-    /// Marks Cells whose last heartbeat is older than `cutoff_ms` as unhealthy and
-    /// removes their endpoint routes. Returns the affected Cell ids.
-    fn reap_unhealthy_cells<'a>(
-        &'a self,
-        cutoff_ms: u64,
-        now_ms: u64,
-    ) -> StoreFuture<'a, Vec<String>>;
+    /// Applies a Cell heartbeat: liveness, seat page, fencing, revocation reconcile.
+    fn heartbeat<'a>(&'a self, hb: &'a CellHeartbeat) -> StoreFuture<'a, HeartbeatOutcome>;
 
-    /// Lists all known Cells ordered by id.
+    /// Lists all Cells ordered by id.
     fn list_cells(&self) -> StoreFuture<'_, Vec<CellRecord>>;
 
-    /// Fetches one Cell by id.
+    /// Fetches one Cell.
     fn get_cell<'a>(&'a self, cell_id: &'a str) -> StoreFuture<'a, Option<CellRecord>>;
 
-    /// Sets the draining flag of a Cell.
-    fn set_cell_draining<'a>(
+    /// Drains or undrains a Cell. Returns the Cell afterwards, if it exists.
+    fn set_cell_drain<'a>(
         &'a self,
         cell_id: &'a str,
-        draining: bool,
+        change: DrainChange,
         now_ms: u64,
     ) -> StoreFuture<'a, Option<CellRecord>>;
 
-    /// Lists all endpoint routes ordered by endpoint id.
+    /// Lists all routes ordered by endpoint id.
     fn list_routes(&self) -> StoreFuture<'_, Vec<RouteRecord>>;
 
-    /// Synchronises the endpoint set reported by a Cell and updates sticky routes.
-    fn sync_cell_routes<'a>(
-        &'a self,
-        cell_id: &'a str,
-        endpoints: &'a [String],
-        now_ms: u64,
-    ) -> StoreFuture<'a, ()>;
-
-    /// Resolves an endpoint to a healthy, non-draining Cell, preferring the sticky
-    /// primary route and failing over to another candidate when needed.
+    /// Answers where an endpoint is, without taking any lock.
     fn resolve_route<'a>(
         &'a self,
         endpoint_id: &'a str,
-        now_ms: u64,
         healthy_after_ms: u64,
-    ) -> StoreFuture<'a, Option<RouteResolution>>;
+    ) -> StoreFuture<'a, ResolveOutcome>;
 
-    /// Persists a new lease.
+    /// Places a host and records its control ticket lease.
+    fn assign_route<'a>(&'a self, input: &'a AssignInput) -> StoreFuture<'a, AssignOutcome>;
+
+    /// Records a lease.
     fn insert_lease<'a>(&'a self, lease: &'a LeaseGrant) -> StoreFuture<'a, ()>;
 
-    /// Fetches a lease by id.
+    /// Fetches a lease.
     fn get_lease<'a>(&'a self, lease_id: &'a str) -> StoreFuture<'a, Option<LeaseRecord>>;
 
-    /// Revokes a single lease. Returns `true` if the lease transitioned to revoked.
+    /// Judges a lease presented to a Cell.
+    fn verify_lease<'a>(
+        &'a self,
+        lease_id: &'a str,
+        kind: LeaseKind,
+        endpoint_id: &'a str,
+        cell_id: &'a str,
+        route_epoch: u64,
+        now_ms: u64,
+    ) -> StoreFuture<'a, LeaseCheck>;
+
+    /// Revokes one lease. Returns `true` if it was active.
     fn revoke_lease<'a>(
         &'a self,
         lease_id: &'a str,
@@ -116,27 +221,84 @@ pub trait RelayStore: Send + Sync + 'static {
         now_ms: u64,
     ) -> StoreFuture<'a, bool>;
 
-    /// Revokes every active lease for an endpoint. Returns the number of leases revoked.
-    fn revoke_endpoint_leases<'a>(
+    /// Revokes every active lease of an endpoint. Returns how many.
+    fn revoke_endpoint<'a>(
         &'a self,
         endpoint_id: &'a str,
         reason: &'a str,
         now_ms: u64,
     ) -> StoreFuture<'a, u64>;
 
-    /// Counts leases that are neither revoked nor expired.
-    fn count_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, u64>;
+    /// Counts unexpired, unrevoked leases of a kind, optionally on one Cell.
+    fn count_active_leases<'a>(
+        &'a self,
+        kind: LeaseKind,
+        cell_id: Option<&'a str>,
+        now_ms: u64,
+    ) -> StoreFuture<'a, u64>;
 
-    /// Deletes expired unrevoked leases and revoked leases older than `retention_ms`.
-    fn cleanup_expired_leases<'a>(&'a self, now_ms: u64, retention_ms: u64)
-    -> StoreFuture<'a, u64>;
+    /// Lists up to `limit` unexpired, unrevoked leases, oldest first.
+    fn list_active_leases(&self, now_ms: u64, limit: u32) -> StoreFuture<'_, Vec<LeaseRecord>>;
 
-    /// Runs a WAL checkpoint in the requested mode.
-    fn checkpoint_wal(&self, mode: WalCheckpointMode) -> StoreFuture<'_, ()>;
-
-    /// Lists leases that are neither revoked nor expired, oldest first.
-    fn list_active_leases<'a>(&'a self, now_ms: u64) -> StoreFuture<'a, Vec<LeaseRecord>>;
-
-    /// Counts revocation log entries.
+    /// Counts retained revocation records.
     fn count_revocations(&self) -> StoreFuture<'_, u64>;
+
+    /// Revokes a host-base token by `jti` until it would have expired anyway.
+    fn revoke_token<'a>(
+        &'a self,
+        jti: &'a str,
+        reason: &'a str,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> StoreFuture<'a, bool>;
+
+    /// Whether a token `jti` is revoked.
+    fn is_token_revoked<'a>(&'a self, jti: &'a str) -> StoreFuture<'a, bool>;
+
+    /// Reads the admission selector and, optionally, one recorded attempt.
+    fn inspect_admission<'a>(
+        &'a self,
+        attempt_id: Option<&'a str>,
+    ) -> StoreFuture<'a, AdmissionInspection>;
+
+    /// Sets one Cell's admission state. Only allowed before the first selector change.
+    fn set_cell_admission<'a>(
+        &'a self,
+        cell_id: &'a str,
+        state: relay_proto::CellAdmissionState,
+        now_ms: u64,
+    ) -> StoreFuture<'a, ()>;
+
+    /// Compare-and-sets the admission selector.
+    fn apply_admission<'a>(
+        &'a self,
+        change: &'a AdmissionChange,
+        now_ms: u64,
+    ) -> StoreFuture<'a, AdmissionApplied>;
+
+    /// Admits new Cells as `migration_only`.
+    fn add_migration_cells<'a>(
+        &'a self,
+        attempt_id: &'a str,
+        expected_generation: u64,
+        cell_ids: &'a [String],
+        now_ms: u64,
+    ) -> StoreFuture<'a, AdmissionApplied>;
+
+    /// Runs one maintenance pass unless another Director holds the maintenance lock.
+    fn maintain<'a>(&'a self, policy: &'a MaintenancePolicy) -> StoreFuture<'a, MaintenanceReport>;
+}
+
+/// Opens the store a deployment is configured with.
+///
+/// # Errors
+/// Returns [`StoreError`] when the database cannot be reached or migrated.
+pub async fn open_store(
+    target: &DatabaseTarget,
+    pool: &PoolSettings,
+) -> Result<Arc<dyn RelayStore>, StoreError> {
+    match target {
+        DatabaseTarget::Postgres(url) => Ok(Arc::new(PostgresStore::connect(url, pool).await?)),
+        DatabaseTarget::Sqlite(path) => Ok(Arc::new(SqliteStore::open(path).await?)),
+    }
 }

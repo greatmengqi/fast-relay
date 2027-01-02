@@ -1,22 +1,40 @@
-//! Server configuration types.
+//! One validated configuration for every serving role.
+//!
+//! Settings are layered: command line over `FAST_RELAY_*` environment over a
+//! TOML file over the defaults below. Every tunable lives in [`ServerConfig`],
+//! so no module carries a limit or timeout of its own, and
+//! [`ServerConfig::validate`] rejects a bad combination before anything listens.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
-/// Role a `fast-relay serve` process plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use relay_store::{DatabaseTarget, PoolSettings, redact_database_url};
+use serde::Deserialize;
+
+use crate::cors::CorsConfig;
+use crate::error::CoreError;
+use crate::rate_limit::TrustedProxy;
+
+/// Prefix of every environment variable read by [`ConfigLayer::from_env`].
+pub const ENV_PREFIX: &str = "FAST_RELAY_";
+
+/// Role a server process plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Single-process Director + Cell (local development / single host).
+    /// Director and Cell in one process (a single node).
     Combined,
-    /// Control plane only: heartbeats, routing, leases, admin APIs.
+    /// Control plane only.
     Director,
-    /// Data plane only: Control registration and blind splice forwarding.
+    /// Data plane only.
     Cell,
 }
 
 impl Role {
-    /// Stable lowercase role label.
+    /// Stable lowercase label.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -48,245 +66,788 @@ impl FromStr for Role {
     }
 }
 
-/// Runtime configuration for all three serving roles.
-#[derive(Debug, Clone)]
-pub struct ServerConfig {
-    /// Role to run.
-    pub role: Role,
-    /// Listen address (port `0` picks an ephemeral port).
-    pub listen_addr: SocketAddr,
-    /// Directory holding the SQLite database and the ES256 signing key.
-    pub data_dir: PathBuf,
-    /// Cell identifier (ignored by a pure Director).
-    pub cell_id: String,
-    /// Director base HTTP URL. Required for `Role::Cell`, unused otherwise.
-    pub director_url: Option<String>,
-    /// Override for the dialer-facing Cell WebSocket base URL.
-    pub advertise_url: Option<String>,
-    /// Override for the Director-to-Cell internal HTTP base URL.
-    pub internal_url: Option<String>,
-    /// Shared secret authenticating Director ↔ Cell internal calls.
-    /// Empty means "generate a random one" (combined only).
-    pub internal_secret: String,
-    /// Optional admin secret accepted via `x-fast-relay-admin-secret`.
-    pub admin_secret: Option<String>,
-    /// Cell heartbeat interval in milliseconds.
-    pub heartbeat_interval_ms: u64,
-    /// A Cell is removed from routing when its last heartbeat is older than this.
-    pub cell_timeout_ms: u64,
-    /// TTL in seconds of leases issued by `/v1/resolve`.
-    pub lease_ttl_secs: u64,
-    /// Maximum concurrent inbound splices per endpoint.
-    pub max_splices_per_endpoint: usize,
-    /// Cell-advertised total splice capacity.
-    pub cell_capacity: u32,
-    /// How long the Cell waits for the host to dial back after `OpenSplice`.
-    pub host_timeout_ms: u64,
-    /// Optional PEM certificate chain path enabling native TLS (HTTPS + WSS).
-    pub tls_cert_path: Option<PathBuf>,
-    /// Optional PEM private key path enabling native TLS (HTTPS + WSS).
-    pub tls_key_path: Option<PathBuf>,
-    /// Whether pre-auth IP and global rate limiting is enabled.
-    pub rate_limit_enabled: bool,
-    /// Sustained global requests per second allowed across all clients.
-    pub rate_limit_global_per_second: u32,
-    /// Global burst capacity.
-    pub rate_limit_global_burst: u32,
-    /// Sustained requests per second allowed per client IP.
-    pub rate_limit_per_ip_per_second: u32,
-    /// Per-client-IP burst capacity.
-    pub rate_limit_per_ip_burst: u32,
-    /// Maximum accepted HTTP request body size in bytes.
-    pub max_request_body_bytes: usize,
-    /// Per-request HTTP timeout in milliseconds.
-    pub request_timeout_ms: u64,
-    /// Idle timeout for host Control WebSocket sessions in milliseconds.
-    pub control_idle_timeout_ms: u64,
-    /// Explicit CORS origins allowed to call the Director API from a browser.
-    /// Empty means CORS headers are never emitted.
-    pub cors_origins: Vec<String>,
-    /// Optional directory containing a built `console-web` bundle to serve at `/ui`.
-    pub ui_dir: Option<PathBuf>,
+/// A list setting: a TOML array, or comma-separated text on the command line and in the environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct List(pub Vec<String>);
+
+impl FromStr for List {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        ))
+    }
 }
 
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            role: Role::Combined,
-            listen_addr: "127.0.0.1:9000"
-                .parse()
-                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 9000))),
-            data_dir: PathBuf::from(".fast-relay"),
-            cell_id: "cell-local".to_owned(),
-            director_url: None,
-            advertise_url: None,
-            internal_url: None,
-            internal_secret: String::new(),
-            admin_secret: None,
-            heartbeat_interval_ms: 500,
-            cell_timeout_ms: 5_000,
-            lease_ttl_secs: 30,
-            max_splices_per_endpoint: 4,
-            cell_capacity: 1024,
-            host_timeout_ms: 5_000,
-            tls_cert_path: None,
-            tls_key_path: None,
-            rate_limit_enabled: true,
-            rate_limit_global_per_second: 10_000,
-            rate_limit_global_burst: 20_000,
-            rate_limit_per_ip_per_second: 500,
-            rate_limit_per_ip_burst: 1_000,
-            max_request_body_bytes: 1024 * 1024,
-            request_timeout_ms: 30_000,
-            control_idle_timeout_ms: 75_000,
-            cors_origins: Vec::new(),
-            ui_dir: None,
+impl<'de> Deserialize<'de> for List {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Many(Vec<String>),
+            One(String),
+        }
+        Ok(match Either::deserialize(deserializer)? {
+            Either::Many(items) => Self(items),
+            Either::One(text) => text.parse().unwrap_or_default(),
+        })
+    }
+}
+
+impl std::ops::Deref for List {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+trait TomlLiteral {
+    fn toml(&self) -> String;
+}
+
+macro_rules! bare_literal {
+    ($($ty:ty),*) => { $(impl TomlLiteral for $ty { fn toml(&self) -> String { self.to_string() } })* };
+}
+bare_literal!(u64, bool, NonZeroU32);
+
+macro_rules! quoted_literal {
+    ($($ty:ty => |$value:ident| $text:expr),* $(,)?) => {
+        $(impl TomlLiteral for $ty {
+            fn toml(&self) -> String {
+                let $value = self;
+                format!("{:?}", $text)
+            }
+        })*
+    };
+}
+quoted_literal!(
+    String => |value| value.as_str(),
+    PathBuf => |value| value.display().to_string(),
+    SocketAddr => |value| value.to_string(),
+    Role => |value| value.as_str(),
+);
+
+impl TomlLiteral for List {
+    fn toml(&self) -> String {
+        format!(
+            "[{}]",
+            self.0
+                .iter()
+                .map(|item| format!("{item:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+/// Where a layer of textual settings comes from, which is how a bad value is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextSource {
+    Environment,
+    CommandLine,
+}
+
+impl TextSource {
+    /// What an operator typed to set `setting`.
+    fn spelling(self, setting: &str) -> String {
+        match self {
+            Self::Environment => format!("{ENV_PREFIX}{}", setting.to_ascii_uppercase()),
+            Self::CommandLine => format!("--{}", setting.replace('_', "-")),
         }
     }
 }
 
-impl ServerConfig {
-    /// Sets the role.
-    #[must_use]
-    pub const fn with_role(mut self, role: Role) -> Self {
-        self.role = role;
-        self
-    }
+fn parse_text<T: FromStr>(source: TextSource, setting: &str, raw: &str) -> Result<T, CoreError>
+where
+    T::Err: std::fmt::Display,
+{
+    raw.trim()
+        .parse()
+        .map_err(|error| CoreError::Config(format!("{}: {error}", source.spelling(setting))))
+}
 
-    /// Sets the listen address.
-    #[must_use]
-    pub const fn with_listen_addr(mut self, listen_addr: SocketAddr) -> Self {
-        self.listen_addr = listen_addr;
-        self
-    }
+/// One setting, as documentation and command lines present it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingDoc {
+    /// Name in the TOML file; upper-cased after `FAST_RELAY_` in the environment,
+    /// dashed after `--` on the command line.
+    pub name: &'static str,
+    /// What the setting is.
+    pub summary: &'static str,
+    /// Whether its value must never be printed.
+    pub secret: bool,
+}
 
-    /// Sets the data directory.
-    #[must_use]
-    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
-        self.data_dir = data_dir.into();
-        self
-    }
+/// Declares every setting once: its type, default, documentation and whether
+/// its value must never be printed.
+macro_rules! config_schema {
+    (
+        required { $( $(#[doc = $rdoc:literal])+ $rname:ident : $rty:ty = $rdefault:expr; )* }
+        optional { $( $(#[doc = $odoc:literal])+ $(#[secret = $secret:literal])? $oname:ident : $oty:ty = $oexample:literal; )* }
+    ) => {
+        /// Runtime configuration of a `fast-relay serve` process.
+        #[derive(Clone, PartialEq, Eq)]
+        pub struct ServerConfig {
+            $( $(#[doc = $rdoc])+ pub $rname: $rty, )*
+            $( $(#[doc = $odoc])+ pub $oname: Option<$oty>, )*
+        }
 
-    /// Sets the cell id.
-    #[must_use]
-    pub fn with_cell_id(mut self, cell_id: impl Into<String>) -> Self {
-        self.cell_id = cell_id.into();
-        self
-    }
+        impl Default for ServerConfig {
+            fn default() -> Self {
+                Self { $( $rname: $rdefault, )* $( $oname: None, )* }
+            }
+        }
 
-    /// Sets the Director base URL.
-    #[must_use]
-    pub fn with_director_url(mut self, url: impl Into<String>) -> Self {
-        self.director_url = Some(url.into());
-        self
-    }
+        impl std::fmt::Debug for ServerConfig {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let mut out = f.debug_struct("ServerConfig");
+                $( out.field(stringify!($rname), &self.$rname); )*
+                $( out.field(stringify!($oname), &config_schema!(@shown self.$oname $(, $secret)?)); )*
+                out.finish()
+            }
+        }
 
-    /// Sets the shared internal secret.
-    #[must_use]
-    pub fn with_internal_secret(mut self, secret: impl Into<String>) -> Self {
-        self.internal_secret = secret.into();
-        self
-    }
+        /// One source of settings; every field is optional.
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct ConfigLayer {
+            $( $(#[doc = $rdoc])+ pub $rname: Option<$rty>, )*
+            $( $(#[doc = $odoc])+ pub $oname: Option<$oty>, )*
+        }
 
-    /// Sets the per-endpoint splice quota.
-    #[must_use]
-    pub const fn with_max_splices_per_endpoint(mut self, max: usize) -> Self {
-        self.max_splices_per_endpoint = max;
-        self
-    }
+        impl ConfigLayer {
+            /// Reads each setting as text through `lookup`, which is given the setting's name.
+            fn from_text(source: TextSource, lookup: impl Fn(&str) -> Option<String>) -> Result<Self, CoreError> {
+                let mut layer = Self::default();
+                $(
+                    if let Some(raw) = lookup(stringify!($rname)) {
+                        layer.$rname = Some(parse_text(source, stringify!($rname), &raw)?);
+                    }
+                )*
+                $(
+                    if let Some(raw) = lookup(stringify!($oname)) {
+                        layer.$oname = Some(parse_text(source, stringify!($oname), &raw)?);
+                    }
+                )*
+                Ok(layer)
+            }
 
-    /// Sets the Cell heartbeat interval.
-    #[must_use]
-    pub const fn with_heartbeat_interval_ms(mut self, interval_ms: u64) -> Self {
-        self.heartbeat_interval_ms = interval_ms;
-        self
-    }
+            /// Overwrites the settings this layer carries.
+            pub fn apply(self, config: &mut ServerConfig) {
+                $( if let Some(value) = self.$rname { config.$rname = value; } )*
+                $( if let Some(value) = self.$oname { config.$oname = Some(value); } )*
+            }
+        }
 
-    /// Sets the Cell timeout used by the Director.
-    #[must_use]
-    pub const fn with_cell_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.cell_timeout_ms = timeout_ms;
-        self
-    }
+        /// Every setting, in the order the example file lists them.
+        #[must_use]
+        pub fn setting_docs() -> Vec<SettingDoc> {
+            vec![
+                $( SettingDoc { name: stringify!($rname), summary: concat!($($rdoc),+).trim_ascii(), secret: false }, )*
+                $( SettingDoc { name: stringify!($oname), summary: concat!($($odoc),+).trim_ascii(), secret: config_schema!(@secret $($secret)?) }, )*
+            ]
+        }
 
-    /// Enables TLS using the given PEM certificate chain and private key paths.
-    #[must_use]
-    pub fn with_tls(mut self, cert_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>) -> Self {
-        self.tls_cert_path = Some(cert_path.into());
-        self.tls_key_path = Some(key_path.into());
-        self
-    }
+        /// A commented TOML file listing every setting with its default.
+        #[must_use]
+        pub fn example_toml() -> String {
+            let defaults = ServerConfig::default();
+            let mut out = String::from(
+                "# fast-relay configuration.\n\
+                 # Precedence: command line > FAST_RELAY_* environment > this file > defaults.\n\
+                 # Every setting below shows its default; optional ones are commented out.\n",
+            );
+            $(
+                out.push('\n');
+                $( out.push_str(concat!("#", $rdoc, "\n")); )+
+                out.push_str(&format!("{} = {}\n", stringify!($rname), defaults.$rname.toml()));
+            )*
+            $(
+                out.push('\n');
+                $( out.push_str(concat!("#", $odoc, "\n")); )+
+                out.push_str(&format!("# {} = {}\n", stringify!($oname), $oexample));
+            )*
+            out
+        }
+    };
+    (@shown $value:expr, $secret:literal) => { $value.as_ref().map(|_| "***") };
+    (@shown $value:expr) => { $value };
+    (@secret $secret:literal) => { true };
+    (@secret) => { false };
+}
 
-    /// Enables or disables pre-auth rate limiting.
-    #[must_use]
-    pub const fn with_rate_limit_enabled(mut self, enabled: bool) -> Self {
-        self.rate_limit_enabled = enabled;
-        self
+config_schema! {
+    required {
+        /// Role to run: "combined", "director" or "cell".
+        role: Role = Role::Combined;
+        /// Address to listen on. Port 0 picks a free port.
+        listen_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 1], 9000));
+        /// Directory for the SQLite database and a generated signing key.
+        data_dir: PathBuf = PathBuf::from(".fast-relay");
+        /// Identifier of this Cell (cell and combined roles).
+        cell_id: String = "cell-local".to_owned();
+        /// Interval between Cell heartbeats, in milliseconds.
+        heartbeat_interval_ms: u64 = 500;
+        /// A Cell whose last heartbeat is older than this is unhealthy.
+        cell_timeout_ms: u64 = 5_000;
+        /// Lifetime of a dialer lease issued by /v1/resolve, in seconds.
+        lease_ttl_secs: u64 = 30;
+        /// Lifetime of a host control ticket issued by /v1/assign, in seconds.
+        host_ticket_ttl_secs: u64 = 3_600;
+        /// How long a Cell waits for a host to join a splice, in milliseconds.
+        host_timeout_ms: u64 = 5_000;
+        /// How long a new Control connection has to say hello and prove its key.
+        control_hello_timeout_ms: u64 = 5_000;
+        /// A Control connection silent for this long is closed.
+        control_idle_timeout_ms: u64 = 75_000;
+        /// After its credential expires a seat keeps existing splices this long.
+        expired_auth_grace_ms: u64 = 60_000;
+        /// Longest a seat is held past expiry while no verification key can be fetched.
+        keys_unavailable_grace_ms: u64 = 1_800_000;
+        /// Per-request HTTP timeout, in milliseconds.
+        request_timeout_ms: u64 = 30_000;
+        /// Deadline of one request between a Director and a Cell.
+        internal_request_timeout_ms: u64 = 5_000;
+        /// How long shutdown waits for connections and tasks to finish.
+        shutdown_grace_ms: u64 = 5_000;
+        /// How long a TLS handshake may take before the connection is dropped.
+        tls_handshake_timeout_ms: u64 = 5_000;
+        /// Maximum TLS handshakes in progress at once.
+        max_tls_handshakes: NonZeroU32 = nz(512);
+        /// Deadline of the readiness dependency probe, in milliseconds.
+        readiness_timeout_ms: u64 = 1_500;
+        /// How long a readiness verdict is reused, in milliseconds.
+        readiness_cache_ms: u64 = 1_000;
+        /// How long a failing dependency stays "ready" after its last success.
+        readiness_grace_ms: u64 = 0;
+        /// Maximum concurrent splices on this Cell.
+        cell_capacity: NonZeroU32 = nz(1_024);
+        /// Maximum hosts seated on this Cell.
+        cell_max_hosts: NonZeroU32 = nz(100_000);
+        /// Maximum concurrent splices per endpoint.
+        max_splices_per_endpoint: NonZeroU32 = nz(4);
+        /// Maximum HTTP request body, in bytes.
+        max_request_body_bytes: u64 = 1_048_576;
+        /// Maximum body of a Cell heartbeat, in bytes.
+        heartbeat_body_bytes: u64 = 4_194_304;
+        /// Whether pre-auth rate limiting is on.
+        rate_limit_enabled: bool = true;
+        /// Sustained requests per second across all clients.
+        rate_limit_global_per_second: NonZeroU32 = nz(10_000);
+        /// Burst allowed across all clients.
+        rate_limit_global_burst: NonZeroU32 = nz(20_000);
+        /// Sustained requests per second per client address.
+        rate_limit_per_ip_per_second: NonZeroU32 = nz(500);
+        /// Burst allowed per client address.
+        rate_limit_per_ip_burst: NonZeroU32 = nz(1_000);
+        /// Proxies (addresses or CIDRs) whose X-Forwarded-For entries are trusted.
+        trusted_proxies: List = List::default();
+        /// Shared secrets of ingresses allowed to sign the client address (current first).
+        ingress_secrets: List = List::default();
+        /// Cells notified of a revocation at the same time.
+        revoke_concurrency: NonZeroU32 = nz(16);
+        /// Deadline for one Cell to confirm a pushed revocation or drain.
+        revoke_cell_timeout_ms: u64 = 2_000;
+        /// Longest an admin request waits for Cells to confirm.
+        revoke_budget_ms: u64 = 5_000;
+        /// Interval between maintenance passes, in milliseconds.
+        maintenance_interval_ms: u64 = 1_000;
+        /// How long an unhealthy Cell keeps its seats and routes.
+        dead_cell_retention_ms: u64 = 600_000;
+        /// How long revocations are kept for reconciliation.
+        revocation_retention_ms: u64 = 604_800_000;
+        /// Longest a cached key set is trusted while the Director cannot be reached.
+        jwks_max_stale_ms: u64 = 1_800_000;
+        /// Pause between key fetches after one failed, once keys are cached.
+        jwks_retry_cooldown_ms: u64 = 30_000;
+        /// Interval of the background key refresh.
+        jwks_refresh_interval_ms: u64 = 300_000;
+        /// First retry delay while no key set was ever fetched.
+        jwks_initial_backoff_min_ms: u64 = 100;
+        /// Longest retry delay while no key set was ever fetched.
+        jwks_initial_backoff_max_ms: u64 = 1_000;
+        /// Deadline of one key fetch, in milliseconds.
+        jwks_request_timeout_ms: u64 = 2_000;
+        /// A key set fetched this recently is not fetched again for an unknown key id.
+        jwks_min_refetch_interval_ms: u64 = 1_000;
+        /// A splice direction making no progress for this long is closed.
+        splice_wedged_timeout_ms: u64 = 10_000;
+        /// Slowest drain rate a backpressured splice may sustain, in bytes per second.
+        splice_min_drain_bytes_per_sec: u64 = 65_536;
+        /// Frames queued per splice direction before the sender is paused.
+        splice_queue_frames: NonZeroU32 = nz(256);
+        /// Bytes queued per splice direction before the sender is paused.
+        splice_queue_bytes: u64 = 1_048_576;
+        /// Bytes queued across all splices before new frames are refused.
+        process_queued_bytes: u64 = 67_108_864;
+        /// Maximum PostgreSQL connections.
+        db_max_connections: NonZeroU32 = nz(16);
+        /// How long a request waits for a free database connection.
+        db_acquire_timeout_ms: u64 = 5_000;
+        /// PostgreSQL statement_timeout, in milliseconds.
+        db_statement_timeout_ms: u64 = 5_000;
+        /// PostgreSQL lock_timeout, in milliseconds.
+        db_lock_timeout_ms: u64 = 1_000;
+        /// Origins allowed to call the API from a browser. No wildcard.
+        cors_origins: List = List::default();
+        /// PEM files of additional keys whose tokens are still accepted.
+        verify_key_paths: List = List::default();
     }
-
-    /// Configures global and per-IP token-bucket rate limits.
-    #[must_use]
-    pub const fn with_rate_limits(
-        mut self,
-        global_per_second: u32,
-        global_burst: u32,
-        per_ip_per_second: u32,
-        per_ip_burst: u32,
-    ) -> Self {
-        self.rate_limit_global_per_second = global_per_second;
-        self.rate_limit_global_burst = global_burst;
-        self.rate_limit_per_ip_per_second = per_ip_per_second;
-        self.rate_limit_per_ip_burst = per_ip_burst;
-        self
-    }
-
-    /// Configures only the per-IP rate limit, keeping the global limit.
-    #[must_use]
-    pub const fn with_per_ip_rate_limit(mut self, per_second: u32, burst: u32) -> Self {
-        self.rate_limit_per_ip_per_second = per_second;
-        self.rate_limit_per_ip_burst = burst;
-        self
-    }
-
-    /// Sets the maximum HTTP request body size in bytes.
-    #[must_use]
-    pub const fn with_max_request_body_bytes(mut self, bytes: usize) -> Self {
-        self.max_request_body_bytes = bytes;
-        self
-    }
-
-    /// Sets the per-request HTTP timeout in milliseconds.
-    #[must_use]
-    pub const fn with_request_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.request_timeout_ms = timeout_ms;
-        self
-    }
-
-    /// Sets the Control WebSocket idle timeout in milliseconds.
-    #[must_use]
-    pub const fn with_control_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.control_idle_timeout_ms = timeout_ms;
-        self
-    }
-
-    /// Adds one explicit CORS origin.
-    #[must_use]
-    pub fn with_cors_origin(mut self, origin: impl Into<String>) -> Self {
-        self.cors_origins.push(origin.into());
-        self
-    }
-
-    /// Replaces the CORS allow-list with the provided origins.
-    #[must_use]
-    pub fn with_cors_origins(mut self, origins: impl IntoIterator<Item = String>) -> Self {
-        self.cors_origins = origins.into_iter().collect();
-        self
-    }
-
-    /// Serves a prebuilt `console-web` bundle from this directory at `/ui`.
-    #[must_use]
-    pub fn with_ui_dir(mut self, ui_dir: impl Into<PathBuf>) -> Self {
-        self.ui_dir = Some(ui_dir.into());
-        self
+    optional {
+        /// Database: postgres://, postgresql://, sqlite://<path> or a file path.
+        /// Defaults to a SQLite file under data_dir.
+        #[secret = "url"]
+        database_url: String = "\"postgres://relay:secret@db.example/fast_relay\"";
+        /// Base HTTP URL of the Director (cell role).
+        director_url: String = "\"https://director.example\"";
+        /// WebSocket base URL hosts and dialers use to reach this Cell.
+        advertise_url: String = "\"wss://cell-1.example\"";
+        /// HTTP base URL the Director uses to reach this Cell.
+        internal_url: String = "\"https://cell-1.internal.example\"";
+        /// Shared secret authenticating Director and Cell internal calls.
+        #[secret = "value"]
+        internal_secret: String = "\"change-me\"";
+        /// Optional secret accepted by admin endpoints instead of an admin token.
+        #[secret = "value"]
+        admin_secret: String = "\"change-me\"";
+        /// ES256 private key (PKCS#8 PEM) that signs tokens. Required with PostgreSQL.
+        signing_key_path: PathBuf = "\"/etc/fast-relay/signing-key.pem\"";
+        /// PEM certificate chain enabling HTTPS and WSS.
+        tls_cert_path: PathBuf = "\"/etc/fast-relay/tls-cert.pem\"";
+        /// PEM private key enabling HTTPS and WSS.
+        tls_key_path: PathBuf = "\"/etc/fast-relay/tls-key.pem\"";
+        /// Directory of a built console bundle to serve at /ui.
+        ui_dir: PathBuf = "\"/srv/fast-relay/console\"";
+        /// PostgreSQL idle_session_timeout, in milliseconds. Unset leaves idle sessions open.
+        db_idle_session_timeout_ms: u64 = "600000";
+        /// Grace given to a drain that names none, in milliseconds. Unset: a drain
+        /// never closes the splices a Cell still carries.
+        drain_default_grace_ms: u64 = "300000";
     }
 }
+
+const fn nz(value: u32) -> NonZeroU32 {
+    match NonZeroU32::new(value) {
+        Some(value) => value,
+        None => NonZeroU32::MIN,
+    }
+}
+
+impl ConfigLayer {
+    /// Reads `FAST_RELAY_<SETTING>` variables through `lookup`, which is given the variable's name.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Config`] naming the variable that failed to parse.
+    pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, CoreError> {
+        Self::from_text(TextSource::Environment, |setting| {
+            lookup(&TextSource::Environment.spelling(setting))
+        })
+    }
+
+    /// Reads command-line values through `lookup`, which is given the setting's name.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Config`] naming the flag that failed to parse.
+    pub fn from_flags(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, CoreError> {
+        Self::from_text(TextSource::CommandLine, lookup)
+    }
+
+    /// Parses a TOML configuration file.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Config`] for invalid TOML or an unknown setting.
+    pub fn from_toml(text: &str) -> Result<Self, CoreError> {
+        toml::from_str(text)
+            .map_err(|error| CoreError::Config(format!("invalid config file: {error}")))
+    }
+}
+
+/// A setting the store rejected is a configuration error like any other.
+fn store_setting(error: relay_store::StoreError) -> CoreError {
+    use relay_store::StoreError;
+    match error {
+        StoreError::Config(message) => CoreError::Config(message),
+        other @ (StoreError::Database(_)
+        | StoreError::Migration(_)
+        | StoreError::Io(_)
+        | StoreError::Admission(_)
+        | StoreError::CellNotAdmitted(_)
+        | StoreError::Corrupt(_)) => CoreError::Config(other.to_string()),
+    }
+}
+
+fn within(name: &str, value: u64, min: u64, max: u64) -> Result<(), CoreError> {
+    if (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(CoreError::Config(format!(
+            "{name} must be between {min} and {max}, got {value}"
+        )))
+    }
+}
+
+impl ServerConfig {
+    /// Resolves layers given from lowest to highest precedence and validates the result.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Config`] describing the first invalid setting.
+    pub fn from_layers(layers: impl IntoIterator<Item = ConfigLayer>) -> Result<Self, CoreError> {
+        let mut config = Self::default();
+        for layer in layers {
+            layer.apply(&mut config);
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Where the authoritative state lives.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Config`] for an unsupported `database_url`, without its password.
+    pub fn database_target(&self) -> Result<DatabaseTarget, CoreError> {
+        match &self.database_url {
+            Some(url) => DatabaseTarget::parse(url).map_err(store_setting),
+            None => Ok(DatabaseTarget::Sqlite(
+                self.data_dir.join("fast-relay.sqlite"),
+            )),
+        }
+    }
+
+    /// Connection pool settings of the PostgreSQL store.
+    #[must_use]
+    pub fn pool_settings(&self) -> PoolSettings {
+        PoolSettings {
+            max_connections: self.db_max_connections,
+            acquire_timeout: Duration::from_millis(self.db_acquire_timeout_ms),
+            statement_timeout: Duration::from_millis(self.db_statement_timeout_ms),
+            lock_timeout: Duration::from_millis(self.db_lock_timeout_ms),
+            idle_session_timeout: self.db_idle_session_timeout_ms.map(Duration::from_millis),
+        }
+    }
+
+    /// `database_url` with its password replaced, for logs.
+    #[must_use]
+    pub fn redacted_database_url(&self) -> Option<String> {
+        self.database_url.as_deref().map(redact_database_url)
+    }
+
+    /// Checks every bound and every cross-setting rule.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Config`] describing the first invalid setting.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.validate_bounds()?;
+        self.validate_shape()?;
+        self.validate_role()
+    }
+
+    /// `(setting, value, lowest, highest)` for every numeric setting.
+    fn bounds(&self) -> Vec<(&'static str, u64, u64, u64)> {
+        const MIB: u64 = 1_048_576;
+        const DAY_MS: u64 = 86_400_000;
+        let frame = u64::try_from(relay_proto::MAX_SPLICE_FRAME_BYTES).unwrap_or(u64::MAX);
+        let mut bounds = vec![
+            (
+                "heartbeat_interval_ms",
+                self.heartbeat_interval_ms,
+                10,
+                60_000,
+            ),
+            (
+                "cell_timeout_ms",
+                self.cell_timeout_ms,
+                2 * self.heartbeat_interval_ms,
+                3_600_000,
+            ),
+            ("lease_ttl_secs", self.lease_ttl_secs, 1, 3_600),
+            ("host_ticket_ttl_secs", self.host_ticket_ttl_secs, 1, 86_400),
+            ("host_timeout_ms", self.host_timeout_ms, 50, 120_000),
+            (
+                "control_hello_timeout_ms",
+                self.control_hello_timeout_ms,
+                50,
+                60_000,
+            ),
+            (
+                "control_idle_timeout_ms",
+                self.control_idle_timeout_ms,
+                100,
+                3_600_000,
+            ),
+            (
+                "expired_auth_grace_ms",
+                self.expired_auth_grace_ms,
+                0,
+                3_600_000,
+            ),
+            (
+                "keys_unavailable_grace_ms",
+                self.keys_unavailable_grace_ms,
+                0,
+                DAY_MS,
+            ),
+            ("request_timeout_ms", self.request_timeout_ms, 100, 600_000),
+            (
+                "internal_request_timeout_ms",
+                self.internal_request_timeout_ms,
+                50,
+                120_000,
+            ),
+            ("shutdown_grace_ms", self.shutdown_grace_ms, 0, 600_000),
+            (
+                "tls_handshake_timeout_ms",
+                self.tls_handshake_timeout_ms,
+                50,
+                60_000,
+            ),
+            (
+                "max_tls_handshakes",
+                u64::from(self.max_tls_handshakes.get()),
+                1,
+                100_000,
+            ),
+            (
+                "readiness_timeout_ms",
+                self.readiness_timeout_ms,
+                50,
+                30_000,
+            ),
+            ("readiness_cache_ms", self.readiness_cache_ms, 0, 60_000),
+            ("readiness_grace_ms", self.readiness_grace_ms, 0, 3_600_000),
+            (
+                "cell_capacity",
+                u64::from(self.cell_capacity.get()),
+                1,
+                1_000_000,
+            ),
+            (
+                "cell_max_hosts",
+                u64::from(self.cell_max_hosts.get()),
+                1,
+                10_000_000,
+            ),
+            (
+                "max_request_body_bytes",
+                self.max_request_body_bytes,
+                1_024,
+                64 * MIB,
+            ),
+            (
+                "heartbeat_body_bytes",
+                self.heartbeat_body_bytes,
+                65_536,
+                256 * MIB,
+            ),
+            (
+                "revoke_cell_timeout_ms",
+                self.revoke_cell_timeout_ms,
+                50,
+                60_000,
+            ),
+            (
+                "revoke_budget_ms",
+                self.revoke_budget_ms,
+                self.revoke_cell_timeout_ms,
+                600_000,
+            ),
+            (
+                "maintenance_interval_ms",
+                self.maintenance_interval_ms,
+                50,
+                3_600_000,
+            ),
+            (
+                "dead_cell_retention_ms",
+                self.dead_cell_retention_ms,
+                self.cell_timeout_ms,
+                30 * DAY_MS,
+            ),
+            (
+                "revocation_retention_ms",
+                self.revocation_retention_ms,
+                60_000,
+                365 * DAY_MS,
+            ),
+            ("jwks_max_stale_ms", self.jwks_max_stale_ms, 100, DAY_MS),
+            (
+                "jwks_retry_cooldown_ms",
+                self.jwks_retry_cooldown_ms,
+                10,
+                3_600_000,
+            ),
+            (
+                "jwks_refresh_interval_ms",
+                self.jwks_refresh_interval_ms,
+                50,
+                DAY_MS,
+            ),
+            (
+                "jwks_initial_backoff_min_ms",
+                self.jwks_initial_backoff_min_ms,
+                10,
+                60_000,
+            ),
+            (
+                "jwks_initial_backoff_max_ms",
+                self.jwks_initial_backoff_max_ms,
+                self.jwks_initial_backoff_min_ms,
+                60_000,
+            ),
+            (
+                "jwks_request_timeout_ms",
+                self.jwks_request_timeout_ms,
+                50,
+                60_000,
+            ),
+            (
+                "jwks_min_refetch_interval_ms",
+                self.jwks_min_refetch_interval_ms,
+                10,
+                3_600_000,
+            ),
+            (
+                "splice_wedged_timeout_ms",
+                self.splice_wedged_timeout_ms,
+                100,
+                600_000,
+            ),
+            (
+                "splice_min_drain_bytes_per_sec",
+                self.splice_min_drain_bytes_per_sec,
+                1,
+                1_024 * MIB,
+            ),
+            (
+                "splice_queue_bytes",
+                self.splice_queue_bytes,
+                frame,
+                1_024 * MIB,
+            ),
+            (
+                "process_queued_bytes",
+                self.process_queued_bytes,
+                self.splice_queue_bytes,
+                65_536 * MIB,
+            ),
+        ];
+        if let Some(grace) = self.drain_default_grace_ms {
+            bounds.push(("drain_default_grace_ms", grace, 0, 7 * DAY_MS));
+        }
+        bounds
+    }
+
+    fn validate_bounds(&self) -> Result<(), CoreError> {
+        for (setting, value, lowest, highest) in self.bounds() {
+            within(setting, value, lowest, highest)?;
+        }
+        self.pool_settings().validate().map_err(store_setting)?;
+        if self.rate_limit_global_burst < self.rate_limit_global_per_second
+            || self.rate_limit_per_ip_burst < self.rate_limit_per_ip_per_second
+        {
+            return Err(CoreError::Config(
+                "rate limit bursts must be at least the per-second rates".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Identifiers, URLs, origins, proxies and secrets are well formed.
+    fn validate_shape(&self) -> Result<(), CoreError> {
+        let invalid = |message: String| Err(CoreError::Config(message));
+        let named = |setting: &str, error: relay_proto::ProtoError| {
+            CoreError::Config(format!("{setting}: {error}"))
+        };
+        relay_proto::validate_cell_id(&self.cell_id).map_err(|error| named("cell_id", error))?;
+        if let Some(url) = &self.advertise_url {
+            relay_proto::validate_ws_url(url).map_err(|error| named("advertise_url", error))?;
+        }
+        for (setting, url) in [
+            ("internal_url", &self.internal_url),
+            ("director_url", &self.director_url),
+        ] {
+            if let Some(url) = url {
+                relay_proto::validate_http_url(url).map_err(|error| named(setting, error))?;
+            }
+        }
+        CorsConfig::new(&self.cors_origins)?;
+        for proxy in self.trusted_proxies.iter() {
+            TrustedProxy::parse(proxy)
+                .map_err(|error| CoreError::Config(format!("trusted_proxies: {error}")))?;
+        }
+        if self
+            .ingress_secrets
+            .iter()
+            .any(|secret| secret.len() < crate::ingress::SECRET_MIN_LENGTH)
+        {
+            return invalid(format!(
+                "ingress_secrets must each be at least {} characters",
+                crate::ingress::SECRET_MIN_LENGTH
+            ));
+        }
+        if self.tls_cert_path.is_some() != self.tls_key_path.is_some() {
+            return invalid("tls_cert_path and tls_key_path must be set together".into());
+        }
+        if [&self.internal_secret, &self.admin_secret]
+            .into_iter()
+            .flatten()
+            .any(|secret| secret.trim().is_empty())
+        {
+            return invalid("secrets must not be blank".into());
+        }
+        Ok(())
+    }
+
+    /// Settings a role needs, and settings it cannot honour.
+    fn validate_role(&self) -> Result<(), CoreError> {
+        let invalid =
+            |message: &str| Err(CoreError::Config(format!("{} role: {message}", self.role)));
+        let shared_store = self.database_target()?.is_shared();
+        match self.role {
+            Role::Combined => {
+                if self.director_url.is_some() {
+                    return invalid("it is its own Director; remove director_url");
+                }
+            }
+            Role::Director => {
+                if self.internal_secret.is_none() {
+                    return invalid("internal_secret is required");
+                }
+                if self.advertise_url.is_some() || self.internal_url.is_some() {
+                    return invalid("it carries no traffic; remove advertise_url and internal_url");
+                }
+            }
+            Role::Cell => {
+                if self.director_url.is_none() {
+                    return invalid("director_url is required");
+                }
+                if self.internal_secret.is_none() {
+                    return invalid("internal_secret is required");
+                }
+                if self.database_url.is_some() || self.signing_key_path.is_some() {
+                    return invalid(
+                        "it holds no store and no signing key; remove database_url and signing_key_path",
+                    );
+                }
+            }
+        }
+        // Directors sharing a database must share one key and one secret:
+        // a generated key would make each refuse the tokens of the others.
+        if shared_store && (self.signing_key_path.is_none() || self.internal_secret.is_none()) {
+            return invalid(
+                "a PostgreSQL store requires an explicit signing_key_path and internal_secret",
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "test/config.rs"]
+mod tests;

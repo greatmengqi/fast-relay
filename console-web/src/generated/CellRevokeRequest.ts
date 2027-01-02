@@ -5,11 +5,11 @@
  */
 export type CellRevokeRequest = { 
 /**
- * Revoke/kick everything for this endpoint.
+ * Close everything for this endpoint.
  */
 endpoint_id?: string | null, 
 /**
- * Revoke/kick the splice holding this lease.
+ * Close the splice holding this lease.
  */
 lease_id?: string | null, 
 /**

@@ -1,8 +1,8 @@
-//! Prometheus metrics and ciphertext traffic observation.
+//! Prometheus metrics.
+//!
+//! Every label value comes from a fixed set. Nothing a peer sends (reasons,
+//! endpoint ids, addresses, tokens) ever becomes a label.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use prometheus_client::encoding::EncodeLabelSet;
@@ -13,301 +13,350 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 
-/// Maximum number of relayed ciphertext frames retained for observation.
-const OBSERVED_FRAMES: usize = 64;
-
-/// Label set identifying which relay role emitted a metric.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct RoleLabel {
-    role: String,
+    role: &'static str,
 }
 
-/// Label set identifying which rate limit scope rejected a request.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct ScopeLabel {
-    scope: &'static str,
+struct KindLabel {
+    kind: &'static str,
 }
 
-/// Rate limit scope recorded on `fast_relay_rate_limited_total`.
+/// Which limiter rejected a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateLimitScope {
-    /// Per-client-IP limiter.
+    /// Per-client-address limiter.
     Ip,
     /// Process-wide limiter.
     Global,
 }
 
-impl RateLimitScope {
+/// How a TLS handshake ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsHandshakeEnd {
+    /// The connection is being served.
+    Completed,
+    /// The peer sent something that is not a valid handshake.
+    Failed,
+    /// The peer did not finish in time.
+    TimedOut,
+}
+
+/// Why a Control handshake stopped short of a seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeEnd {
+    /// The host took its seat.
+    Seated,
+    /// The host's clock disagrees with the Cell's.
+    ClockSkew,
+    /// The host dialled an origin the Cell does not answer for.
+    OriginMismatch,
+    /// The host's proof did not verify.
+    ProofRefused,
+    /// The host stopped answering.
+    Timeout,
+    /// The host's placement moved on.
+    EpochStale,
+    /// A protocol violation.
+    Protocol,
+    /// The relay could not seat the host right now.
+    Unavailable,
+    /// Anything else.
+    Other,
+}
+
+impl HandshakeEnd {
+    /// Maps the reason a host gave for closing during the handshake onto the
+    /// fixed set. The text is never recorded.
+    #[must_use]
+    pub fn classify_close_reason(reason: &str) -> Self {
+        let has = |needle: &str| reason.contains(needle);
+        if has("clock_skew") || has("not_yet_valid") || has("expired") {
+            Self::ClockSkew
+        } else if has("origin_mismatch") {
+            Self::OriginMismatch
+        } else if has("invalid_host_proof") || has("proof_refused") {
+            Self::ProofRefused
+        } else {
+            Self::Other
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Ip => "ip",
-            Self::Global => "global",
+            Self::Seated => "seated",
+            Self::ClockSkew => "clock_skew",
+            Self::OriginMismatch => "origin_mismatch",
+            Self::ProofRefused => "proof_refused",
+            Self::Timeout => "timeout",
+            Self::EpochStale => "epoch_stale",
+            Self::Protocol => "protocol",
+            Self::Unavailable => "unavailable",
+            Self::Other => "other",
         }
     }
 }
 
-/// Metrics registered on `GET /metrics` in Prometheus text format.
+/// Metrics served on `GET /metrics`.
 #[derive(Debug)]
 pub struct Metrics {
+    role: RoleLabel,
     registry: Registry,
     controls: Gauge,
-    control_registrations: Family<RoleLabel, Counter>,
     splices: Gauge,
+    queued_bytes: Gauge,
     splices_created: Family<RoleLabel, Counter>,
     splice_bytes_relayed: Counter,
+    splice_ends: Family<KindLabel, Counter>,
     revocations: Family<RoleLabel, Counter>,
     kicked_splices: Family<RoleLabel, Counter>,
+    revoke_unconfirmed: Counter,
     resolve: Family<RoleLabel, Counter>,
     resolve_duration_seconds: Histogram,
+    assigns: Family<KindLabel, Counter>,
     heartbeats: Family<RoleLabel, Counter>,
     drains: Family<RoleLabel, Counter>,
     host_timeouts: Family<RoleLabel, Counter>,
-    rate_limited: Family<ScopeLabel, Counter>,
-}
-
-impl Default for Metrics {
-    fn default() -> Self {
-        Self::new()
-    }
+    rate_limited: Family<KindLabel, Counter>,
+    tls_handshakes: Family<KindLabel, Counter>,
+    control_handshakes: Family<KindLabel, Counter>,
+    auth_expiry: Family<KindLabel, Counter>,
 }
 
 impl Metrics {
-    /// Creates an empty registry with all relay metrics registered.
+    /// Creates a registry for a server running as `role`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(role: &'static str) -> Self {
         let mut registry = Registry::default();
-        let controls = Gauge::default();
-        registry.register(
-            "fast_relay_controls",
-            "Active host Control WebSocket connections",
-            controls.clone(),
-        );
-        let control_registrations = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_control_registrations",
-            "Total host Control registrations",
-            control_registrations.clone(),
-        );
-        let splices = Gauge::default();
-        registry.register(
-            "fast_relay_splices",
-            "Active splices currently relaying ciphertext",
-            splices.clone(),
-        );
-        let splices_created = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_splices_created",
-            "Total splices that reached the relay state",
-            splices_created.clone(),
-        );
-        let splice_bytes_relayed = Counter::default();
-        registry.register(
-            "fast_relay_splice_bytes_relayed",
-            "Total ciphertext bytes blindly forwarded by Cells",
-            splice_bytes_relayed.clone(),
-        );
-        let revocations = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_revocations",
-            "Total revocation operations processed",
-            revocations.clone(),
-        );
-        let kicked_splices = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_kicked_splices",
-            "Total in-flight splices kicked by revocations",
-            kicked_splices.clone(),
-        );
-        let resolve = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_resolve",
-            "Total resolve requests served by the Director",
-            resolve.clone(),
-        );
-        let resolve_duration_seconds = Histogram::new(exponential_buckets(0.0005, 2.0, 12));
-        registry.register(
-            "fast_relay_resolve_duration_seconds",
-            "Director resolve latency in seconds",
-            resolve_duration_seconds.clone(),
-        );
-        let heartbeats = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_heartbeats",
-            "Total Cell heartbeats accepted by the Director",
-            heartbeats.clone(),
-        );
-        let drains = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_drains",
-            "Total drain operations processed",
-            drains.clone(),
-        );
-        let host_timeouts = Family::<RoleLabel, Counter>::default();
-        registry.register(
-            "fast_relay_host_timeouts",
-            "Total splices that timed out waiting for the host",
-            host_timeouts.clone(),
-        );
-        let rate_limited = Family::<ScopeLabel, Counter>::default();
-        registry.register(
-            "fast_relay_rate_limited",
-            "Total requests rejected by pre-auth rate limiting",
-            rate_limited.clone(),
-        );
+        macro_rules! metric {
+            ($name:literal, $help:literal, $value:expr) => {{
+                let metric = $value;
+                registry.register($name, $help, metric.clone());
+                metric
+            }};
+        }
         Self {
+            role: RoleLabel { role },
+            controls: metric!(
+                "fast_relay_controls",
+                "Seated host Control connections",
+                Gauge::default()
+            ),
+            splices: metric!(
+                "fast_relay_splices",
+                "Splice slots currently held",
+                Gauge::default()
+            ),
+            queued_bytes: metric!(
+                "fast_relay_splice_queued_bytes",
+                "Ciphertext bytes queued across all splices",
+                Gauge::default()
+            ),
+            splices_created: metric!(
+                "fast_relay_splices_created",
+                "Splices that started relaying",
+                Family::default()
+            ),
+            splice_bytes_relayed: metric!(
+                "fast_relay_splice_bytes_relayed",
+                "Ciphertext bytes forwarded",
+                Counter::default()
+            ),
+            splice_ends: metric!(
+                "fast_relay_splice_ends",
+                "Splices ended, by cause",
+                Family::default()
+            ),
+            revocations: metric!(
+                "fast_relay_revocations",
+                "Revocation requests processed by the Director",
+                Family::default()
+            ),
+            kicked_splices: metric!(
+                "fast_relay_kicked_splices",
+                "Splices a Cell closed for a revocation",
+                Family::default()
+            ),
+            revoke_unconfirmed: metric!(
+                "fast_relay_revoke_unconfirmed_cells",
+                "Cells that did not confirm a pushed revocation in time",
+                Counter::default()
+            ),
+            resolve: metric!(
+                "fast_relay_resolve",
+                "Resolve requests answered with a lease",
+                Family::default()
+            ),
+            resolve_duration_seconds: metric!(
+                "fast_relay_resolve_duration_seconds",
+                "Resolve latency in seconds",
+                Histogram::new(exponential_buckets(0.0005, 2.0, 12))
+            ),
+            assigns: metric!(
+                "fast_relay_assigns",
+                "Host placements, by outcome",
+                Family::default()
+            ),
+            heartbeats: metric!(
+                "fast_relay_heartbeats",
+                "Cell heartbeats accepted",
+                Family::default()
+            ),
+            drains: metric!(
+                "fast_relay_drains",
+                "Drain and undrain requests processed by the Director",
+                Family::default()
+            ),
+            host_timeouts: metric!(
+                "fast_relay_host_timeouts",
+                "Splices whose host did not join in time",
+                Family::default()
+            ),
+            rate_limited: metric!(
+                "fast_relay_rate_limited",
+                "Requests rejected by a rate limiter",
+                Family::default()
+            ),
+            tls_handshakes: metric!(
+                "fast_relay_tls_handshakes",
+                "TLS handshakes, by outcome",
+                Family::default()
+            ),
+            control_handshakes: metric!(
+                "fast_relay_control_handshakes",
+                "Control handshakes, by outcome",
+                Family::default()
+            ),
+            auth_expiry: metric!(
+                "fast_relay_control_auth_expiry",
+                "Seats held or closed after their credential expired",
+                Family::default()
+            ),
             registry,
-            controls,
-            control_registrations,
-            splices,
-            splices_created,
-            splice_bytes_relayed,
-            revocations,
-            kicked_splices,
-            resolve,
-            resolve_duration_seconds,
-            heartbeats,
-            drains,
-            host_timeouts,
-            rate_limited,
         }
     }
 
-    fn role(role: &str) -> RoleLabel {
-        RoleLabel {
-            role: role.to_owned(),
-        }
+    fn kind(&self, family: &Family<KindLabel, Counter>, kind: &'static str) {
+        family.get_or_create(&KindLabel { kind }).inc();
     }
 
-    /// Records a new Control WebSocket registration.
-    pub fn record_control_opened(&self, role: &str) {
+    /// A host took a seat.
+    pub fn record_control_opened(&self) {
         self.controls.inc();
-        self.control_registrations
-            .get_or_create(&Self::role(role))
-            .inc();
     }
 
-    /// Records a Control WebSocket closing.
+    /// A seat ended.
     pub fn record_control_closed(&self) {
         self.controls.dec();
     }
 
-    /// Records a splice entering the relaying state.
-    pub fn record_splice_opened(&self, role: &str) {
-        self.splices.inc();
-        self.splices_created.get_or_create(&Self::role(role)).inc();
+    /// A Control handshake ended.
+    pub fn record_control_handshake(&self, end: HandshakeEnd) {
+        self.kind(&self.control_handshakes, end.as_str());
     }
 
-    /// Records a splice leaving the relaying state.
-    pub fn record_splice_closed(&self) {
-        self.splices.dec();
+    /// A seat's expired credential was held, rescued, or closed.
+    pub fn record_auth_expiry(&self, event: &'static str) {
+        self.kind(&self.auth_expiry, event);
     }
 
-    /// Adds forwarded ciphertext bytes.
-    pub fn add_splice_bytes(&self, delta: u64) {
-        self.splice_bytes_relayed.inc_by(delta);
+    /// A splice slot was reserved or given back.
+    pub fn set_splice_slots(&self, held: u64) {
+        self.splices.set(i64::try_from(held).unwrap_or(i64::MAX));
     }
 
-    /// Records a processed revocation operation.
-    pub fn record_revocation(&self, role: &str) {
-        self.revocations.get_or_create(&Self::role(role)).inc();
+    /// A splice started relaying.
+    pub fn record_splice_started(&self) {
+        self.splices_created.get_or_create(&self.role).inc();
     }
 
-    /// Adds splices kicked by a revocation.
-    pub fn add_kicked_splices(&self, role: &str, delta: u64) {
-        self.kicked_splices
-            .get_or_create(&Self::role(role))
-            .inc_by(delta);
+    /// A splice ended for `cause`.
+    pub fn record_splice_end(&self, cause: &'static str) {
+        self.kind(&self.splice_ends, cause);
     }
 
-    /// Records a successful resolve request and its latency.
-    pub fn record_resolve(&self, role: &str, elapsed: Duration) {
-        self.resolve.get_or_create(&Self::role(role)).inc();
+    /// Ciphertext was forwarded.
+    pub fn add_splice_bytes(&self, bytes: u64) {
+        self.splice_bytes_relayed.inc_by(bytes);
+    }
+
+    /// Bytes queued across all splices changed.
+    pub fn set_queued_bytes(&self, bytes: u64) {
+        self.queued_bytes
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+
+    /// A revocation was processed.
+    pub fn record_revocation(&self) {
+        self.revocations.get_or_create(&self.role).inc();
+    }
+
+    /// Splices were closed by a revocation.
+    pub fn add_kicked_splices(&self, count: u64) {
+        self.kicked_splices.get_or_create(&self.role).inc_by(count);
+    }
+
+    /// Cells did not confirm a pushed revocation in time.
+    pub fn add_revoke_unconfirmed(&self, cells: u64) {
+        self.revoke_unconfirmed.inc_by(cells);
+    }
+
+    /// A resolve was answered with a lease.
+    pub fn record_resolve(&self, elapsed: Duration) {
+        self.resolve.get_or_create(&self.role).inc();
         self.resolve_duration_seconds.observe(elapsed.as_secs_f64());
     }
 
-    /// Records an accepted Cell heartbeat.
-    pub fn record_heartbeat(&self, role: &str) {
-        self.heartbeats.get_or_create(&Self::role(role)).inc();
+    /// A host placement ended with `outcome`.
+    pub fn record_assign(&self, outcome: &'static str) {
+        self.kind(&self.assigns, outcome);
     }
 
-    /// Records a drain operation.
-    pub fn record_drain(&self, role: &str) {
-        self.drains.get_or_create(&Self::role(role)).inc();
+    /// A heartbeat was accepted.
+    pub fn record_heartbeat(&self) {
+        self.heartbeats.get_or_create(&self.role).inc();
     }
 
-    /// Records a host wait timeout.
-    pub fn record_host_timeout(&self, role: &str) {
-        self.host_timeouts.get_or_create(&Self::role(role)).inc();
+    /// A drain request was processed.
+    pub fn record_drain(&self) {
+        self.drains.get_or_create(&self.role).inc();
     }
 
-    /// Records a request rejected by pre-auth rate limiting.
+    /// A host did not join a splice in time.
+    pub fn record_host_timeout(&self) {
+        self.host_timeouts.get_or_create(&self.role).inc();
+    }
+
+    /// A request was rejected by a rate limiter.
     pub fn record_rate_limited(&self, scope: RateLimitScope) {
+        let scope = match scope {
+            RateLimitScope::Ip => "ip",
+            RateLimitScope::Global => "global",
+        };
         self.rate_limited
-            .get_or_create(&ScopeLabel {
-                scope: scope.as_str(),
-            })
+            .get_or_create(&KindLabel { kind: scope })
             .inc();
     }
 
-    /// Renders all metrics in Prometheus/OpenMetrics text exposition format.
+    /// A TLS handshake ended.
+    pub fn record_tls_handshake(&self, end: TlsHandshakeEnd) {
+        let end = match end {
+            TlsHandshakeEnd::Completed => "completed",
+            TlsHandshakeEnd::Failed => "failed",
+            TlsHandshakeEnd::TimedOut => "timed_out",
+        };
+        self.kind(&self.tls_handshakes, end);
+    }
+
+    /// Renders the registry in Prometheus text format.
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
-        if let Err(err) = encode(&mut out, &self.registry) {
-            tracing::error!(error = %err, "failed to encode metrics");
+        if let Err(error) = encode(&mut out, &self.registry) {
+            tracing::error!(error = %error, "failed to encode metrics");
         }
         out
-    }
-}
-
-/// Snapshot of recently observed ciphertext frames on a Cell.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrafficSnapshot {
-    /// Most recent blindly relayed ciphertext frames (bounded).
-    pub frames: Vec<Vec<u8>>,
-    /// Total ciphertext bytes relayed since process start.
-    pub total_bytes: u64,
-}
-
-/// Bounded observer of blindly forwarded ciphertext frames.
-///
-/// Cells only ever see ciphertext records; keeping the last frames makes the
-/// blind-relay property directly testable without exposing plaintext anywhere.
-#[derive(Debug, Default)]
-pub struct TrafficObserver {
-    frames: Mutex<VecDeque<Vec<u8>>>,
-    total_bytes: AtomicU64,
-}
-
-impl TrafficObserver {
-    /// Records one relayed frame and updates the byte counter.
-    pub fn record(&self, frame: &[u8]) {
-        Self::record_bytes(&self.total_bytes, frame.len());
-        let mut frames = match self.frames.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if frames.len() >= OBSERVED_FRAMES {
-            frames.pop_front();
-        }
-        frames.push_back(frame.to_vec());
-    }
-
-    fn record_bytes(total: &AtomicU64, len: usize) {
-        total.fetch_add(u64::try_from(len).unwrap_or(u64::MAX), Ordering::Relaxed);
-    }
-
-    /// Returns a snapshot of the observed frames.
-    #[must_use]
-    pub fn snapshot(&self) -> TrafficSnapshot {
-        let frames = match self.frames.lock() {
-            Ok(guard) => guard.iter().cloned().collect(),
-            Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
-        };
-        TrafficSnapshot {
-            frames,
-            total_bytes: self.total_bytes.load(Ordering::Relaxed),
-        }
     }
 }
 

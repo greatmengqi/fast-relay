@@ -46,7 +46,7 @@ import {
   type DirectorEnvironment,
 } from "./environments";
 import { getDesktopBridge } from "./desktop";
-import { DEFAULT_DRAIN_DEADLINE_MS, formatGraceSeconds } from "./drainForm";
+import { DEFAULT_DRAIN_GRACE_MS, formatGraceSeconds } from "./drainForm";
 import { formatBytesRate, formatClock, formatCompact, formatCount } from "./format";
 import { cellLeaseSummary } from "./linkState";
 import { matchesFilter } from "./fuzzy";
@@ -422,7 +422,7 @@ export default function App() {
         "status",
       ]);
       const summary = cellLeaseSummary(snapshot, variables.cellId, response);
-      const deadlineMs = variables.request.deadline_ms;
+      const graceMs = variables.request.grace_ms ?? undefined;
       pushEvent({
         at: Date.now(),
         kind: "action",
@@ -434,7 +434,7 @@ export default function App() {
           cell: variables.cellId,
           draining: String(response.draining),
           notified: String(response.notified_cell),
-          suffix: deadlineMs === undefined ? "" : ` · deadline_ms=${deadlineMs}`,
+          suffix: graceMs === undefined ? "" : ` · grace_ms=${graceMs}`,
         },
       });
       const counts = {
@@ -443,13 +443,13 @@ export default function App() {
         leaseCount: summary.leaseCount,
         staleLeases: summary.staleLeases,
       };
-      if (deadlineMs === 0) {
+      if (graceMs === 0) {
         toast.success(t("toast.drainRequestedImmediate", counts));
-      } else if (deadlineMs !== undefined) {
+      } else if (graceMs !== undefined) {
         toast.success(
           t("toast.drainRequested", {
             ...counts,
-            seconds: formatGraceSeconds(deadlineMs),
+            seconds: formatGraceSeconds(graceMs),
           }),
         );
       } else {
@@ -591,6 +591,10 @@ export default function App() {
           kicked: response.kicked_splices,
         }),
       );
+      const unconfirmed = response.unconfirmed_cells ?? [];
+      if (unconfirmed.length > 0) {
+        toast.warning(t("toast.revokeUnconfirmed", { cells: unconfirmed.join(", ") }));
+      }
       void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
     },
     onError: (error, target) => {
@@ -641,7 +645,7 @@ export default function App() {
       void drainMutation
         .mutateAsync({
           cellId,
-          request: { deadline_ms: DEFAULT_DRAIN_DEADLINE_MS },
+          request: { grace_ms: DEFAULT_DRAIN_GRACE_MS },
         })
         .catch(() => undefined);
     },

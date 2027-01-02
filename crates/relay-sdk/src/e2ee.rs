@@ -1,20 +1,21 @@
 //! End-to-end encryption for spliced streams using Noise XX.
 //!
-//! Each splice performs a `Noise_XX_25519_ChaChaPoly_SHA256` handshake. The
-//! protocol version, framing mode (`raw` / `mux_v1`) and splice id are bound
-//! into both the Noise prologue and every handshake payload. The host
-//! authenticates with a long-term X25519 identity (`HostIdentity`); dialers may
-//! pin its public key (`HostIdentityPin`) to detect a machine-in-the-middle.
-//! Transport records use `snow::TransportState` for chunks up to 32 KiB; the
-//! Cell only ever sees ciphertext frames.
+//! Each splice runs `Noise_XX_25519_ChaChaPoly_SHA256`. The protocol version,
+//! the framing mode and the splice id are bound into the Noise prologue and
+//! into every handshake payload. The host authenticates with a long-term
+//! X25519 identity; a dialer that pins its public key detects any machine in
+//! the middle, including the relay. Records carry at most 32 KiB of plaintext,
+//! and a Cell only ever sees ciphertext.
 
+use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use relay_proto::e2ee::{
     E2EE_VERSION, HandshakeFrame, HandshakeMode, NOISE_CIPHERSUITE, X25519_PUBLIC_KEY_BYTES,
     handshake_payload, handshake_prologue,
 };
+use relay_proto::hex;
 use relay_proto::protocol::{AEAD_TAG_BYTES, MAX_PLAINTEXT_CHUNK_BYTES, MAX_SPLICE_FRAME_BYTES};
 use zeroize::Zeroize;
 
@@ -24,30 +25,22 @@ const MAX_HANDSHAKE_MESSAGE_BYTES: usize = 4096;
 const MAX_HANDSHAKE_PAYLOAD_BYTES: usize = 1024;
 const IDENTITY_FILE_VERSION: &str = "v1";
 
-/// Direction of a splice participant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum E2eeRole {
-    /// Client / dialer side.
-    Dialer,
-    /// Host / exposed service side.
-    Host,
-}
-
 fn noise_params() -> Result<snow::params::NoiseParams, SdkError> {
     NOISE_CIPHERSUITE
-        .parse::<snow::params::NoiseParams>()
-        .map_err(|err| SdkError::Crypto(format!("invalid noise parameters: {err}")))
+        .parse()
+        .map_err(|error| SdkError::Crypto(format!("invalid noise parameters: {error}")))
 }
 
-fn map_handshake_error(err: snow::Error) -> SdkError {
-    SdkError::Handshake(format!("noise handshake failed: {err}"))
+fn handshake_error(error: snow::Error) -> SdkError {
+    SdkError::Handshake(format!("noise handshake failed: {error}"))
 }
 
-fn map_crypto_error(err: snow::Error) -> SdkError {
-    SdkError::Crypto(format!("noise transport failed: {err}"))
+fn decode_key(encoded: &str) -> Result<[u8; X25519_PUBLIC_KEY_BYTES], SdkError> {
+    hex::decode_array(encoded)
+        .map_err(|error| SdkError::Crypto(format!("invalid identity key: {error}")))
 }
 
-/// Long-term X25519 host identity used for Noise XX authentication.
+/// Long-term X25519 host identity used for Noise authentication.
 #[derive(Clone)]
 pub struct HostIdentity {
     secret: [u8; X25519_PUBLIC_KEY_BYTES],
@@ -69,234 +62,210 @@ impl Drop for HostIdentity {
 }
 
 impl HostIdentity {
-    /// Generates a fresh static host identity from the OS CSPRNG.
+    /// Generates a fresh identity from the OS random source.
     ///
     /// # Errors
     /// Returns [`SdkError::Crypto`] when key generation fails.
     pub fn generate() -> Result<Self, SdkError> {
-        let params = noise_params()?;
-        let keypair = snow::Builder::new(params)
+        let keypair = snow::Builder::new(noise_params()?)
             .generate_keypair()
-            .map_err(map_crypto_error)?;
-        Self::from_raw(&keypair.private, &keypair.public)
+            .map_err(|error| SdkError::Crypto(format!("key generation failed: {error}")))?;
+        let wrong_size = || SdkError::Crypto("generated key has an unexpected size".into());
+        Ok(Self {
+            secret: keypair
+                .private
+                .as_slice()
+                .try_into()
+                .map_err(|_| wrong_size())?,
+            public: keypair
+                .public
+                .as_slice()
+                .try_into()
+                .map_err(|_| wrong_size())?,
+        })
     }
 
-    /// Builds an identity from hex-encoded secret and public key bytes.
+    /// Builds an identity from hex-encoded secret and public keys.
     ///
     /// # Errors
-    /// Returns [`SdkError::Crypto`] when either value is not 32 valid hex bytes.
+    /// Returns [`SdkError::Crypto`] when either value is not 32 hex-encoded bytes.
     pub fn from_hex_parts(secret_hex: &str, public_hex: &str) -> Result<Self, SdkError> {
-        let secret = decode_key(secret_hex)?;
-        let public = decode_key(public_hex)?;
-        Ok(Self { secret, public })
+        Ok(Self {
+            secret: decode_key(secret_hex)?,
+            public: decode_key(public_hex)?,
+        })
     }
 
-    /// Loads a persisted identity file, or generates and stores a new one.
+    /// Loads a persisted identity, or generates one and stores it.
+    ///
+    /// A new file is created readable by its owner only, before any key
+    /// material is written to it.
     ///
     /// # Errors
     /// Returns [`SdkError::Io`] or [`SdkError::Crypto`] when the file cannot be
-    /// read, parsed or persisted.
+    /// read, parsed or created with restricted permissions.
     pub fn load_or_create(path: impl AsRef<Path>) -> Result<Self, SdkError> {
         let path = path.as_ref();
         if path.exists() {
-            let contents = std::fs::read_to_string(path)?;
-            return Self::from_file_contents(&contents);
+            return Self::from_file_contents(&std::fs::read_to_string(path)?);
         }
         let identity = Self::generate()?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, identity.to_file_contents())?;
-        restrict_permissions(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                drop(file);
+                std::fs::remove_file(path)?;
+                return Err(SdkError::Crypto(format!(
+                    "could not restrict {} to its owner",
+                    path.display()
+                )));
+            }
+        }
+        let mut contents = format!(
+            "{IDENTITY_FILE_VERSION}\n{}\n{}\n",
+            hex::encode(&identity.secret),
+            identity.public_key_hex()
+        );
+        let written = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all());
+        contents.zeroize();
+        written?;
         Ok(identity)
     }
 
-    /// Returns the 32-byte public key bytes.
+    fn from_file_contents(contents: &str) -> Result<Self, SdkError> {
+        let mut parts = contents.split_whitespace();
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(IDENTITY_FILE_VERSION), Some(secret), Some(public), None) => {
+                Self::from_hex_parts(secret, public)
+            }
+            _ => Err(SdkError::Crypto("invalid host identity file format".into())),
+        }
+    }
+
+    /// The 32-byte public key.
     #[must_use]
     pub const fn public_key_bytes(&self) -> [u8; X25519_PUBLIC_KEY_BYTES] {
         self.public
     }
 
-    /// Returns the lowercase hex-encoded public key.
+    /// The lowercase hex public key.
     #[must_use]
     pub fn public_key_hex(&self) -> String {
-        relay_proto::hex::encode(&self.public)
+        hex::encode(&self.public)
     }
 
-    fn secret_bytes(&self) -> &[u8; X25519_PUBLIC_KEY_BYTES] {
+    pub(crate) const fn secret_bytes(&self) -> &[u8; X25519_PUBLIC_KEY_BYTES] {
         &self.secret
     }
-
-    fn from_raw(secret: &[u8], public: &[u8]) -> Result<Self, SdkError> {
-        let secret: [u8; X25519_PUBLIC_KEY_BYTES] = secret.try_into().map_err(|_| {
-            SdkError::Crypto(format!(
-                "host identity secret must be {X25519_PUBLIC_KEY_BYTES} bytes"
-            ))
-        })?;
-        let public: [u8; X25519_PUBLIC_KEY_BYTES] = public.try_into().map_err(|_| {
-            SdkError::Crypto(format!(
-                "host identity public key must be {X25519_PUBLIC_KEY_BYTES} bytes"
-            ))
-        })?;
-        Ok(Self { secret, public })
-    }
-
-    fn to_file_contents(&self) -> String {
-        format!(
-            "{IDENTITY_FILE_VERSION}\n{}\n{}\n",
-            relay_proto::hex::encode(&self.secret),
-            self.public_key_hex()
-        )
-    }
-
-    fn from_file_contents(contents: &str) -> Result<Self, SdkError> {
-        let mut parts = contents.split_whitespace();
-        let version = parts.next();
-        let secret_hex = parts.next();
-        let public_hex = parts.next();
-        let trailing = parts.next();
-        match (version, secret_hex, public_hex, trailing) {
-            (Some(version), Some(secret), Some(public), None)
-                if version == IDENTITY_FILE_VERSION =>
-            {
-                Self::from_hex_parts(secret, public)
-            }
-            _ => Err(SdkError::Crypto(
-                "invalid host identity file format".to_owned(),
-            )),
-        }
-    }
 }
 
-fn decode_key(encoded: &str) -> Result<[u8; X25519_PUBLIC_KEY_BYTES], SdkError> {
-    let raw = relay_proto::hex::decode(encoded)
-        .map_err(|err| SdkError::Crypto(format!("invalid identity hex: {err}")))?;
-    let len = raw.len();
-    raw.try_into().map_err(|_| {
-        SdkError::Crypto(format!(
-            "identity key must be {X25519_PUBLIC_KEY_BYTES} bytes, got {len}"
-        ))
-    })
-}
-
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) -> Result<(), SdkError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    permissions.set_mode(0o600);
-    std::fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> Result<(), SdkError> {
-    Ok(())
-}
-
-/// Expected host static identity pin for dialers.
+/// What a dialer requires of the host's static key.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HostIdentityPin {
-    /// Require the host to prove possession of this exact public key.
+    /// The host must prove possession of exactly this key.
     Pinned([u8; X25519_PUBLIC_KEY_BYTES]),
-    /// Development/test compatibility mode that accepts any host key.
+    /// Any host key is accepted. The relay could then impersonate the host.
     #[default]
     Unpinned,
 }
 
 impl HostIdentityPin {
-    /// Parses a 64-character hex public key into a pinned identity.
+    /// Parses a 64-character hex public key into a pin.
     ///
     /// # Errors
-    /// Returns [`SdkError::Crypto`] when the hex is malformed or not 32 bytes.
+    /// Returns [`SdkError::Crypto`] when the text is not 32 hex-encoded bytes.
     pub fn from_hex(encoded: &str) -> Result<Self, SdkError> {
-        Ok(Self::Pinned(decode_key(encoded)?))
+        decode_key(encoded.trim()).map(Self::Pinned)
     }
 
     fn verify(&self, actual: &[u8]) -> Result<(), SdkError> {
-        let Self::Pinned(expected) = self else {
-            return Ok(());
-        };
-        let actual: [u8; X25519_PUBLIC_KEY_BYTES] =
-            actual.try_into().map_err(|_| SdkError::HostKeyMismatch {
-                expected: relay_proto::hex::encode(expected),
-                actual: relay_proto::hex::encode(actual),
-            })?;
-        if &actual != expected {
-            return Err(SdkError::HostKeyMismatch {
-                expected: relay_proto::hex::encode(expected),
-                actual: relay_proto::hex::encode(&actual),
-            });
+        match self {
+            Self::Unpinned => Ok(()),
+            Self::Pinned(expected) if expected.as_slice() == actual => Ok(()),
+            Self::Pinned(expected) => Err(SdkError::HostKeyMismatch {
+                expected: hex::encode(expected),
+                actual: hex::encode(actual),
+            }),
         }
-        Ok(())
     }
 }
 
-fn write_handshake_message(
-    state: &mut snow::HandshakeState,
-    payload: &[u8],
-) -> Result<Vec<u8>, SdkError> {
+fn write_message(state: &mut snow::HandshakeState, payload: &[u8]) -> Result<String, SdkError> {
     let mut out = vec![0_u8; MAX_HANDSHAKE_MESSAGE_BYTES];
     let len = state
         .write_message(payload, &mut out)
-        .map_err(map_handshake_error)?;
+        .map_err(handshake_error)?;
     out.truncate(len);
-    Ok(out)
+    Ok(hex::encode(&out))
 }
 
-fn read_handshake_message(
+fn read_message(
     state: &mut snow::HandshakeState,
-    message: &[u8],
-    expected_payload: &[u8],
+    frame: &HandshakeFrame,
+    bound: &[u8],
 ) -> Result<(), SdkError> {
+    let message = frame
+        .message_bytes()
+        .map_err(|error| SdkError::Handshake(format!("invalid handshake message: {error}")))?;
     if message.len() > MAX_SPLICE_FRAME_BYTES {
-        return Err(SdkError::Handshake(format!(
-            "noise handshake message of {} bytes exceeds frame limit",
-            message.len()
-        )));
+        return Err(SdkError::Handshake(
+            "handshake message exceeds the frame limit".into(),
+        ));
     }
     let mut payload = vec![0_u8; MAX_HANDSHAKE_PAYLOAD_BYTES];
     let len = state
-        .read_message(message, &mut payload)
-        .map_err(map_handshake_error)?;
-    if payload.get(..len) != Some(expected_payload) {
-        return Err(SdkError::Handshake(
-            "noise handshake payload does not match bound session metadata".to_owned(),
-        ));
+        .read_message(&message, &mut payload)
+        .map_err(handshake_error)?;
+    if payload.get(..len) == Some(bound) {
+        Ok(())
+    } else {
+        Err(SdkError::Handshake(
+            "handshake payload does not match the splice it arrived on".into(),
+        ))
     }
-    Ok(())
 }
 
-fn decode_frame_message(frame: &HandshakeFrame) -> Result<Vec<u8>, SdkError> {
-    frame
-        .message_bytes()
-        .map_err(|err| SdkError::Handshake(format!("invalid handshake message: {err}")))
-}
-
-fn validate_frame_meta(
+fn check_frame(
     frame: &HandshakeFrame,
     splice_id: &str,
     mode: HandshakeMode,
 ) -> Result<(), SdkError> {
     frame
         .validate(splice_id)
-        .map_err(|err| SdkError::Handshake(err.to_string()))?;
-    if frame.mode() != mode {
-        return Err(SdkError::Handshake(format!(
-            "handshake mode {:?} does not match negotiated mode {mode:?}",
+        .map_err(|error| SdkError::Handshake(error.to_string()))?;
+    if frame.mode() == mode {
+        Ok(())
+    } else {
+        Err(SdkError::Handshake(format!(
+            "handshake mode {:?} does not match {mode:?}",
             frame.mode()
-        )));
+        )))
     }
-    Ok(())
 }
 
-/// Initiator-side Noise XX handshake state machine.
+/// Initiator side of the splice handshake.
 pub struct DialerHandshake {
     state: snow::HandshakeState,
     splice_id: String,
     mode: HandshakeMode,
-    expected_payload: Vec<u8>,
+    bound: Vec<u8>,
 }
 
 impl std::fmt::Debug for DialerHandshake {
@@ -309,28 +278,27 @@ impl std::fmt::Debug for DialerHandshake {
 }
 
 impl DialerHandshake {
-    /// Starts Noise XX and produces the first `ClientHello` frame to send.
+    /// Starts the handshake and produces the `ClientHello` to send.
     ///
     /// # Errors
-    /// Returns [`SdkError::Crypto`] when Noise parameters or key generation fail.
+    /// Returns [`SdkError`] when the Noise state cannot be built.
     pub fn start(splice_id: &str, mode: HandshakeMode) -> Result<(Self, HandshakeFrame), SdkError> {
         let params = noise_params()?;
         let keypair = snow::Builder::new(params.clone())
             .generate_keypair()
-            .map_err(map_crypto_error)?;
-        let prologue = handshake_prologue(splice_id, mode);
-        let expected_payload = handshake_payload(splice_id, mode);
-        let builder = snow::Builder::new(params)
+            .map_err(handshake_error)?;
+        let bound = handshake_payload(splice_id, mode);
+        let mut state = snow::Builder::new(params)
             .local_private_key(&keypair.private)
-            .map_err(map_handshake_error)?
-            .prologue(&prologue)
-            .map_err(map_handshake_error)?;
-        let mut state = builder.build_initiator().map_err(map_handshake_error)?;
-        let message = write_handshake_message(&mut state, &expected_payload)?;
-        let frame = HandshakeFrame::ClientHello {
+            .map_err(handshake_error)?
+            .prologue(&handshake_prologue(splice_id, mode))
+            .map_err(handshake_error)?
+            .build_initiator()
+            .map_err(handshake_error)?;
+        let hello = HandshakeFrame::ClientHello {
             version: E2EE_VERSION,
             splice_id: splice_id.to_owned(),
-            public_key: relay_proto::hex::encode(&message),
+            public_key: write_message(&mut state, &bound)?,
             mode,
         };
         Ok((
@@ -338,18 +306,17 @@ impl DialerHandshake {
                 state,
                 splice_id: splice_id.to_owned(),
                 mode,
-                expected_payload,
+                bound,
             },
-            frame,
+            hello,
         ))
     }
 
-    /// Processes the host's `ServerHello`, checks the host identity pin and
-    /// produces the final `ClientFinish` frame to send.
+    /// Processes `ServerHello`, checks the host key against `pin`, and produces `ClientFinish`.
     ///
     /// # Errors
-    /// Returns [`SdkError::HostKeyMismatch`] when the host static key does not
-    /// match the configured pin, or [`SdkError::Handshake`] on malformed frames.
+    /// Returns [`SdkError::HostKeyMismatch`] when the host key is not the pinned
+    /// one, or [`SdkError::Handshake`] for a malformed frame.
     pub fn handle_server_hello(
         mut self,
         frame: &HandshakeFrame,
@@ -357,45 +324,41 @@ impl DialerHandshake {
     ) -> Result<(Self, HandshakeFrame), SdkError> {
         if !matches!(frame, HandshakeFrame::ServerHello { .. }) {
             return Err(SdkError::Handshake(
-                "expected ServerHello from host".to_owned(),
+                "expected ServerHello from the host".into(),
             ));
         }
-        validate_frame_meta(frame, &self.splice_id, self.mode)?;
-        let message = decode_frame_message(frame)?;
-        read_handshake_message(&mut self.state, &message, &self.expected_payload)?;
-        let remote = self.state.get_remote_static().ok_or_else(|| {
-            SdkError::Handshake("host static key missing from ServerHello".to_owned())
-        })?;
-        pin.verify(remote)?;
-        let finish_message = write_handshake_message(&mut self.state, &self.expected_payload)?;
+        check_frame(frame, &self.splice_id, self.mode)?;
+        read_message(&mut self.state, frame, &self.bound)?;
+        let host_key = self
+            .state
+            .get_remote_static()
+            .ok_or_else(|| SdkError::Handshake("ServerHello carried no host key".into()))?;
+        pin.verify(host_key)?;
         let finish = HandshakeFrame::ClientFinish {
             version: E2EE_VERSION,
             splice_id: self.splice_id.clone(),
-            public_key: relay_proto::hex::encode(&finish_message),
+            public_key: write_message(&mut self.state, &self.bound)?,
             mode: self.mode,
         };
         Ok((self, finish))
     }
 
-    /// Finalizes the handshake into transport mode.
+    /// Finishes the handshake.
     ///
     /// # Errors
-    /// Returns [`SdkError::Handshake`] when Noise XX has not completed.
+    /// Returns [`SdkError::Handshake`] when the exchange is incomplete.
     pub fn into_session(self) -> Result<E2eeSession, SdkError> {
-        let state = self
-            .state
-            .into_transport_mode()
-            .map_err(map_handshake_error)?;
+        let state = self.state.into_transport_mode().map_err(handshake_error)?;
         Ok(E2eeSession::new(state, self.splice_id, self.mode))
     }
 }
 
-/// Responder-side Noise XX handshake state machine.
+/// Responder side of the splice handshake.
 pub struct HostHandshake {
     state: snow::HandshakeState,
     splice_id: String,
     mode: HandshakeMode,
-    expected_payload: Vec<u8>,
+    bound: Vec<u8>,
 }
 
 impl std::fmt::Debug for HostHandshake {
@@ -408,77 +371,70 @@ impl std::fmt::Debug for HostHandshake {
 }
 
 impl HostHandshake {
-    /// Processes `ClientHello`, authenticates with `identity` and produces the
-    /// `ServerHello` frame to send.
+    /// Processes `ClientHello` and produces the `ServerHello` that proves the host key.
     ///
     /// # Errors
-    /// Returns [`SdkError::Handshake`] on malformed frames and
-    /// [`SdkError::Crypto`] on Noise failures.
+    /// Returns [`SdkError::Handshake`] for a malformed frame.
     pub fn start(
         identity: &HostIdentity,
-        client_hello: &HandshakeFrame,
-        expected_splice_id: &str,
+        hello: &HandshakeFrame,
+        splice_id: &str,
     ) -> Result<(Self, HandshakeFrame), SdkError> {
-        if !matches!(client_hello, HandshakeFrame::ClientHello { .. }) {
+        if !matches!(hello, HandshakeFrame::ClientHello { .. }) {
             return Err(SdkError::Handshake(
-                "expected ClientHello from dialer".to_owned(),
+                "expected ClientHello from the dialer".into(),
             ));
         }
-        let mode = client_hello.mode();
-        validate_frame_meta(client_hello, expected_splice_id, mode)?;
-        let message = decode_frame_message(client_hello)?;
-        let params = noise_params()?;
-        let prologue = handshake_prologue(expected_splice_id, mode);
-        let expected_payload = handshake_payload(expected_splice_id, mode);
-        let builder = snow::Builder::new(params)
+        let mode = hello.mode();
+        check_frame(hello, splice_id, mode)?;
+        let bound = handshake_payload(splice_id, mode);
+        let mut state = snow::Builder::new(noise_params()?)
             .local_private_key(identity.secret_bytes())
-            .map_err(map_handshake_error)?
-            .prologue(&prologue)
-            .map_err(map_handshake_error)?;
-        let mut state = builder.build_responder().map_err(map_handshake_error)?;
-        read_handshake_message(&mut state, &message, &expected_payload)?;
-        let reply_message = write_handshake_message(&mut state, &expected_payload)?;
+            .map_err(handshake_error)?
+            .prologue(&handshake_prologue(splice_id, mode))
+            .map_err(handshake_error)?
+            .build_responder()
+            .map_err(handshake_error)?;
+        read_message(&mut state, hello, &bound)?;
         let reply = HandshakeFrame::ServerHello {
             version: E2EE_VERSION,
-            splice_id: expected_splice_id.to_owned(),
-            public_key: relay_proto::hex::encode(&reply_message),
+            splice_id: splice_id.to_owned(),
+            public_key: write_message(&mut state, &bound)?,
             mode,
         };
         Ok((
             Self {
                 state,
-                splice_id: expected_splice_id.to_owned(),
+                splice_id: splice_id.to_owned(),
                 mode,
-                expected_payload,
+                bound,
             },
             reply,
         ))
     }
 
-    /// Processes `ClientFinish` and finalizes transport mode.
+    /// Processes `ClientFinish` and finishes the handshake.
     ///
     /// # Errors
-    /// Returns [`SdkError::Handshake`] on malformed frames or incomplete Noise state.
+    /// Returns [`SdkError::Handshake`] for a malformed frame or an incomplete exchange.
     pub fn handle_client_finish(mut self, frame: &HandshakeFrame) -> Result<E2eeSession, SdkError> {
         if !matches!(frame, HandshakeFrame::ClientFinish { .. }) {
             return Err(SdkError::Handshake(
-                "expected ClientFinish from dialer".to_owned(),
+                "expected ClientFinish from the dialer".into(),
             ));
         }
-        validate_frame_meta(frame, &self.splice_id, self.mode)?;
-        let message = decode_frame_message(frame)?;
-        read_handshake_message(&mut self.state, &message, &self.expected_payload)?;
-        let state = self
-            .state
-            .into_transport_mode()
-            .map_err(map_handshake_error)?;
+        check_frame(frame, &self.splice_id, self.mode)?;
+        read_message(&mut self.state, frame, &self.bound)?;
+        let state = self.state.into_transport_mode().map_err(handshake_error)?;
         Ok(E2eeSession::new(state, self.splice_id, self.mode))
     }
 }
 
-/// Sending half of the Noise transport layer.
+type Transport = Arc<Mutex<snow::TransportState>>;
+
+/// Sealing half of a session.
 pub struct RecordSender {
-    state: Arc<Mutex<snow::TransportState>>,
+    state: Transport,
 }
 
 impl std::fmt::Debug for RecordSender {
@@ -488,47 +444,32 @@ impl std::fmt::Debug for RecordSender {
 }
 
 impl RecordSender {
-    /// Encrypts one plaintext chunk into a single splice record.
+    /// Encrypts one plaintext chunk into one record.
     ///
     /// # Errors
-    /// Returns [`SdkError::Crypto`] when the chunk is too large/empty or the
-    /// Noise transport fails.
+    /// Returns [`SdkError::Crypto`] for an empty or oversized chunk.
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, SdkError> {
-        if plaintext.len() > MAX_PLAINTEXT_CHUNK_BYTES {
+        if plaintext.is_empty() || plaintext.len() > MAX_PLAINTEXT_CHUNK_BYTES {
             return Err(SdkError::Crypto(format!(
-                "plaintext chunk of {} bytes exceeds the {MAX_PLAINTEXT_CHUNK_BYTES} byte limit",
+                "plaintext chunk of {} bytes must be 1..={MAX_PLAINTEXT_CHUNK_BYTES}",
                 plaintext.len()
             )));
         }
-        if plaintext.is_empty() {
-            return Err(SdkError::Crypto(
-                "refusing to seal an empty plaintext chunk".to_owned(),
-            ));
-        }
         let mut out = vec![0_u8; plaintext.len() + AEAD_TAG_BYTES];
-        let len = {
-            let mut state = match self.state.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state
-                .write_message(plaintext, &mut out)
-                .map_err(map_crypto_error)?
-        };
+        let len = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_message(plaintext, &mut out)
+            .map_err(|error| SdkError::Crypto(format!("sealing failed: {error}")))?;
         out.truncate(len);
-        if out.len() > MAX_SPLICE_FRAME_BYTES {
-            return Err(SdkError::Crypto(format!(
-                "sealed record of {} bytes exceeds the {MAX_SPLICE_FRAME_BYTES} byte frame limit",
-                out.len()
-            )));
-        }
         Ok(out)
     }
 }
 
-/// Receiving half of the Noise transport layer.
+/// Opening half of a session.
 pub struct RecordReceiver {
-    state: Arc<Mutex<snow::TransportState>>,
+    state: Transport,
 }
 
 impl std::fmt::Debug for RecordReceiver {
@@ -538,98 +479,84 @@ impl std::fmt::Debug for RecordReceiver {
 }
 
 impl RecordReceiver {
-    /// Decrypts one splice record.
+    /// Decrypts one record.
     ///
     /// # Errors
-    /// Returns [`SdkError::Crypto`] when the record is malformed, tampered,
-    /// replayed out of order or exceeds the frame limit.
+    /// Returns [`SdkError::Crypto`] for a record that is malformed, tampered
+    /// with, replayed or out of order.
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, SdkError> {
-        if ciphertext.len() > MAX_SPLICE_FRAME_BYTES {
+        if !(AEAD_TAG_BYTES..=MAX_SPLICE_FRAME_BYTES).contains(&ciphertext.len()) {
             return Err(SdkError::Crypto(format!(
-                "record of {} bytes exceeds the {MAX_SPLICE_FRAME_BYTES} byte frame limit",
+                "record of {} bytes is outside the frame limits",
                 ciphertext.len()
             )));
         }
-        if ciphertext.len() < AEAD_TAG_BYTES {
-            return Err(SdkError::Crypto(
-                "record is shorter than the AEAD tag".to_owned(),
-            ));
-        }
         let mut out = vec![0_u8; ciphertext.len()];
-        let len = {
-            let mut state = match self.state.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            state
-                .read_message(ciphertext, &mut out)
-                .map_err(|err| SdkError::Crypto(format!("record authentication failed: {err}")))?
-        };
+        let len = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read_message(ciphertext, &mut out)
+            .map_err(|error| SdkError::Crypto(format!("record authentication failed: {error}")))?;
         out.truncate(len);
         Ok(out)
     }
 }
 
-/// Bidirectional Noise transport session bound to one splice id.
+/// An established session bound to one splice.
 #[derive(Debug)]
 pub struct E2eeSession {
-    state: Arc<Mutex<snow::TransportState>>,
+    sender: RecordSender,
+    receiver: RecordReceiver,
     splice_id: String,
     mode: HandshakeMode,
 }
 
 impl E2eeSession {
     fn new(state: snow::TransportState, splice_id: String, mode: HandshakeMode) -> Self {
+        let state = Arc::new(Mutex::new(state));
         Self {
-            state: Arc::new(Mutex::new(state)),
+            sender: RecordSender {
+                state: Arc::clone(&state),
+            },
+            receiver: RecordReceiver { state },
             splice_id,
             mode,
         }
     }
 
-    /// Splice id this session is bound to.
+    /// Splice this session is bound to.
     #[must_use]
     pub fn splice_id(&self) -> &str {
         &self.splice_id
     }
 
-    /// Framing mode bound into the Noise handshake metadata.
+    /// Framing mode bound into the handshake.
     #[must_use]
-    pub fn mode(&self) -> HandshakeMode {
+    pub const fn mode(&self) -> HandshakeMode {
         self.mode
     }
 
-    /// Seals one plaintext chunk into a single record.
+    /// Seals one plaintext chunk.
     ///
     /// # Errors
-    /// Returns [`SdkError::Crypto`] on sealing failures.
+    /// See [`RecordSender::seal`].
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, SdkError> {
-        let mut sender = RecordSender {
-            state: Arc::clone(&self.state),
-        };
-        sender.seal(plaintext)
+        self.sender.seal(plaintext)
     }
 
-    /// Opens one ciphertext record.
+    /// Opens one record.
     ///
     /// # Errors
-    /// Returns [`SdkError::Crypto`] on authentication or format failures.
+    /// See [`RecordReceiver::open`].
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, SdkError> {
-        let mut receiver = RecordReceiver {
-            state: Arc::clone(&self.state),
-        };
-        receiver.open(ciphertext)
+        self.receiver.open(ciphertext)
     }
 
-    /// Consumes the session into independent send and receive halves.
+    /// Splits the session into its two halves.
     #[must_use]
     pub fn into_halves(self) -> (RecordSender, RecordReceiver) {
-        (
-            RecordSender {
-                state: Arc::clone(&self.state),
-            },
-            RecordReceiver { state: self.state },
-        )
+        (self.sender, self.receiver)
     }
 }
 

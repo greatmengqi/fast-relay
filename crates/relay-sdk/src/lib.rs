@@ -1,32 +1,35 @@
-//! fast-relay SDK: host and dialer building blocks for zero-inbound, E2EE blind
-//! relay splices.
+//! Client and host SDK for fast-relay.
 //!
-//! * [`HostAgent`] maintains an outbound Control WebSocket to a Cell and bridges
-//!   `OpenSplice` leases to a local TCP target.
-//! * [`ClientDialer`] resolves an endpoint through the Director, connects to the
-//!   assigned Cell and returns a [`SecureStream`] carrying E2EE records.
-//! * The [`e2ee`] module implements the `Noise_XX_25519_ChaChaPoly_SHA256`
-//!   handshake and record layer (`snow`) with a persistent host static
-//!   [`HostIdentity`] and optional [`HostIdentityPin`] verification; the Cell
-//!   never holds any of these keys or plaintext.
+//! A host ([`HostAgent`]) holds a Control seat on a Cell and accepts the
+//! splices dialers open to it. A dialer ([`ClientDialer`]) resolves the host
+//! at a Director and opens a splice. Everything carried on a splice is
+//! encrypted end to end between the two with Noise `XX`; the relay forwards
+//! frames it cannot read.
 
 pub mod client;
 pub mod e2ee;
 pub mod error;
 pub mod host;
 pub mod mux;
-pub mod mux_tunnel;
+mod proof;
+mod reconnect;
 pub mod transport;
+pub mod tunnel;
 
-pub use client::{ClientConfig, ClientDialer};
-pub use e2ee::{E2eeRole, E2eeSession, HostIdentity, HostIdentityPin};
+#[cfg(test)]
+#[path = "test/support.rs"]
+mod test_support;
+
+pub use client::{ClientConfig, ClientDialer, DEFAULT_CONNECT_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT};
+pub use e2ee::{HostIdentity, HostIdentityPin};
 pub use error::SdkError;
-pub use host::{HostAgent, HostConfig, HostHandle, HostRegistration};
+pub use host::{HostAgent, HostConfig, HostHandle, HostStatus, HostTarget, IncomingSplice};
 pub use mux::{
     MuxConfig, MuxSession, MuxStream, MuxStreamReader, MuxStreamWriter, bridge_mux_stream_tcp,
 };
-pub use mux_tunnel::MuxTunnel;
-pub use relay_proto::mux::ResetCode;
+pub use reconnect::TerminationReason;
+pub use relay_proto::HandshakeMode;
 pub use transport::{
     SecureReceiver, SecureSender, SecureStream, bridge_secure_tcp, init_crypto_provider,
 };
+pub use tunnel::{forward_tcp_over_mux, serve_splice_to_tcp};

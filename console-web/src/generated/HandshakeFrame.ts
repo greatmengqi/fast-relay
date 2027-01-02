@@ -10,15 +10,15 @@ export type HandshakeFrame = { "type": "client_hello",
  */
 version: number, 
 /**
- * Splice identifier this handshake is bound to.
+ * Splice this handshake is bound to.
  */
 splice_id: string, 
 /**
- * Hex-encoded Noise XX handshake message.
+ * Hex-encoded Noise handshake message.
  */
 public_key: string, 
 /**
- * Requested data-plane framing mode (missing means legacy `raw`).
+ * Requested framing mode (absent means `raw`).
  */
 mode: HandshakeMode, } | { "type": "server_hello", 
 /**
@@ -26,15 +26,15 @@ mode: HandshakeMode, } | { "type": "server_hello",
  */
 version: number, 
 /**
- * Splice identifier this handshake is bound to.
+ * Splice this handshake is bound to.
  */
 splice_id: string, 
 /**
- * Hex-encoded Noise XX handshake message.
+ * Hex-encoded Noise handshake message.
  */
 public_key: string, 
 /**
- * Selected data-plane framing mode (missing means legacy `raw`).
+ * Selected framing mode (absent means `raw`).
  */
 mode: HandshakeMode, } | { "type": "client_finish", 
 /**
@@ -42,14 +42,14 @@ mode: HandshakeMode, } | { "type": "client_finish",
  */
 version: number, 
 /**
- * Splice identifier this handshake is bound to.
+ * Splice this handshake is bound to.
  */
 splice_id: string, 
 /**
- * Hex-encoded Noise XX handshake message.
+ * Hex-encoded Noise handshake message.
  */
 public_key: string, 
 /**
- * Selected data-plane framing mode (missing means legacy `raw`).
+ * Selected framing mode (absent means `raw`).
  */
 mode: HandshakeMode, };

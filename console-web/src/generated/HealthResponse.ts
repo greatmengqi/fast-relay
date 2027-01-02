@@ -1,11 +1,11 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
 
 /**
- * Response body of `GET /healthz`.
+ * Response body of `GET /healthz` and `GET /readyz`.
  */
 export type HealthResponse = { 
 /**
- * Always `"ok"` when the process is serving.
+ * `"ok"`, or `"unavailable"` when a readiness dependency failed.
  */
 status: string, 
 /**

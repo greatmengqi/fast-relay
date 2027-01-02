@@ -8,11 +8,11 @@ repository.workspace = true
 description.workspace = true
 
 [dependencies]
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rand_core.workspace = true
-zeroize.workspace = true
 ts-rs.workspace = true
 
 [dev-dependencies]

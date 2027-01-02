@@ -1,4 +1,5 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
+import type { AdmissionSelectorView } from "./AdmissionSelectorView";
 import type { CellView } from "./CellView";
 import type { LeaseView } from "./LeaseView";
 import type { RouteView } from "./RouteView";
@@ -28,14 +29,22 @@ cells: Array<CellView>,
  */
 routes: Array<RouteView>, 
 /**
- * Active leases known to the Director.
+ * Unexpired, unrevoked splice leases.
  */
 active_leases: number, 
 /**
- * Total revocations recorded.
+ * Unexpired, unrevoked host control tickets.
+ */
+active_host_tickets: number, 
+/**
+ * Revocations currently retained.
  */
 revocations_total: number, 
 /**
  * Active lease details for operator consoles.
  */
-leases?: Array<LeaseView>, };
+leases?: Array<LeaseView>, 
+/**
+ * Admission selector.
+ */
+admission: AdmissionSelectorView, };

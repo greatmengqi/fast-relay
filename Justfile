@@ -18,6 +18,10 @@ test-no-run:
 test:
     cargo test --workspace
 
+# Needs FAST_RELAY_TEST_POSTGRES_URL pointing at a PostgreSQL server.
+test-postgres:
+    cargo test -p relay-store -p relay-core -- --ignored
+
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 

@@ -1,14 +1,15 @@
 // GENERATED CODE! DO NOT MODIFY BY HAND!
+import type { LeaseVerdict } from "./LeaseVerdict";
 
 /**
- * Director-internal lease verification response.
+ * Director's answer to a lease check.
  */
 export type LeaseVerifyResponse = { 
 /**
- * `true` only when the lease exists, is unrevoked, unexpired and matches.
+ * Outcome of the check.
  */
-valid: boolean, 
+verdict: LeaseVerdict, 
 /**
- * Machine readable rejection reason when `valid == false`.
+ * Issue time of the lease, present when `verdict` is `valid`.
  */
-reason?: string | null, };
+issued_at_unix_ms?: number | null, };

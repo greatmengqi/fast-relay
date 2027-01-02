@@ -1,32 +1,31 @@
 //! Wire protocol, capability claims, handshake frames and shared constants for fast-relay.
 //!
-//! This crate is intentionally dependency-light: it only defines data types and
-//! validation helpers so that the control plane (`relay-core`), the data plane SDK
-//! (`relay-sdk`) and the CLI (`relay-cli`) share a single source of truth for
-//! everything that crosses the wire.
+//! The crate only defines data types and pure validation helpers, so the control
+//! plane (`relay-core`), the data plane SDK (`relay-sdk`) and the CLI share one
+//! source of truth for everything that crosses the wire.
 
 pub mod claims;
 pub mod e2ee;
 pub mod hex;
+pub mod host_proof;
 pub mod ids;
 pub mod mux;
 pub mod protocol;
+pub mod seat;
+pub mod ticket;
 pub mod ts_export;
 
-pub use claims::{CapabilityClaims, TOKEN_ISSUER, TokenScope};
+pub use claims::{CapabilityClaims, ScopeKind, TOKEN_ISSUER, TokenScope};
 pub use e2ee::{
     E2EE_VERSION, HandshakeFrame, HandshakeMode, NOISE_CIPHERSUITE, handshake_payload,
     handshake_prologue,
 };
+pub use host_proof::{HOST_PROOF_NOISE_PATTERN, HostProofTranscript};
 pub use ids::{validate_cell_id, validate_endpoint_id, validate_resource_id};
 pub use mux::{MuxFrame, ResetCode};
-pub use protocol::{
-    AdminStatusResponse, CellDrainRequest, CellDrainResponse, CellRevokeRequest,
-    CellRevokeResponse, CellView, ControlMessage, DrainRequest, DrainResponse, ErrorResponse,
-    HealthResponse, HeartbeatRequest, HeartbeatResponse, JwkView, JwksView, LeaseGrant,
-    LeaseVerifyRequest, LeaseVerifyResponse, LeaseView, PROTOCOL_VERSION, ResolveRequest,
-    ResolveResponse, RevokeRequest, RevokeResponse, RouteView, close_codes,
-};
+pub use protocol::*;
+pub use seat::{SeatChange, SeatChangeKind, SeatFeed, SeatState, SeatView};
+pub use ticket::{ConnTicket, bearer_token, decode_base64url_bounded};
 pub use ts_export::{GENERATED_HEADER, TsExportError, export_typescript};
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,9 +65,7 @@ pub enum ProtoError {
     },
 }
 
-/// Returns the current wall clock time in milliseconds since the Unix epoch.
-///
-/// A clock before the Unix epoch is clamped to `0` instead of panicking.
+/// Current wall clock in milliseconds since the Unix epoch (clamped, never panics).
 #[must_use]
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
