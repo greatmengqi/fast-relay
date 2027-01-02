@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, Globe, Plus, Server, Trash2 } from "lucide-react";
 import type { DirectorEnvironment } from "../environments";
 import { describeBaseUrl, normalizeBaseUrl } from "../environments";
+import { localizedEnvironmentName, useI18n } from "../i18n";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -33,6 +34,7 @@ export function ConnectionDialog({
   onSaveEnvironment,
   onDeleteEnvironment,
 }: ConnectionDialogProps) {
+  const { locale, t } = useI18n();
   const [name, setName] = useState("");
   const [baseUrlInput, setBaseUrlInput] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -45,7 +47,10 @@ export function ConnectionDialog({
 
   function handleSave(): void {
     try {
-      const normalized = normalizeBaseUrl(baseUrlInput);
+      const normalized = normalizeBaseUrl(baseUrlInput, {
+        protocol: t("env.errorProtocol"),
+        invalid: t("env.errorInvalid"),
+      });
       onSaveEnvironment(name.trim(), normalized);
       reset();
     } catch (caught) {
@@ -68,38 +73,38 @@ export function ConnectionDialog({
           <div className="flex items-center gap-2">
             <Server className="h-4 w-4 text-[#38bdf8]" />
             <DialogTitle className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-[#bfe0ff]">
-              Director Connections
+              {t("connection.title")}
             </DialogTitle>
           </div>
           <DialogDescription className="font-mono text-[9px] leading-relaxed tracking-[0.04em] text-[#7d8da6]">
-            Save multiple cluster endpoints for standalone web and Electron desktop sessions.
-            Switching clusters re-authenticates against the selected Director.
+            {t("connection.description")}
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 px-5 py-4">
           <div className="rounded-lg border border-[#1c2a3d] bg-[#070d16] px-3 py-2.5">
             <div className="font-mono text-[8px] uppercase tracking-[0.14em] text-[#5f7692]">
-              Current link
+              {t("connection.currentLink")}
             </div>
             <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] text-[#d7e6f8]">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]" />
-              {describeBaseUrl(currentBaseUrl)}
+              {describeBaseUrl(currentBaseUrl, t("common.sameOrigin"))}
             </div>
           </div>
 
           <div className="space-y-2">
             <div className="font-mono text-[8px] uppercase tracking-[0.14em] text-[#5f7692]">
-              Saved environments
+              {t("connection.savedEnvironments")}
             </div>
             {environments.length === 0 && (
               <div className="rounded-lg border border-dashed border-[#1f3148] px-3 py-4 text-center font-mono text-[9px] text-[#566780]">
-                No saved environments yet. Add one below.
+                {t("connection.empty")}
               </div>
             )}
             <div className="max-h-[190px] space-y-1.5 overflow-y-auto pr-0.5">
               {environments.map((environment) => {
                 const active = environment.baseUrl === currentBaseUrl;
+                const displayName = localizedEnvironmentName(environment.name, locale);
                 return (
                   <div
                     key={environment.id}
@@ -118,15 +123,15 @@ export function ConnectionDialog({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="truncate font-mono text-[10px] font-medium text-[#e7eefb]">
-                        {environment.name}
+                        {displayName}
                       </div>
                       <div className="truncate font-mono text-[8.5px] text-[#7d8da6]">
-                        {describeBaseUrl(environment.baseUrl)}
+                        {describeBaseUrl(environment.baseUrl, t("common.sameOrigin"))}
                       </div>
                     </div>
                     {active ? (
                       <span className="inline-flex items-center gap-1 rounded border border-emerald-400/35 bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[7.5px] font-semibold uppercase tracking-[0.08em] text-emerald-300">
-                        <Check className="h-2.5 w-2.5" /> active
+                        <Check className="h-2.5 w-2.5" /> {t("connection.active")}
                       </span>
                     ) : (
                       <Button
@@ -137,14 +142,14 @@ export function ConnectionDialog({
                           onOpenChange(false);
                         }}
                       >
-                        Connect
+                        {t("connection.connect")}
                       </Button>
                     )}
                     <Button
                       size="icon"
                       variant="ghost"
                       className="h-6 w-6 text-[#7d8da6] hover:text-rose-300"
-                      aria-label={`Delete ${environment.name}`}
+                      aria-label={t("connection.deleteAria", { name: displayName })}
                       onClick={() => onDeleteEnvironment(environment.id)}
                     >
                       <Trash2 className="h-3 w-3" />
@@ -157,23 +162,23 @@ export function ConnectionDialog({
 
           <div className="rounded-lg border border-[#1c2a3d] bg-[#0a1320] p-3">
             <div className="mb-2 font-mono text-[8px] uppercase tracking-[0.14em] text-[#5f7692]">
-              Add environment
+              {t("connection.addEnvironment")}
             </div>
             <div className="grid grid-cols-[1fr_1.5fr_auto] gap-2">
               <Input
                 value={name}
                 onChange={(event) => setName(event.target.value)}
-                placeholder="staging-noc"
-                aria-label="Environment name"
+                placeholder={t("connection.namePlaceholder")}
+                aria-label={t("connection.nameAria")}
               />
               <Input
                 value={baseUrlInput}
                 onChange={(event) => setBaseUrlInput(event.target.value)}
                 placeholder="http://127.0.0.1:19480"
-                aria-label="Director base URL"
+                aria-label={t("connection.baseUrlAria")}
               />
               <Button onClick={handleSave}>
-                <Plus className="h-3 w-3" /> Save
+                <Plus className="h-3 w-3" /> {t("connection.save")}
               </Button>
             </div>
             {error && (
@@ -184,7 +189,7 @@ export function ConnectionDialog({
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
-            Close
+            {t("common.close")}
           </Button>
         </DialogFooter>
       </DialogContent>

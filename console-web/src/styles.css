@@ -2812,3 +2812,164 @@ html[data-desktop="electron"][data-platform="darwin"] .topbar {
 html[data-desktop="electron"][data-platform="darwin"] .brand {
   max-width: 360px;
 }
+
+/* ───────────────────────── Bilingual toggle & Chinese typography ───────────────────────── */
+
+html[lang="zh-CN"] {
+  --mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", Menlo, monospace;
+  --sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Segoe UI", sans-serif;
+}
+
+.lang-toggle {
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  height: 29px;
+  border: 1px solid #1f334b;
+  border-radius: 7px;
+  background: #080f19;
+  overflow: hidden;
+}
+
+.lang-option {
+  height: 100%;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: #7d8da6;
+  font-family: var(--mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.lang-option + .lang-option {
+  border-left: 1px solid #1a2b40;
+}
+
+.lang-option:hover:not(.active) {
+  background: #0c1828;
+  color: #bfe0ff;
+}
+
+.lang-option.active {
+  background: #10263e;
+  color: #7dd3fc;
+}
+
+.lang-option:focus-visible {
+  outline: 1px solid #38bdf8;
+  outline-offset: -2px;
+}
+
+.lang-toggle.compact {
+  height: 22px;
+  border-radius: 5px;
+}
+
+.lang-toggle.compact .lang-option {
+  padding: 0 5px;
+  font-size: 7.5px;
+}
+
+.login-brand-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.login-lang {
+  align-self: center;
+  margin-left: auto;
+}
+
+html[lang="zh-CN"] :is(
+    .micro-label,
+    .brand-title,
+    .login-title,
+    .field-label,
+    .section-heading,
+    .inspector-title,
+    .panel-title,
+    .stat-chip,
+    .sync-meta,
+    .link-pill,
+    .cadence-button,
+    .operator-kind,
+    .operator-role,
+    .logout-button,
+    .palette-trigger,
+    .connection-pill,
+    .shortcut-bar,
+    .topology-legend,
+    .dense-columns,
+    .dense-empty,
+    .event-code,
+    .wb-tab,
+    .mini-btn,
+    .subview-btn,
+    .detail-label,
+    .feedback-label,
+    .feedback-title,
+    .confirm-title,
+    .type-chip,
+    .status-chip,
+    .inline-action,
+    .button,
+    .mini-button,
+    .auth-tab,
+    .login-footer,
+    .palette-kind,
+    .palette-prompt,
+    .metrics-table th,
+    .error-tag,
+    .load-meter-head
+  ) {
+  letter-spacing: 0.025em;
+}
+
+html[lang="zh-CN"] .brand-kicker {
+  letter-spacing: 0.12em;
+}
+
+html[lang="zh-CN"] :is(.svg-node-title, .svg-node-sub, .svg-node-micro, .svg-splice-label) {
+  letter-spacing: 0;
+}
+
+.field-label.flex {
+  display: flex;
+}
+
+@media (max-width: 1340px) {
+  .topbar .mono-meta {
+    display: none;
+  }
+}
+
+@media (max-width: 1240px) {
+  .topbar {
+    gap: 10px;
+  }
+
+  .topbar .operator-pill {
+    display: none;
+  }
+}
+
+@media (max-width: 1180px) {
+  .topbar .brand-title {
+    font-size: 14px;
+  }
+
+  .topbar .brand-kicker {
+    font-size: 8px;
+  }
+
+  .topbar .topbar-actions {
+    gap: 6px;
+  }
+}

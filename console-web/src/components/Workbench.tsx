@@ -4,6 +4,13 @@ import type { ApiCall } from "../api";
 import type { LiveEvent } from "../events";
 import { formatAge, formatBytesRate, formatCompact, formatCount, formatEventTime } from "../format";
 import { matchesFilter } from "../fuzzy";
+import {
+  eventCodeLabel,
+  eventDetailText,
+  eventKindLabel,
+  useI18n,
+  type MessageKey,
+} from "../i18n";
 import { Sparkline } from "./Sparkline";
 import type { MetricSample, PrometheusRow } from "../metrics";
 import type { LowerTab, MetricsView } from "../types";
@@ -25,6 +32,12 @@ interface WorkbenchProps {
   onClearApiCalls: () => void;
 }
 
+const METRIC_VIEWS: Array<[MetricsView, MessageKey]> = [
+  ["trends", "workbench.trends"],
+  ["parsed", "workbench.parsedMetrics"],
+  ["raw", "workbench.rawMetrics"],
+];
+
 export function Workbench({
   tab,
   onTabChange,
@@ -39,6 +52,7 @@ export function Workbench({
   apiCalls,
   onClearApiCalls,
 }: WorkbenchProps) {
+  const { locale, t } = useI18n();
   const [eventFilter, setEventFilter] = useState("");
   const [metricsView, setMetricsView] = useState<MetricsView>("trends");
   const [selectedCallId, setSelectedCallId] = useState<number | null>(null);
@@ -46,9 +60,19 @@ export function Workbench({
 
   const filteredEvents = useMemo(
     () =>
-      events.filter((event) =>
-        matchesFilter(`${event.code} ${event.target} ${event.detail} ${event.kind}`, eventFilter),
-      ),
+      events.filter((event) => {
+        const haystack = [
+          eventCodeLabel(event.code, "en"),
+          eventCodeLabel(event.code, "zh-CN"),
+          eventDetailText(event, "en"),
+          eventDetailText(event, "zh-CN"),
+          event.target,
+          event.kind,
+          eventKindLabel(event.kind, "en"),
+          eventKindLabel(event.kind, "zh-CN"),
+        ].join(" ");
+        return matchesFilter(haystack, eventFilter);
+      }),
     [events, eventFilter],
   );
 
@@ -95,7 +119,8 @@ export function Workbench({
             className={cn("wb-tab", tab === "events" && "active")}
           >
             <Activity className="h-3 w-3" />
-            <i className={`status-dot ${pollSeconds === 0 ? "paused" : "healthy"}`} /> LIVE EVENT FEED
+            <i className={`status-dot ${pollSeconds === 0 ? "paused" : "healthy"}`} />{" "}
+            {t("workbench.tabEvents")}
             <span className="tab-count">{events.length}</span>
           </TabsTrigger>
           <TabsTrigger
@@ -103,12 +128,12 @@ export function Workbench({
             className={cn("wb-tab", tab === "metrics" && "active")}
           >
             <LineChart className="h-3 w-3" />
-            PROMETHEUS TRENDS
+            {t("workbench.tabMetrics")}
             <span className="tab-count">{history.length}</span>
           </TabsTrigger>
           <TabsTrigger value="api" className={cn("wb-tab", tab === "api" && "active")}>
             <TerminalSquare className="h-3 w-3" />
-            ADMIN API PLAYGROUND
+            {t("workbench.tabApi")}
             <span className="tab-count">{apiCalls.length}</span>
           </TabsTrigger>
         </TabsList>
@@ -121,49 +146,51 @@ export function Workbench({
                   id="event-filter"
                   className="table-filter"
                   value={eventFilter}
-                  placeholder="filter events"
-                  aria-label="Filter events"
+                  placeholder={t("workbench.filterEvents")}
+                  aria-label={t("workbench.filterEventsAria")}
                   onChange={(event) => setEventFilter(event.target.value)}
                 />
               </label>
               <button className="mini-btn" onClick={onClearEvents}>
-                CLEAR FEED
+                {t("workbench.clearFeed")}
               </button>
             </>
           )}
           {tab === "metrics" && (
             <>
-              <div className="subview-group" role="group" aria-label="Metrics view">
-                {(
-                  [
-                    ["trends", "TRENDS"],
-                    ["parsed", "PARSED METRICS"],
-                    ["raw", "RAW /METRICS"],
-                  ] as Array<[MetricsView, string]>
-                ).map(([value, label]) => (
+              <div className="subview-group" role="group" aria-label={t("workbench.metricsViewAria")}>
+                {METRIC_VIEWS.map(([value, labelKey]) => (
                   <button
                     key={value}
                     className={`subview-btn ${metricsView === value ? "active" : ""}`}
                     onClick={() => setMetricsView(value)}
                   >
-                    {label}
+                    {t(labelKey)}
                   </button>
                 ))}
               </div>
-              <span className="stat-chip">WINDOW {history.length}</span>
               <span className="stat-chip">
-                {pollSeconds === 0 ? "PAUSED" : `LIVE ${pollSeconds}S`}
+                {t("workbench.window", { count: history.length })}
+              </span>
+              <span className="stat-chip">
+                {pollSeconds === 0
+                  ? t("workbench.paused")
+                  : t("workbench.live", { seconds: pollSeconds })}
               </span>
               <span className="sync-meta">
-                {lastSync ? `SYNC ${formatAge(lastSync)}` : "AWAITING SAMPLE"}
+                {lastSync
+                  ? t("workbench.sync", { age: formatAge(lastSync, locale) })
+                  : t("workbench.awaitingSample")}
               </span>
             </>
           )}
           {tab === "api" && (
             <>
-              <span className="stat-chip">RECORDED {apiCalls.length}</span>
+              <span className="stat-chip">
+                {t("workbench.recorded", { count: apiCalls.length })}
+              </span>
               <button className="mini-btn" onClick={onClearApiCalls}>
-                CLEAR LOG
+                {t("workbench.clearLog")}
               </button>
             </>
           )}
@@ -171,20 +198,24 @@ export function Workbench({
       </div>
 
       <TabsContent value="events" className="workbench-body">
-        <div className="event-feed" aria-label="Live event feed">
+        <div className="event-feed" aria-label={t("workbench.eventFeedAria")}>
           {filteredEvents.length === 0 && (
             <div className="dense-empty">
-              {events.length === 0 ? "FEED CLEARED — WAITING FOR CHANGES" : "NO EVENTS MATCH FILTER"}
+              {events.length === 0
+                ? t("workbench.feedCleared")
+                : t("workbench.noEventsMatch")}
             </div>
           )}
           {filteredEvents.map((event) => (
             <div key={event.id} className={`event-row level-${event.level}`}>
               <span className="event-time">{formatEventTime(event.at)}</span>
-              <span className={`event-code kind-${event.kind}`}>{event.code}</span>
+              <span className={`event-code kind-${event.kind}`}>
+                {eventCodeLabel(event.code, locale)}
+              </span>
               <span className="event-target" title={event.target}>
                 {event.target}
               </span>
-              <span className="event-detail">{event.detail}</span>
+              <span className="event-detail">{eventDetailText(event, locale)}</span>
             </div>
           ))}
         </div>
@@ -195,49 +226,51 @@ export function Workbench({
           <div className="chart-grid workbench-chart-grid">
             <Sparkline
               id="splices"
-              label="ACTIVE SPLICES"
+              label={t("workbench.chartActiveSplices")}
               value={formatCount(activeSplices)}
-              sub="GAUGE"
+              sub={t("workbench.chartGauge")}
               accent="#34d399"
               data={series((item) => item.splices)}
             />
             <Sparkline
               id="throughput"
-              label="FORWARD THROUGHPUT"
+              label={t("workbench.chartThroughput")}
               value={formatBytesRate(throughput)}
-              sub="B/s · Δ COUNTER"
+              sub={t("workbench.chartThroughputSub")}
               accent="#38bdf8"
               data={series((item) => item.throughputBps)}
             />
             <Sparkline
               id="resolve"
-              label="RESOLVE REQUESTS"
+              label={t("workbench.chartResolve")}
               value={formatCompact(sample?.resolveTotal ?? 0)}
-              sub="COUNTER"
+              sub={t("workbench.chartCounter")}
               accent="#818cf8"
               data={series((item) => item.resolveTotal)}
             />
             <Sparkline
               id="ratelimit"
-              label="RATE-LIMIT BLOCKS"
+              label={t("workbench.chartRateLimit")}
               value={formatCount(sample?.rateLimitedTotal ?? 0)}
-              sub="COUNTER"
+              sub={t("workbench.chartCounter")}
               accent="#fbbf24"
               data={series((item) => item.rateLimitedTotal)}
             />
             <Sparkline
               id="drains"
-              label="DRAIN OPERATIONS"
+              label={t("workbench.chartDrains")}
               value={formatCount(sample?.drainsTotal ?? 0)}
-              sub="COUNTER"
+              sub={t("workbench.chartCounter")}
               accent="#fb923c"
               data={series((item) => item.drainsTotal)}
             />
             <Sparkline
               id="revocations"
-              label="REVOCATIONS / KICKED"
+              label={t("workbench.chartRevocations")}
               value={formatCount(sample?.revocationsTotal ?? 0)}
-              sub={`kicked ${formatCount(sample?.kickedTotal ?? 0)}`}
+              sub={t("workbench.chartKicked", {
+                count: formatCount(sample?.kickedTotal ?? 0),
+              })}
               accent="#fb7185"
               data={series((item) => item.revocationsTotal)}
             />
@@ -249,10 +282,10 @@ export function Workbench({
             <table className="metrics-table">
               <thead>
                 <tr>
-                  <th>METRIC</th>
-                  <th>LABELS</th>
-                  <th>VALUE</th>
-                  <th>SOURCE</th>
+                  <th>{t("workbench.colMetric")}</th>
+                  <th>{t("workbench.colLabels")}</th>
+                  <th>{t("workbench.colValue")}</th>
+                  <th>{t("workbench.colSource")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -267,14 +300,14 @@ export function Workbench({
               </tbody>
             </table>
             {metricRows.length === 0 && (
-              <div className="dense-empty">WAITING FOR /metrics AND CELL SCRAPES</div>
+              <div className="dense-empty">{t("workbench.metricsEmpty")}</div>
             )}
           </div>
         )}
 
         {metricsView === "raw" && (
           <pre className="raw-metrics" id="raw-metrics">
-            {rawMetrics || "Awaiting /metrics scrape…"}
+            {rawMetrics || t("workbench.rawEmpty")}
           </pre>
         )}
       </TabsContent>
@@ -282,7 +315,9 @@ export function Workbench({
       <TabsContent value="api" className="workbench-body">
         <div className="api-playground">
           <div className="api-list">
-            {apiCalls.length === 0 && <div className="dense-empty">NO API CALLS RECORDED</div>}
+            {apiCalls.length === 0 && (
+              <div className="dense-empty">{t("workbench.noApiCalls")}</div>
+            )}
             {apiCalls.map((call) => (
               <button
                 key={call.id}
@@ -311,15 +346,17 @@ export function Workbench({
                     <span className={`api-status ${selectedCall.ok ? "ok" : "err"}`}>
                       {selectedCall.status}
                     </span>
-                    <span className="api-duration">{selectedCall.duration_ms.toFixed(1)}ms</span>
+                    <span className="api-duration">
+                      {selectedCall.duration_ms.toFixed(1)}ms
+                    </span>
                   </div>
                   <button className="mini-btn" onClick={copySelectedCall}>
-                    {copied ? "COPIED" : "COPY JSON"}
+                    {copied ? t("workbench.copied") : t("workbench.copyJson")}
                   </button>
                 </div>
                 <div className="api-payloads">
                   <div className="api-payload">
-                    <div className="detail-label">REQUEST BODY</div>
+                    <div className="detail-label">{t("workbench.requestBody")}</div>
                     <pre>
                       {selectedCall.request_body === null
                         ? "—"
@@ -328,7 +365,12 @@ export function Workbench({
                   </div>
                   <div className="api-payload">
                     <div className="detail-label">
-                      RESPONSE {selectedCall.response_body === null ? "TEXT" : "JSON"}
+                      {t("workbench.responseLabel", {
+                        kind:
+                          selectedCall.response_body === null
+                            ? t("workbench.responseTextKind")
+                            : t("workbench.responseJsonKind"),
+                      })}
                     </div>
                     <pre>
                       {selectedCall.response_body !== null
@@ -339,7 +381,7 @@ export function Workbench({
                 </div>
               </>
             ) : (
-              <div className="dense-empty">SELECT A RECORDED REQUEST</div>
+              <div className="dense-empty">{t("workbench.selectRequest")}</div>
             )}
           </div>
         </div>

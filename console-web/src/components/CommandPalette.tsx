@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { Command } from "cmdk";
 import { Activity, Boxes, CornerDownLeft, Gauge, KeyRound, Search, Zap } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { LanguageToggle } from "./LanguageToggle";
 import { cn } from "../lib/utils";
+import { useI18n, type MessageKey } from "../i18n";
 
 export interface PaletteEntry {
   id: string;
@@ -19,11 +21,11 @@ interface CommandPaletteProps {
   onClose: () => void;
 }
 
-const GROUPS: Array<{ kind: PaletteEntry["kind"]; heading: string }> = [
-  { kind: "action", heading: "Operations" },
-  { kind: "cell", heading: "Cells" },
-  { kind: "endpoint", heading: "Endpoints" },
-  { kind: "lease", heading: "Active Leases" },
+const GROUPS: Array<{ kind: PaletteEntry["kind"]; headingKey: MessageKey }> = [
+  { kind: "action", headingKey: "palette.groupOperations" },
+  { kind: "cell", headingKey: "palette.groupCells" },
+  { kind: "endpoint", headingKey: "palette.groupEndpoints" },
+  { kind: "lease", headingKey: "palette.groupLeases" },
 ];
 
 function KindIcon({ kind }: { kind: PaletteEntry["kind"] }) {
@@ -40,6 +42,7 @@ function KindIcon({ kind }: { kind: PaletteEntry["kind"] }) {
 }
 
 export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
 
   useEffect(() => {
@@ -57,6 +60,19 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
     [entries],
   );
 
+  const kindLabel = (kind: PaletteEntry["kind"]): string => {
+    if (kind === "action") {
+      return t("palette.kindAction");
+    }
+    if (kind === "cell") {
+      return t("common.cell");
+    }
+    if (kind === "endpoint") {
+      return t("common.endpoint");
+    }
+    return t("common.lease");
+  };
+
   const run = (entry: PaletteEntry | undefined): void => {
     if (!entry) {
       return;
@@ -70,11 +86,11 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
       <DialogContent
         showClose={false}
         className="palette-panel top-[72px] w-[660px] max-w-[calc(100vw-40px)] translate-y-0 border-[#2a4664] bg-[#0b1422] p-0"
-        aria-label="Command palette"
+        aria-label={t("palette.aria")}
       >
-        <DialogTitle className="sr-only">Command palette</DialogTitle>
+        <DialogTitle className="sr-only">{t("palette.title")}</DialogTitle>
         <Command
-          label="Command palette"
+          label={t("palette.title")}
           className="flex max-h-[560px] flex-col overflow-hidden rounded-xl bg-gradient-to-b from-[#111c2e] to-[#0a111c]"
           loop
         >
@@ -86,16 +102,17 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
               value={query}
               onValueChange={setQuery}
               autoFocus
-              placeholder="Search cells, endpoints, leases, drain / revoke / refresh…"
+              placeholder={t("palette.placeholder")}
               className="palette-input flex-1 border-0 bg-transparent font-mono text-[12px] text-[#eef5ff] outline-none placeholder:text-[#4f647f]"
             />
+            <LanguageToggle compact />
             <kbd className="rounded border border-[#26445f] bg-[#0c1a2a] px-1.5 py-0.5 font-mono text-[8px] text-[#7dd3fc]">
               ESC
             </kbd>
           </div>
           <Command.List className="palette-results max-h-[430px] flex-1 overflow-y-auto p-1.5">
             <Command.Empty className="dense-empty flex items-center justify-center px-2 py-6 font-mono text-[9px] tracking-[0.08em] text-[#566780]">
-              NO COMMAND OR RESOURCE MATCHES
+              {t("palette.empty")}
             </Command.Empty>
             {grouped.map((group) => (
               <Command.Group
@@ -103,7 +120,7 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
                 heading={
                   <span className="flex items-center gap-1.5 px-2 pb-1 pt-2 font-mono text-[8px] font-semibold uppercase tracking-[0.16em] text-[#5f7692]">
                     <Gauge className="h-2.5 w-2.5" />
-                    {group.heading}
+                    {t(group.headingKey)}
                     <span className="text-[#3c5068]">· {group.items.length}</span>
                   </span>
                 }
@@ -112,7 +129,7 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
                   <Command.Item
                     key={entry.id}
                     value={`${entry.label} ${entry.meta} ${entry.keywords ?? ""}`}
-                    keywords={[entry.kind, entry.label]}
+                    keywords={[kindLabel(entry.kind), entry.kind, entry.label]}
                     onSelect={() => run(entry)}
                     className={cn(
                       "group flex cursor-pointer items-center gap-2.5 rounded-lg border border-transparent px-2.5 py-2 outline-none transition-colors data-[selected=true]:border-[#23486d] data-[selected=true]:bg-[#10243a]",
@@ -137,7 +154,7 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
                       </span>
                     </span>
                     <span className="palette-kind rounded border border-[#22364f] bg-[#0a1320] px-1.5 py-0.5 font-mono text-[7.5px] font-semibold tracking-[0.1em] text-[#7d8da6]">
-                      {entry.kind === "action" ? "OP" : entry.kind.toUpperCase()}
+                      {kindLabel(entry.kind)}
                     </span>
                     <CornerDownLeft className="h-3 w-3 shrink-0 text-[#3c5068] group-data-[selected=true]:text-[#7dd3fc]" />
                   </Command.Item>
@@ -148,15 +165,15 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
           <div className="palette-footer flex items-center gap-3 border-t border-[#1c2a3d] bg-[#080f19] px-3 py-2 font-mono text-[8px] text-[#5f7692]">
             <span className="inline-flex items-center gap-1">
               <kbd>↑</kbd>
-              <kbd>↓</kbd> navigate
+              <kbd>↓</kbd> {t("palette.navigate")}
             </span>
             <span className="inline-flex items-center gap-1">
-              <kbd>↵</kbd> run
+              <kbd>↵</kbd> {t("palette.run")}
             </span>
             <span className="inline-flex items-center gap-1">
-              <kbd>esc</kbd> close
+              <kbd>esc</kbd> {t("palette.close")}
             </span>
-            <span className="ml-auto text-[#475c75]">cmdk · fuzzy command engine</span>
+            <span className="ml-auto text-[#475c75]">{t("palette.engine")}</span>
           </div>
         </Command>
       </DialogContent>

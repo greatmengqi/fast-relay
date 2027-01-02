@@ -1,17 +1,45 @@
 import type { AdminStatusResponse, CellView, LeaseView, RouteView } from "./generated";
 import { formatClock, formatCount, formatTtl } from "./format";
+import type { MessageKey, MessageParams } from "./i18n";
 
 export type EventKind = "system" | "cell" | "route" | "lease" | "action";
 export type EventLevel = "info" | "ok" | "warn" | "danger";
+
+export type EventCode =
+  | "CELL_ONLINE"
+  | "CELL_DRAIN"
+  | "CELL_UNDRAIN"
+  | "CELL_HEALTHY"
+  | "CELL_UNHEALTHY"
+  | "CELL_EPOCH"
+  | "SPLICE_OPEN"
+  | "SPLICE_CLOSE"
+  | "CONTROLS_SYNC"
+  | "HEARTBEAT"
+  | "CELL_OFFLINE"
+  | "ROUTE_ADD"
+  | "ROUTE_MOVE"
+  | "ROUTE_EPOCH"
+  | "ROUTE_REMOVE"
+  | "LEASE_ISSUED"
+  | "LEASE_REVOKED"
+  | "LEASE_EXPIRED"
+  | "REVOCATION"
+  | "SNAPSHOT"
+  | "TELEMETRY"
+  | "API_DRAIN"
+  | "API_REVOKE"
+  | "API_ERROR";
 
 export interface LiveEvent {
   id: number;
   at: number;
   kind: EventKind;
   level: EventLevel;
-  code: string;
+  code: EventCode;
   target: string;
-  detail: string;
+  detailKey: MessageKey;
+  detailParams: MessageParams;
 }
 
 export type EventDraft = Omit<LiveEvent, "id">;
@@ -36,6 +64,56 @@ function leaseMap(leases: LeaseView[]): Map<string, LeaseView> {
   return new Map(leases.map((lease) => [lease.lease_id, lease]));
 }
 
+function cellOnlineEvent(cell: CellView, now: number): EventDraft {
+  return {
+    at: now,
+    kind: "cell",
+    level: "ok",
+    code: "CELL_ONLINE",
+    target: cell.cell_id,
+    detailKey: "event.detail.cellOnline",
+    detailParams: {
+      url: cell.advertise_url,
+      capacity: cell.capacity,
+      epoch: cell.epoch,
+      controls: cell.endpoints.length,
+    },
+  };
+}
+
+function routeAddEvent(route: RouteView, now: number): EventDraft {
+  return {
+    at: now,
+    kind: "route",
+    level: "ok",
+    code: "ROUTE_ADD",
+    target: route.endpoint_id,
+    detailKey: "event.detail.routeAdd",
+    detailParams: { cell: route.cell_id, epoch: route.epoch },
+  };
+}
+
+function leaseIssuedEvent(
+  lease: LeaseView,
+  serverTimeUnixMs: number,
+  now: number,
+): EventDraft {
+  return {
+    at: now,
+    kind: "lease",
+    level: "ok",
+    code: "LEASE_ISSUED",
+    target: lease.lease_id,
+    detailKey: "event.detail.leaseIssued",
+    detailParams: {
+      endpoint: lease.endpoint_id,
+      cell: lease.cell_id,
+      subject: lease.subject,
+      ttl: formatTtl(lease.expires_at_unix_ms, serverTimeUnixMs),
+    },
+  };
+}
+
 function diffCells(
   prev: AdminStatusResponse,
   next: AdminStatusResponse,
@@ -48,14 +126,7 @@ function diffCells(
   for (const cell of next.cells) {
     const before = previous.get(cell.cell_id);
     if (!before) {
-      emit({
-        at: now,
-        kind: "cell",
-        level: "ok",
-        code: "CELL ONLINE",
-        target: cell.cell_id,
-        detail: `${cell.advertise_url} · capacity ${cell.capacity} · epoch ${cell.epoch} · ${cell.endpoints.length} controls`,
-      });
+      emit(cellOnlineEvent(cell, now));
       continue;
     }
     if (!before.draining && cell.draining) {
@@ -63,9 +134,13 @@ function diffCells(
         at: now,
         kind: "cell",
         level: "warn",
-        code: "CELL DRAIN",
+        code: "CELL_DRAIN",
         target: cell.cell_id,
-        detail: `draining accepted · ${cell.active_splices} active splices · capacity ${cell.capacity}`,
+        detailKey: "event.detail.cellDrain",
+        detailParams: {
+          activeSplices: cell.active_splices,
+          capacity: cell.capacity,
+        },
       });
     }
     if (before.draining && !cell.draining) {
@@ -73,9 +148,10 @@ function diffCells(
         at: now,
         kind: "cell",
         level: "ok",
-        code: "CELL UNDRAIN",
+        code: "CELL_UNDRAIN",
         target: cell.cell_id,
-        detail: "cell returned to active rotation",
+        detailKey: "event.detail.cellUndrain",
+        detailParams: {},
       });
     }
     if (before.healthy !== cell.healthy) {
@@ -83,9 +159,12 @@ function diffCells(
         at: now,
         kind: "cell",
         level: cell.healthy ? "ok" : "danger",
-        code: cell.healthy ? "CELL HEALTHY" : "CELL UNHEALTHY",
+        code: cell.healthy ? "CELL_HEALTHY" : "CELL_UNHEALTHY",
         target: cell.cell_id,
-        detail: cell.healthy ? "heartbeat window restored" : "heartbeat timeout exceeded",
+        detailKey: cell.healthy
+          ? "event.detail.cellHealthy"
+          : "event.detail.cellUnhealthy",
+        detailParams: {},
       });
     }
     if (before.epoch !== cell.epoch) {
@@ -93,9 +172,10 @@ function diffCells(
         at: now,
         kind: "cell",
         level: "warn",
-        code: "CELL EPOCH",
+        code: "CELL_EPOCH",
         target: cell.cell_id,
-        detail: `epoch ${before.epoch} → ${cell.epoch}`,
+        detailKey: "event.detail.cellEpoch",
+        detailParams: { from: before.epoch, to: cell.epoch },
       });
     }
     if (before.active_splices !== cell.active_splices) {
@@ -104,9 +184,14 @@ function diffCells(
         at: now,
         kind: "cell",
         level: delta > 0 ? "ok" : "info",
-        code: delta > 0 ? "SPLICE OPEN" : "SPLICE CLOSE",
+        code: delta > 0 ? "SPLICE_OPEN" : "SPLICE_CLOSE",
         target: cell.cell_id,
-        detail: `active splices ${before.active_splices} → ${cell.active_splices} · ${cell.endpoints.length} endpoints`,
+        detailKey: "event.detail.spliceChanged",
+        detailParams: {
+          from: before.active_splices,
+          to: cell.active_splices,
+          endpoints: cell.endpoints.length,
+        },
       });
     }
     const endpointsChanged =
@@ -117,9 +202,13 @@ function diffCells(
         at: now,
         kind: "cell",
         level: "info",
-        code: "CONTROLS SYNC",
+        code: "CONTROLS_SYNC",
         target: cell.cell_id,
-        detail: `${cell.endpoints.length} controls registered${cell.endpoints.length > 0 ? ` · ${cell.endpoints.join(", ")}` : ""}`,
+        detailKey: "event.detail.controlsSync",
+        detailParams: {
+          count: cell.endpoints.length,
+          list: cell.endpoints.length > 0 ? ` · ${cell.endpoints.join(", ")}` : "",
+        },
       });
     }
     if (before.last_heartbeat_unix_ms !== cell.last_heartbeat_unix_ms) {
@@ -133,7 +222,13 @@ function diffCells(
           level: "info",
           code: "HEARTBEAT",
           target: cell.cell_id,
-          detail: `hb +${delta}ms · ${cell.active_splices}/${cell.capacity} splices · beat ${formatClock(cell.last_heartbeat_unix_ms)}`,
+          detailKey: "event.detail.heartbeat",
+          detailParams: {
+            delta,
+            active: cell.active_splices,
+            capacity: cell.capacity,
+            clock: formatClock(cell.last_heartbeat_unix_ms),
+          },
         });
       }
     }
@@ -144,9 +239,10 @@ function diffCells(
         at: now,
         kind: "cell",
         level: "danger",
-        code: "CELL OFFLINE",
+        code: "CELL_OFFLINE",
         target: cell.cell_id,
-        detail: `removed from Director routing · ${cell.endpoints.length} controls lost`,
+        detailKey: "event.detail.cellOffline",
+        detailParams: { controls: cell.endpoints.length },
       });
     }
   }
@@ -163,31 +259,35 @@ function diffRoutes(
   for (const route of next.routes) {
     const before = previous.get(route.endpoint_id);
     if (!before) {
-      emit({
-        at: now,
-        kind: "route",
-        level: "ok",
-        code: "ROUTE ADD",
-        target: route.endpoint_id,
-        detail: `→ ${route.cell_id} · epoch ${route.epoch}`,
-      });
+      emit(routeAddEvent(route, now));
     } else if (before.cell_id !== route.cell_id) {
       emit({
         at: now,
         kind: "route",
         level: "warn",
-        code: "ROUTE MOVE",
+        code: "ROUTE_MOVE",
         target: route.endpoint_id,
-        detail: `${before.cell_id} → ${route.cell_id} · epoch ${before.epoch} → ${route.epoch}`,
+        detailKey: "event.detail.routeMove",
+        detailParams: {
+          fromCell: before.cell_id,
+          toCell: route.cell_id,
+          fromEpoch: before.epoch,
+          toEpoch: route.epoch,
+        },
       });
     } else if (before.epoch !== route.epoch) {
       emit({
         at: now,
         kind: "route",
         level: "info",
-        code: "ROUTE EPOCH",
+        code: "ROUTE_EPOCH",
         target: route.endpoint_id,
-        detail: `epoch ${before.epoch} → ${route.epoch} · cell ${route.cell_id}`,
+        detailKey: "event.detail.routeEpoch",
+        detailParams: {
+          from: before.epoch,
+          to: route.epoch,
+          cell: route.cell_id,
+        },
       });
     }
   }
@@ -197,9 +297,10 @@ function diffRoutes(
         at: now,
         kind: "route",
         level: "warn",
-        code: "ROUTE REMOVE",
+        code: "ROUTE_REMOVE",
         target: route.endpoint_id,
-        detail: `was routed to ${route.cell_id} · epoch ${route.epoch}`,
+        detailKey: "event.detail.routeRemove",
+        detailParams: { cell: route.cell_id, epoch: route.epoch },
       });
     }
   }
@@ -218,14 +319,7 @@ function diffLeases(
     if (previous.has(lease.lease_id)) {
       continue;
     }
-    emit({
-      at: now,
-      kind: "lease",
-      level: "ok",
-      code: "LEASE ISSUED",
-      target: lease.lease_id,
-      detail: `${lease.endpoint_id} → ${lease.cell_id} · ${lease.subject} · ttl ${formatTtl(lease.expires_at_unix_ms, next.server_time_unix_ms)}`,
-    });
+    emit(leaseIssuedEvent(lease, next.server_time_unix_ms, now));
   }
   for (const lease of prev.leases ?? []) {
     if (current.has(lease.lease_id)) {
@@ -237,11 +331,22 @@ function diffLeases(
       at: now,
       kind: "lease",
       level: "danger",
-      code: revoked ? "LEASE REVOKED" : "LEASE EXPIRED",
+      code: revoked ? "LEASE_REVOKED" : "LEASE_EXPIRED",
       target: lease.lease_id,
-      detail: revoked
-        ? `${lease.endpoint_id} → ${lease.cell_id} · ${lease.subject} · kicked · revocations ${prev.revocations_total} → ${next.revocations_total}`
-        : `${lease.endpoint_id} → ${lease.cell_id} · ${lease.subject} · ttl elapsed`,
+      detailKey: revoked ? "event.detail.leaseRevoked" : "event.detail.leaseExpired",
+      detailParams: revoked
+        ? {
+            endpoint: lease.endpoint_id,
+            cell: lease.cell_id,
+            subject: lease.subject,
+            from: prev.revocations_total,
+            to: next.revocations_total,
+          }
+        : {
+            endpoint: lease.endpoint_id,
+            cell: lease.cell_id,
+            subject: lease.subject,
+          },
     });
   }
   if (removed === 0 && next.revocations_total > prev.revocations_total) {
@@ -251,7 +356,11 @@ function diffLeases(
       level: "danger",
       code: "REVOCATION",
       target: "director",
-      detail: `revocations_total ${prev.revocations_total} → ${next.revocations_total}`,
+      detailKey: "event.detail.revocation",
+      detailParams: {
+        from: prev.revocations_total,
+        to: next.revocations_total,
+      },
     });
   }
 }
@@ -272,37 +381,30 @@ export function diffStatus(
       level: "info",
       code: "SNAPSHOT",
       target: "director",
-      detail: `${next.role} v${next.version} · ${next.cells.length} cells · ${next.routes.length} routes · ${leases.length} active leases · ${next.revocations_total} revocations`,
+      detailKey: "event.detail.snapshot",
+      detailParams: {
+        role: next.role,
+        version: next.version,
+        cells: next.cells.length,
+        routes: next.routes.length,
+        leases: leases.length,
+        revocations: next.revocations_total,
+      },
     });
     for (const cell of next.cells) {
       emit({
-        at: now,
-        kind: "cell",
+        ...cellOnlineEvent(cell, now),
         level: cell.healthy ? "ok" : "danger",
-        code: "CELL ONLINE",
-        target: cell.cell_id,
-        detail: `${cell.advertise_url} · capacity ${cell.capacity} · epoch ${cell.epoch} · ${cell.endpoints.length} controls`,
       });
     }
     for (const route of next.routes) {
       emit({
-        at: now,
-        kind: "route",
+        ...routeAddEvent(route, now),
         level: "info",
-        code: "ROUTE ADD",
-        target: route.endpoint_id,
-        detail: `→ ${route.cell_id} · epoch ${route.epoch}`,
       });
     }
     for (const lease of leases) {
-      emit({
-        at: now,
-        kind: "lease",
-        level: "ok",
-        code: "LEASE ISSUED",
-        target: lease.lease_id,
-        detail: `${lease.endpoint_id} → ${lease.cell_id} · ${lease.subject} · ttl ${formatTtl(lease.expires_at_unix_ms, next.server_time_unix_ms)}`,
-      });
+      emit(leaseIssuedEvent(lease, next.server_time_unix_ms, now));
     }
     for (const cell of next.cells) {
       state.lastHeartbeatLogged.set(cell.cell_id, now);
@@ -313,7 +415,11 @@ export function diffStatus(
       level: "info",
       code: "TELEMETRY",
       target: "director",
-      detail: `${formatCount(next.active_leases)} active leases · ${formatCount(leases.length)} lease records loaded`,
+      detailKey: "event.detail.telemetry",
+      detailParams: {
+        active: formatCount(next.active_leases),
+        records: formatCount(leases.length),
+      },
     });
     return events;
   }

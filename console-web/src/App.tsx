@@ -24,11 +24,13 @@ import { CommandPalette, type PaletteEntry } from "./components/CommandPalette";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DetailTables } from "./components/DetailTables";
 import { Inspector } from "./components/Inspector";
+import { LanguageToggle } from "./components/LanguageToggle";
 import { Topology } from "./components/Topology";
 import { Workbench } from "./components/Workbench";
 import { Sheet, SheetContent } from "./components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
 import { createDiffState, diffStatus, type DiffState, type EventDraft, type LiveEvent } from "./events";
+import { localizedEnvironmentName, translate, useI18n, type Locale } from "./i18n";
 import {
   clearSession,
   describeBaseUrl,
@@ -75,9 +77,12 @@ function loadInitialAuth(): AuthCredential | null {
   return { kind: session.kind, value: session.value };
 }
 
-function errorText(error: unknown): string {
+function errorText(error: unknown, locale: Locale): string {
   if (error instanceof ApiError) {
-    return `${error.message} (HTTP ${error.status})`;
+    return translate(locale, "error.http", {
+      message: error.message,
+      status: error.status,
+    });
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -91,6 +96,7 @@ interface MetricsBundle {
 }
 
 export default function App() {
+  const { locale, t, toggleLocale } = useI18n();
   const queryClient = useQueryClient();
   const desktop = getDesktopBridge();
 
@@ -149,7 +155,7 @@ export default function App() {
     refetchInterval: pollInterval,
     queryFn: async () => {
       if (!client) {
-        throw new Error("Director client is not connected");
+        throw new Error(t("error.clientNotConnected"));
       }
       return client.status();
     },
@@ -162,7 +168,7 @@ export default function App() {
     refetchInterval: pollInterval,
     queryFn: async () => {
       if (!client) {
-        throw new Error("Director client is not connected");
+        throw new Error(t("error.clientNotConnected"));
       }
       return client.health();
     },
@@ -185,7 +191,7 @@ export default function App() {
     refetchInterval: pollInterval,
     queryFn: async (): Promise<MetricsBundle> => {
       if (!client) {
-        throw new Error("Director client is not connected");
+        throw new Error(t("error.clientNotConnected"));
       }
       const directorRaw = await client.metrics();
       const cellScrapes: Array<{ cellId: string; text: string }> = [];
@@ -302,13 +308,13 @@ export default function App() {
   const togglePause = useCallback(() => {
     const next = pollSeconds === 0 ? 2 : 0;
     setPollSeconds(next);
-    toast.info(next === 0 ? "Live polling paused" : "Live polling resumed · 2s");
-  }, [pollSeconds]);
+    toast.info(next === 0 ? t("topbar.pollingPaused") : t("topbar.pollingResumed"));
+  }, [pollSeconds, t]);
 
   const drainMutation = useMutation({
     mutationFn: async (variables: { cellId: string; deadlineMs?: number }) => {
       if (!client) {
-        throw new Error("Director client is not connected");
+        throw new Error(t("error.clientNotConnected"));
       }
       return client.drain(
         variables.cellId,
@@ -320,31 +326,44 @@ export default function App() {
         at: Date.now(),
         kind: "action",
         level: "warn",
-        code: "API DRAIN",
+        code: "API_DRAIN",
         target: variables.cellId,
-        detail: `POST /v1/admin/cells/${variables.cellId}/drain → draining=${response.draining} · notified_cell=${response.notified_cell}${variables.deadlineMs === undefined ? "" : ` · deadline_ms=${variables.deadlineMs}`}`,
+        detailKey: "event.detail.actionDrain",
+        detailParams: {
+          cell: variables.cellId,
+          draining: String(response.draining),
+          notified: String(response.notified_cell),
+          suffix:
+            variables.deadlineMs === undefined ? "" : ` · deadline_ms=${variables.deadlineMs}`,
+        },
       });
-      toast.success(`Drain ${variables.cellId} · notified=${response.notified_cell}`);
+      toast.success(
+        t("toast.drainSuccess", {
+          cell: variables.cellId,
+          notified: String(response.notified_cell),
+        }),
+      );
       void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
     },
     onError: (error, variables) => {
-      const message = errorText(error);
+      const message = errorText(error, locale);
       pushEvent({
         at: Date.now(),
         kind: "action",
         level: "danger",
-        code: "API ERROR",
+        code: "API_ERROR",
         target: variables.cellId,
-        detail: `drain failed · ${message}`,
+        detailKey: "event.detail.actionDrainFailed",
+        detailParams: { message },
       });
-      toast.error(`Drain ${variables.cellId} failed: ${message}`);
+      toast.error(t("toast.drainFailed", { cell: variables.cellId, message }));
     },
   });
 
   const revokeMutation = useMutation({
     mutationFn: async (target: { endpointId?: string; leaseId?: string; reason: string }) => {
       if (!client) {
-        throw new Error("Director client is not connected");
+        throw new Error(t("error.clientNotConnected"));
       }
       return client.revoke({
         endpoint_id: target.endpointId,
@@ -353,33 +372,47 @@ export default function App() {
       });
     },
     onSuccess: (response, target) => {
-      const label = target.leaseId ? `lease ${target.leaseId}` : `endpoint ${target.endpointId ?? ""}`;
+      const targetLabel = target.leaseId
+        ? t("common.leaseLower", { id: target.leaseId })
+        : t("common.endpointLower", { id: target.endpointId ?? "" });
       const eventTarget = target.leaseId ?? target.endpointId ?? "director";
       pushEvent({
         at: Date.now(),
         kind: "action",
         level: "danger",
-        code: "API REVOKE",
+        code: "API_REVOKE",
         target: eventTarget,
-        detail: `POST /v1/admin/revoke ${target.leaseId ? "lease_id" : "endpoint_id"} → revoked=${response.revoked} · leases=${response.revoked_leases} · notified_cells=${response.notified_cells} · kicked_splices=${response.kicked_splices}`,
+        detailKey: "event.detail.actionRevoke",
+        detailParams: {
+          field: target.leaseId ? "lease_id" : "endpoint_id",
+          revoked: String(response.revoked),
+          leases: response.revoked_leases,
+          notified: response.notified_cells,
+          kicked: response.kicked_splices,
+        },
       });
       toast.success(
-        `Revoke ${label} · leases=${response.revoked_leases} kicked=${response.kicked_splices}`,
+        t("toast.revokeSuccess", {
+          target: targetLabel,
+          leases: response.revoked_leases,
+          kicked: response.kicked_splices,
+        }),
       );
       void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
     },
     onError: (error, target) => {
-      const message = errorText(error);
+      const message = errorText(error, locale);
       const eventTarget = target.leaseId ?? target.endpointId ?? "director";
       pushEvent({
         at: Date.now(),
         kind: "action",
         level: "danger",
-        code: "API ERROR",
+        code: "API_ERROR",
         target: eventTarget,
-        detail: `revoke failed · ${message}`,
+        detailKey: "event.detail.actionRevokeFailed",
+        detailParams: { message },
       });
-      toast.error(`Revoke failed: ${message}`);
+      toast.error(t("toast.revokeFailed", { message }));
     },
   });
 
@@ -430,7 +463,7 @@ export default function App() {
     () =>
       (status?.cells ?? []).filter((cell) =>
         matchesFilter(
-          `${cell.cell_id} ${cell.advertise_url} ${cell.internal_url} ${cell.endpoints.join(" ")} ${cell.healthy ? "healthy" : "unhealthy"} ${cell.draining ? "draining" : ""} epoch ${cell.epoch}`,
+          `${cell.cell_id} ${cell.advertise_url} ${cell.internal_url} ${cell.endpoints.join(" ")} ${cell.healthy ? "healthy 健康" : "unhealthy 异常"} ${cell.draining ? "draining 排空" : ""} epoch 纪元 ${cell.epoch}`,
           filters.cells,
         ),
       ),
@@ -440,7 +473,7 @@ export default function App() {
     () =>
       (status?.routes ?? []).filter((route) =>
         matchesFilter(
-          `${route.endpoint_id} ${route.cell_id} epoch ${route.epoch} route`,
+          `${route.endpoint_id} ${route.cell_id} epoch 纪元 ${route.epoch} route 路由`,
           filters.routes,
         ),
       ),
@@ -450,7 +483,7 @@ export default function App() {
     () =>
       (status?.leases ?? []).filter((lease) =>
         matchesFilter(
-          `${lease.lease_id} ${lease.endpoint_id} ${lease.subject} ${lease.cell_id} epoch ${lease.epoch}`,
+          `${lease.lease_id} ${lease.endpoint_id} ${lease.subject} ${lease.cell_id} epoch 纪元 ${lease.epoch} lease 租约`,
           filters.leases,
         ),
       ),
@@ -462,49 +495,73 @@ export default function App() {
       {
         id: "cmd-refresh",
         kind: "action",
-        label: "refresh",
-        meta: "Invalidate and refetch /v1/admin/status, /metrics, /healthz and Cell metrics",
-        keywords: "reload snapshot telemetry",
+        label: t("palette.refreshLabel"),
+        meta: t("palette.refreshMeta"),
+        keywords: t("palette.refreshKeywords"),
         action: refreshNow,
       },
       {
         id: "cmd-pause",
         kind: "action",
-        label: "toggle pause",
+        label: t("palette.pauseLabel"),
         meta:
           pollSeconds === 0
-            ? "Resume live polling (2s cadence)"
-            : `Pause live polling (currently ${pollSeconds}s cadence)`,
-        keywords: "pause resume live stream polling cadence",
+            ? t("palette.pauseResumeMeta")
+            : t("palette.pausePauseMeta", { seconds: pollSeconds }),
+        keywords: t("palette.pauseKeywords"),
         action: togglePause,
       },
       {
         id: "cmd-environments",
         kind: "action",
-        label: "switch director environment",
-        meta: describeBaseUrl(baseUrl),
-        keywords: "clusters connections saved environments director base url",
+        label: t("palette.environmentLabel"),
+        meta: describeBaseUrl(baseUrl, t("common.sameOrigin")),
+        keywords: t("palette.environmentKeywords"),
         action: () => setConnectionOpen(true),
+      },
+      {
+        id: "cmd-language",
+        kind: "action",
+        label: t("palette.languageLabel"),
+        meta:
+          locale === "zh-CN"
+            ? t("palette.languageMetaChinese")
+            : t("palette.languageMetaEnglish"),
+        keywords: t("palette.languageKeywords"),
+        action: toggleLocale,
       },
     ];
     if (!status) {
       return entries;
     }
     for (const cell of status.cells) {
+      const cellStatusText = !cell.healthy
+        ? t("common.unhealthy")
+        : cell.draining
+          ? t("common.draining")
+          : t("common.healthy");
       entries.push({
         id: `cell-${cell.cell_id}`,
         kind: "cell",
-        label: `cell ${cell.cell_id}`,
-        meta: `${cell.healthy ? "healthy" : "unhealthy"}${cell.draining ? " · draining" : ""} · ${cell.active_splices}/${cell.capacity} splices · epoch ${cell.epoch}`,
-        keywords: `${cell.cell_id} ${cell.endpoints.join(" ")} inspect`,
+        label: t("palette.cellLabel", { id: cell.cell_id }),
+        meta: t("palette.cellMeta", {
+          status: cellStatusText,
+          splices: cell.active_splices,
+          capacity: cell.capacity,
+          epoch: cell.epoch,
+        }),
+        keywords: t("palette.cellKeywords", {
+          id: cell.cell_id,
+          endpoints: cell.endpoints.join(" "),
+        }),
         action: () => setSelected({ kind: "cell", id: cell.cell_id }),
       });
       entries.push({
         id: `drain-${cell.cell_id}`,
         kind: "action",
-        label: `drain ${cell.cell_id}`,
-        meta: `POST /v1/admin/cells/${cell.cell_id}/drain · route new resolves away`,
-        keywords: `drain ${cell.cell_id} cell`,
+        label: t("palette.drainLabel", { id: cell.cell_id }),
+        meta: t("palette.drainMeta", { id: cell.cell_id }),
+        keywords: t("palette.drainKeywords", { id: cell.cell_id }),
         action: () => quickDrain(cell.cell_id),
       });
     }
@@ -512,17 +569,20 @@ export default function App() {
       entries.push({
         id: `endpoint-${route.endpoint_id}`,
         kind: "endpoint",
-        label: `endpoint ${route.endpoint_id}`,
-        meta: `route → ${route.cell_id} · epoch ${route.epoch}`,
-        keywords: `inspect ${route.endpoint_id} route`,
+        label: t("palette.endpointLabel", { id: route.endpoint_id }),
+        meta: t("palette.endpointMeta", {
+          cell: route.cell_id,
+          epoch: route.epoch,
+        }),
+        keywords: t("palette.endpointKeywords", { id: route.endpoint_id }),
         action: () => setSelected({ kind: "endpoint", id: route.endpoint_id }),
       });
       entries.push({
         id: `revoke-endpoint-${route.endpoint_id}`,
         kind: "action",
-        label: `revoke ${route.endpoint_id}`,
-        meta: `POST /v1/admin/revoke · endpoint_id=${route.endpoint_id}`,
-        keywords: `revoke endpoint ${route.endpoint_id}`,
+        label: t("palette.revokeEndpointLabel", { id: route.endpoint_id }),
+        meta: t("palette.revokeEndpointMeta", { id: route.endpoint_id }),
+        keywords: t("palette.revokeEndpointKeywords", { id: route.endpoint_id }),
         action: () => quickRevokeEndpoint(route.endpoint_id),
       });
     }
@@ -530,17 +590,28 @@ export default function App() {
       entries.push({
         id: `lease-${lease.lease_id}`,
         kind: "lease",
-        label: `lease ${lease.lease_id}`,
-        meta: `${lease.endpoint_id} → ${lease.cell_id} · ${lease.subject}`,
-        keywords: `${lease.lease_id} ${lease.endpoint_id} ${lease.subject} inspect`,
+        label: t("palette.leaseLabel", { id: lease.lease_id }),
+        meta: t("palette.leaseMeta", {
+          endpoint: lease.endpoint_id,
+          cell: lease.cell_id,
+          subject: lease.subject,
+        }),
+        keywords: t("palette.leaseKeywords", {
+          id: lease.lease_id,
+          endpoint: lease.endpoint_id,
+          subject: lease.subject,
+        }),
         action: () => setSelected({ kind: "lease", id: lease.lease_id }),
       });
       entries.push({
         id: `revoke-lease-${lease.lease_id}`,
         kind: "action",
-        label: `revoke ${lease.lease_id}`,
-        meta: `POST /v1/admin/revoke · lease_id=${lease.lease_id}`,
-        keywords: `revoke lease ${lease.lease_id} ${lease.endpoint_id}`,
+        label: t("palette.revokeLeaseLabel", { id: lease.lease_id }),
+        meta: t("palette.revokeLeaseMeta", { id: lease.lease_id }),
+        keywords: t("palette.revokeLeaseKeywords", {
+          id: lease.lease_id,
+          endpoint: lease.endpoint_id,
+        }),
         action: () => quickRevokeLease(lease.lease_id),
       });
     }
@@ -554,6 +625,9 @@ export default function App() {
     quickRevokeEndpoint,
     quickRevokeLease,
     baseUrl,
+    locale,
+    t,
+    toggleLocale,
   ]);
 
   useEffect(() => {
@@ -665,12 +739,15 @@ export default function App() {
     event.preventDefault();
     const value = authInput.trim();
     if (!value) {
-      setAuthError("Enter an admin secret or admin JWT before authenticating.");
+      setAuthError(t("login.errorEmpty"));
       return;
     }
     let normalized: string;
     try {
-      normalized = normalizeBaseUrl(baseUrl);
+      normalized = normalizeBaseUrl(baseUrl, {
+        protocol: t("env.errorProtocol"),
+        invalid: t("env.errorInvalid"),
+      });
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : String(error));
       return;
@@ -683,7 +760,7 @@ export default function App() {
     });
     try {
       await candidate.status();
-      const upserted = upsertEnvironment(environments, normalized);
+      const upserted = upsertEnvironment(environments, normalized, undefined, t("env.localDirectorSameOrigin"));
       setEnvironments(upserted.environments);
       saveEnvironments(upserted.environments);
       saveSelectedBaseUrl(normalized);
@@ -693,9 +770,13 @@ export default function App() {
       setAuth(credential);
       saveSession({ baseUrl: normalized, kind: authKind, value });
       setAuthInput("");
-      toast.success(`Connected to ${describeBaseUrl(normalized)}`);
+      toast.success(
+        t("login.toastConnected", {
+          base: describeBaseUrl(normalized, t("common.sameOrigin")),
+        }),
+      );
     } catch (error) {
-      setAuthError(errorText(error));
+      setAuthError(errorText(error, locale));
     } finally {
       setAuthenticating(false);
     }
@@ -727,14 +808,27 @@ export default function App() {
     saveSelectedBaseUrl(nextBaseUrl);
     setAuth(null);
     resetConsoleState();
-    toast.info(`Switched to ${describeBaseUrl(nextBaseUrl)} · authenticate to continue`);
+    toast.info(
+      t("topbar.switchedTo", {
+        base: describeBaseUrl(nextBaseUrl, t("common.sameOrigin")),
+      }),
+    );
   }
 
   function handleSaveEnvironment(name: string, nextBaseUrl: string): void {
-    const upserted = upsertEnvironment(environments, nextBaseUrl, name);
+    const upserted = upsertEnvironment(
+      environments,
+      nextBaseUrl,
+      name,
+      t("env.localDirectorSameOrigin"),
+    );
     setEnvironments(upserted.environments);
     saveEnvironments(upserted.environments);
-    toast.success(`Saved environment ${upserted.saved.name}`);
+    toast.success(
+      t("topbar.savedEnvironment", {
+        name: localizedEnvironmentName(upserted.saved.name, locale),
+      }),
+    );
   }
 
   function handleDeleteEnvironment(id: string): void {
@@ -757,19 +851,17 @@ export default function App() {
                 <circle cx="20" cy="20" r="3" fill="#34d399" />
               </svg>
             </div>
-            <div>
-              <div className="brand-kicker">FAST RELAY · DIRECTOR CONSOLE</div>
-              <h1 className="login-title">NOC TELEMETRY CONTROL ROOM</h1>
+            <div className="login-brand-copy">
+              <div className="brand-kicker">{t("login.kicker")}</div>
+              <h1 className="login-title">{t("login.title")}</h1>
             </div>
+            <LanguageToggle className="login-lang" />
           </div>
-          <p className="login-copy">
-            Connect this console to any fast-relay Director. Credentials stay in this session and
-            are sent only to the selected Director admin API.
-          </p>
+          <p className="login-copy">{t("login.copy")}</p>
           <form onSubmit={(event) => void handleLogin(event)} className="login-form">
             <div>
               <label className="field-label flex items-center gap-1.5" htmlFor="director-base-url">
-                <Server className="h-3 w-3 text-[#38bdf8]" /> DIRECTOR BASE URL
+                <Server className="h-3 w-3 text-[#38bdf8]" /> {t("login.baseUrlLabel")}
               </label>
               <input
                 id="director-base-url"
@@ -777,7 +869,7 @@ export default function App() {
                 type="text"
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="same-origin · or http://127.0.0.1:19480"
+                placeholder={t("login.baseUrlPlaceholder")}
                 value={baseUrl}
                 onChange={(event) => setBaseUrl(event.target.value)}
                 disabled={authenticating}
@@ -795,7 +887,7 @@ export default function App() {
                           : "border-[#1e3148] bg-[#0a1320] text-[#7d8da6] hover:border-[#2a4664] hover:text-[#bfe0ff]"
                       }`}
                     >
-                      {environment.name}
+                      {localizedEnvironmentName(environment.name, locale)}
                     </button>
                   ))}
                 </div>
@@ -807,14 +899,14 @@ export default function App() {
                 className={`auth-tab ${authKind === "secret" ? "active" : ""}`}
                 onClick={() => setAuthKind("secret")}
               >
-                ADMIN SECRET
+                {t("login.secretTab")}
               </button>
               <button
                 type="button"
                 className={`auth-tab ${authKind === "jwt" ? "active" : ""}`}
                 onClick={() => setAuthKind("jwt")}
               >
-                ADMIN JWT
+                {t("login.jwtTab")}
               </button>
             </div>
             <label className="field-label" htmlFor="auth-input">
@@ -826,28 +918,32 @@ export default function App() {
               type="password"
               autoComplete="off"
               spellCheck={false}
-              placeholder={authKind === "secret" ? "operator admin secret" : "eyJhbGciOiJFUzI1NiJ9…"}
+              placeholder={authKind === "secret" ? t("login.secretPlaceholder") : "eyJhbGciOiJFUzI1NiJ9…"}
               value={authInput}
               onChange={(event) => setAuthInput(event.target.value)}
               disabled={authenticating}
             />
             {authError && <div className="login-error">{authError}</div>}
             <button className="button cyan-solid login-submit" disabled={authenticating}>
-              {authenticating ? "VERIFYING CREDENTIALS…" : "AUTHENTICATE"}
+              {authenticating ? t("login.verifying") : t("login.submit")}
             </button>
           </form>
           <div className="login-footer">
             <span className="inline-flex items-center gap-1.5">
-              <i className="status-dot healthy" /> ES256 capability plane
+              <i className="status-dot healthy" /> {t("login.footerCapability")}
             </span>
             <span className="inline-flex items-center gap-1.5">
               {desktop ? (
                 <>
-                  <Layers className="h-3 w-3" /> DESKTOP v{desktop.appVersion} · {desktop.platform}
+                  <Layers className="h-3 w-3" />{" "}
+                  {t("login.footerDesktop", {
+                    version: desktop.appVersion,
+                    platform: desktop.platform,
+                  })}
                 </>
               ) : (
                 <>
-                  <ShieldCheck className="h-3 w-3" /> DIRECTOR CONSOLE · OPS ROOM
+                  <ShieldCheck className="h-3 w-3" /> {t("login.footerOps")}
                 </>
               )}
             </span>
@@ -886,29 +982,31 @@ export default function App() {
             </svg>
           </div>
           <div>
-            <div className="brand-kicker">FAST RELAY · DIRECTOR CONSOLE</div>
-            <div className="brand-title">NOC TELEMETRY CONTROL ROOM</div>
+            <div className="brand-kicker">{t("login.kicker")}</div>
+            <div className="brand-title">{t("login.title")}</div>
           </div>
         </div>
         <div className="topbar-center">
           <span className="link-pill">
             <i className={`status-dot ${fetchError ? "unhealthy" : "healthy"}`} />
-            DIRECTOR LINK
+            {t("topbar.directorLink")}
           </span>
           <Tooltip>
             <TooltipTrigger asChild>
               <button
                 className="connection-pill"
                 onClick={() => setConnectionOpen(true)}
-                aria-label="Director connection environments"
+                aria-label={t("topbar.connectionAria")}
               >
                 <Server className="h-3 w-3 shrink-0 text-[#38bdf8]" />
-                <span className="max-w-[190px] truncate">{describeBaseUrl(baseUrl)}</span>
+                <span className="max-w-[190px] truncate">
+                  {describeBaseUrl(baseUrl, t("common.sameOrigin"))}
+                </span>
                 <ChevronDown className="h-3 w-3 shrink-0 text-[#5f7692]" />
               </button>
             </TooltipTrigger>
             <TooltipContent side="bottom">
-              Switch clusters, save Director Base URLs, or connect to a remote control plane.
+              {t("topbar.connectionTooltip")}
             </TooltipContent>
           </Tooltip>
           <span className="mono-meta">
@@ -919,48 +1017,53 @@ export default function App() {
           <button
             className="palette-trigger"
             onClick={() => setPaletteOpen(true)}
-            aria-label="Open command palette"
+            aria-label={t("topbar.openPaletteAria")}
           >
             <Command className="h-3 w-3" />
             <kbd>⌘K</kbd>
-            <span>COMMANDS</span>
+            <span>{t("topbar.commands")}</span>
           </button>
-          <div className="cadence-group" role="group" aria-label="Polling cadence">
+          <div className="cadence-group" role="group" aria-label={t("topbar.pollingCadenceAria")}>
             {[2, 5].map((seconds) => (
               <button
                 key={seconds}
                 className={`cadence-button ${pollSeconds === seconds ? "active" : ""}`}
                 onClick={() => setPollSeconds(seconds)}
               >
-                {seconds}S
+                {t("topbar.cadenceSeconds", { seconds })}
               </button>
             ))}
             <button
               className={`cadence-button ${pollSeconds === 0 ? "active" : ""}`}
               onClick={() => setPollSeconds(0)}
             >
-              PAUSE
+              {t("topbar.pause")}
             </button>
           </div>
           <Tooltip>
             <TooltipTrigger asChild>
-              <button className="refresh-button" onClick={refreshNow} aria-label="Refresh now">
+              <button
+                className="refresh-button"
+                onClick={refreshNow}
+                aria-label={t("topbar.refreshAria")}
+              >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">Invalidate cached queries and refetch all telemetry now</TooltipContent>
+            <TooltipContent side="bottom">{t("topbar.refreshTooltip")}</TooltipContent>
           </Tooltip>
+          <LanguageToggle />
           <div className="operator-pill">
             <span className="operator-kind">
-              {auth.kind === "secret" ? "ADMIN SECRET" : "ADMIN JWT"}
+              {auth.kind === "secret" ? t("topbar.adminSecret") : t("topbar.adminJwt")}
             </span>
             <span className="operator-role">
-              <i className="status-dot healthy" /> OPERATOR
+              <i className="status-dot healthy" /> {t("topbar.operator")}
             </span>
           </div>
           <button className="logout-button" onClick={handleLogout}>
             <LogOut className="h-3 w-3" />
-            EXIT
+            {t("topbar.exit")}
           </button>
         </div>
       </header>
@@ -969,65 +1072,71 @@ export default function App() {
         <main className="main-column">
           {fetchError && (
             <div className="error-banner">
-              <span className="error-tag">TELEMETRY DEGRADED</span>
-              <span>{errorText(fetchError)}</span>
+              <span className="error-tag">{t("topbar.telemetryDegraded")}</span>
+              <span>{errorText(fetchError, locale)}</span>
             </div>
           )}
 
-          <section className="kpi-grid" aria-label="Key metrics">
+          <section className="kpi-grid" aria-label={t("kpi.aria")}>
             <div className="kpi-card accent-emerald">
               <div className="kpi-top">
-                <span className="micro-label">ACTIVE SPLICES</span>
+                <span className="micro-label">{t("kpi.activeSplices")}</span>
                 <ArrowDownUp className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(activeSplices)}</div>
               <div className="kpi-sub">
-                <i className="status-dot healthy" /> relaying ciphertext
+                <i className="status-dot healthy" /> {t("kpi.relayingCiphertext")}
               </div>
             </div>
             <div className="kpi-card accent-cyan">
               <div className="kpi-top">
-                <span className="micro-label">RELAY THROUGHPUT</span>
+                <span className="micro-label">{t("kpi.relayThroughput")}</span>
                 <Gauge className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatBytesRate(throughput)}</div>
-              <div className="kpi-sub">total {formatCompact(sample?.bytesTotal ?? 0)} B relayed</div>
+              <div className="kpi-sub">
+                {t("kpi.totalRelayed", { total: formatCompact(sample?.bytesTotal ?? 0) })}
+              </div>
             </div>
             <div className="kpi-card accent-indigo">
               <div className="kpi-top">
-                <span className="micro-label">ACTIVE LEASES</span>
+                <span className="micro-label">{t("kpi.activeLeases")}</span>
                 <KeyRound className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(status?.active_leases ?? 0)}</div>
-              <div className="kpi-sub">short-TTL ES256 grants</div>
+              <div className="kpi-sub">{t("kpi.shortTtlGrants")}</div>
             </div>
             <div className="kpi-card accent-emerald">
               <div className="kpi-top">
-                <span className="micro-label">CELLS ONLINE</span>
+                <span className="micro-label">{t("kpi.cellsOnline")}</span>
                 <Boxes className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">
                 {healthyCells}
                 <span className="kpi-denom">/{totalCells}</span>
               </div>
-              <div className="kpi-sub">capacity {formatCount(totalCapacity)} splices</div>
+              <div className="kpi-sub">
+                {t("kpi.capacitySplices", { capacity: formatCount(totalCapacity) })}
+              </div>
             </div>
             <div className="kpi-card accent-sky">
               <div className="kpi-top">
-                <span className="micro-label">ROUTES / CONTROLS</span>
+                <span className="micro-label">{t("kpi.routesControls")}</span>
                 <Network className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(status?.routes.length ?? 0)}</div>
-              <div className="kpi-sub">{formatCount(sample?.controls ?? 0)} host control links</div>
+              <div className="kpi-sub">
+                {t("kpi.hostControlLinks", { controls: formatCount(sample?.controls ?? 0) })}
+              </div>
             </div>
             <div className="kpi-card accent-rose">
               <div className="kpi-top">
-                <span className="micro-label">REVOCATIONS</span>
+                <span className="micro-label">{t("kpi.revocations")}</span>
                 <Ban className="kpi-glyph h-3.5 w-3.5" />
               </div>
               <div className="kpi-value">{formatCount(status?.revocations_total ?? 0)}</div>
               <div className="kpi-sub">
-                kicked {formatCount(sample?.kickedTotal ?? 0)} splices total
+                {t("kpi.kickedSplices", { kicked: formatCount(sample?.kickedTotal ?? 0) })}
               </div>
             </div>
           </section>
@@ -1035,17 +1144,31 @@ export default function App() {
           <section className="panel topology-panel">
             <div className="panel-header compact">
               <div>
-                <div className="micro-label accent-cyan">REAL-TIME FABRIC</div>
-                <h2 className="panel-title">LIVE TOPOLOGY MATRIX</h2>
+                <div className="micro-label accent-cyan">{t("topology.realTimeFabric")}</div>
+                <h2 className="panel-title">{t("topology.title")}</h2>
               </div>
               <div className="panel-header-stats">
-                <span className="stat-chip">CELLS {healthyCells}/{totalCells}</span>
-                <span className="stat-chip">ROUTES {formatCount(status?.routes.length ?? 0)}</span>
-                <span className="stat-chip">SPLICES {formatCount(activeSplices)}</span>
-                <span className="stat-chip">LEASES {formatCount(status?.active_leases ?? 0)}</span>
+                <span className="stat-chip">
+                  {t("topology.statCells", { healthy: healthyCells, total: totalCells })}
+                </span>
+                <span className="stat-chip">
+                  {t("topology.statRoutes", {
+                    count: formatCount(status?.routes.length ?? 0),
+                  })}
+                </span>
+                <span className="stat-chip">
+                  {t("topology.statSplices", { count: formatCount(activeSplices) })}
+                </span>
+                <span className="stat-chip">
+                  {t("topology.statLeases", {
+                    count: formatCount(status?.active_leases ?? 0),
+                  })}
+                </span>
                 <span className="sync-meta">
                   <i className={`status-dot ${pollSeconds === 0 ? "paused" : "healthy"}`} />
-                  {pollSeconds === 0 ? "STREAM PAUSED" : `LIVE ${pollSeconds}S`}
+                  {pollSeconds === 0
+                    ? t("topology.streamPaused")
+                    : t("topology.live", { seconds: pollSeconds })}
                   {lastSync ? ` · ${formatClock(lastSync)}` : ""}
                 </span>
               </div>
@@ -1053,7 +1176,7 @@ export default function App() {
             {status ? (
               <Topology status={status} selected={selected} onSelect={setSelected} />
             ) : (
-              <div className="topology-empty">Loading director telemetry…</div>
+              <div className="topology-empty">{t("topology.loading")}</div>
             )}
           </section>
 
@@ -1103,7 +1226,11 @@ export default function App() {
               }
             }}
           >
-            <SheetContent side="right" title="Node Inspector" className="inspector-sheet-content">
+            <SheetContent
+              side="right"
+              title={t("inspector.nodeInspector")}
+              className="inspector-sheet-content"
+            >
               <Inspector
                 status={status}
                 selection={selected}
@@ -1119,17 +1246,19 @@ export default function App() {
       <footer className="shortcut-bar">
         <span className="shortcut-status">
           <i className={`status-dot ${pollSeconds === 0 ? "paused" : "healthy"}`} />
-          {pollSeconds === 0 ? "STREAM PAUSED" : `LIVE ${pollSeconds}S`}
-          {lastSync ? ` · ${formatClock(lastSync)}` : ""} · {events.length} events ·{" "}
-          {apiCalls.length} API calls
+          {pollSeconds === 0
+            ? t("topology.streamPaused")
+            : t("topology.live", { seconds: pollSeconds })}
+          {lastSync ? ` · ${formatClock(lastSync)}` : ""} ·{" "}
+          {t("shortcut.counts", { events: events.length, apiCalls: apiCalls.length })}
         </span>
         <span className="shortcut-hints">
-          <span><kbd>⌘K</kbd> palette</span>
-          <span><kbd>j</kbd><kbd>k</kbd> select</span>
-          <span><kbd>d</kbd> drain</span>
-          <span><kbd>r</kbd> revoke</span>
-          <span><kbd>/</kbd> filter</span>
-          <span><kbd>esc</kbd> close</span>
+          <span><kbd>⌘K</kbd> {t("shortcut.palette")}</span>
+          <span><kbd>j</kbd><kbd>k</kbd> {t("shortcut.select")}</span>
+          <span><kbd>d</kbd> {t("shortcut.drain")}</span>
+          <span><kbd>r</kbd> {t("shortcut.revoke")}</span>
+          <span><kbd>/</kbd> {t("shortcut.filter")}</span>
+          <span><kbd>esc</kbd> {t("shortcut.close")}</span>
         </span>
       </footer>
 

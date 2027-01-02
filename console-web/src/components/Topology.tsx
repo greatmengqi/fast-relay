@@ -1,5 +1,6 @@
 import type { AdminStatusResponse, CellView, LeaseView } from "../generated";
 import { formatCount, tailId } from "../format";
+import { useI18n, type MessageKey } from "../i18n";
 import type { Selection } from "../types";
 
 interface TopologyProps {
@@ -42,6 +43,12 @@ const STATUS_COLORS: Record<NodeStatus, string> = {
   healthy: "#34d399",
   draining: "#fbbf24",
   unhealthy: "#fb7185",
+};
+
+const STATUS_KEYS: Record<NodeStatus, MessageKey> = {
+  healthy: "common.healthy",
+  draining: "common.draining",
+  unhealthy: "common.unhealthy",
 };
 
 interface EndpointLayout {
@@ -111,6 +118,7 @@ function onKeySelect(event: React.KeyboardEvent, action: () => void): void {
 }
 
 export function Topology({ status, selected, onSelect }: TopologyProps) {
+  const { t } = useI18n();
   const layout = buildLayout(status);
   const selectedLeaseId = selected?.kind === "lease" ? selected.id : null;
   const dirCy = DIR_Y + DIR_H / 2;
@@ -126,7 +134,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
       {layout.length === 0 && (
         <div className="topology-empty">
           <span className="pulse-dot unhealthy" />
-          No Cells have registered with this Director yet.
+          {t("topology.empty")}
         </div>
       )}
       <svg
@@ -134,7 +142,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
         viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
         preserveAspectRatio="xMidYMid meet"
         role="img"
-        aria-label="Live relay topology"
+        aria-label={t("topology.svgAria")}
       >
         <defs>
           <pattern id="topology-grid" width="28" height="28" patternUnits="userSpaceOnUse">
@@ -221,7 +229,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
         <g
           role="button"
           tabIndex={0}
-          aria-label="Director node"
+          aria-label={t("topology.directorNodeAria")}
           onKeyDown={(event) => onKeySelect(event, () => undefined)}
         >
           <rect
@@ -254,7 +262,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
             DIRECTOR
           </text>
           <text x={DIR_X + 38} y={DIR_Y + 43} className="svg-node-sub">
-            control plane · {status.role}
+            {t("topology.directorSub", { role: status.role })}
           </text>
           <line
             x1={DIR_X + 14}
@@ -264,8 +272,11 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
             stroke="#1e2d44"
           />
           <text x={DIR_X + 14} y={DIR_Y + 70} className="svg-node-micro">
-            v{status.version} · {formatCount(status.routes.length)} routes ·{' '}
-            {formatCount(status.active_leases)} leases
+            {t("topology.directorMeta", {
+              version: status.version,
+              routes: formatCount(status.routes.length),
+              leases: formatCount(status.active_leases),
+            })}
           </text>
         </g>
 
@@ -282,7 +293,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
               key={`cell-${cell.cell_id}`}
               role="button"
               tabIndex={0}
-              aria-label={`Cell ${cell.cell_id}`}
+              aria-label={t("topology.cellAria", { id: cell.cell_id })}
               className={`topology-node ${selectedCell ? "selected" : ""}`}
               onClick={() => onSelect({ kind: "cell", id: cell.cell_id })}
               onKeyDown={(event) =>
@@ -326,7 +337,10 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                 {cell.cell_id}
               </text>
               <text x={CELL_X + 34} y={nodeY + 39} className="svg-node-sub">
-                {statusKind.toUpperCase()} · epoch {cell.epoch}
+                {t("topology.cellSub", {
+                  status: t(STATUS_KEYS[statusKind]),
+                  epoch: cell.epoch,
+                })}
               </text>
               <rect
                 x={CELL_X + 14}
@@ -345,7 +359,10 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                 fill={color}
               />
               <text x={CELL_X + 14} y={nodeY + 68} className="svg-node-micro">
-                SPLICES {formatCount(cell.active_splices)}/{formatCount(cell.capacity)}
+                {t("topology.splices", {
+                  active: formatCount(cell.active_splices),
+                  capacity: formatCount(cell.capacity),
+                })}
               </text>
               <text
                 x={CELL_X + CELL_W - 14}
@@ -353,7 +370,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                 textAnchor="end"
                 className="svg-node-micro"
               >
-                {cell.endpoints.length} EP
+                {t("topology.endpointCount", { count: cell.endpoints.length })}
               </text>
             </g>
           );
@@ -373,7 +390,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                 key={`endpoint-${endpoint.cellId}-${endpoint.endpointId}`}
                 role="button"
                 tabIndex={0}
-                aria-label={`Endpoint ${endpoint.endpointId}`}
+                aria-label={t("topology.endpointAria", { id: endpoint.endpointId })}
                 className={`topology-node ${selectedEndpoint ? "selected" : ""}`}
                 onClick={() =>
                   onSelect({ kind: "endpoint", id: endpoint.endpointId })
@@ -415,7 +432,10 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                   {endpoint.endpointId}
                 </text>
                 <text x={END_X + 30} y={top + 36} className="svg-node-sub">
-                  route → {endpoint.cellId} · ep {endpoint.epoch}
+                  {t("topology.endpointSub", {
+                    cell: endpoint.cellId,
+                    epoch: endpoint.epoch,
+                  })}
                 </text>
                 <circle
                   cx={END_X + END_W - 16}
@@ -441,7 +461,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                   key={`splice-${lease.lease_id}`}
                   role="button"
                   tabIndex={0}
-                  aria-label={`Splice ${lease.lease_id}`}
+                  aria-label={t("topology.spliceAria", { id: lease.lease_id })}
                   className={`splice-pill ${selectedSplice ? "selected" : ""}`}
                   onClick={() => onSelect({ kind: "lease", id: lease.lease_id })}
                   onKeyDown={(event) =>
@@ -467,7 +487,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                     />
                   </circle>
                   <text x={SPLICE_X + 24} y={y + 17} className="svg-splice-label">
-                    SPLICE {tailId(lease.lease_id, 6)}
+                    {t("topology.spliceLabel", { id: tailId(lease.lease_id, 6) })}
                   </text>
                   {overflow > 0 && index === 0 && (
                     <text
@@ -476,7 +496,7 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
                       textAnchor="end"
                       className="svg-node-micro"
                     >
-                      +{overflow} more
+                      {t("topology.more", { count: overflow })}
                     </text>
                   )}
                 </g>
@@ -487,18 +507,18 @@ export function Topology({ status, selected, onSelect }: TopologyProps) {
       </svg>
       <div className="topology-legend">
         <span>
-          <i className="legend-dot healthy" /> HEALTHY
+          <i className="legend-dot healthy" /> {t("topology.legendHealthy")}
         </span>
         <span>
-          <i className="legend-dot draining" /> DRAINING
+          <i className="legend-dot draining" /> {t("topology.legendDraining")}
         </span>
         <span>
-          <i className="legend-dot unhealthy" /> UNHEALTHY
+          <i className="legend-dot unhealthy" /> {t("topology.legendUnhealthy")}
         </span>
         <span>
-          <i className="legend-dot active" /> ACTIVE SPLICE
+          <i className="legend-dot active" /> {t("topology.legendActive")}
         </span>
-        <span className="legend-hint">CLICK ANY CELL / ENDPOINT / SPLICE TO INSPECT</span>
+        <span className="legend-hint">{t("topology.legendHint")}</span>
       </div>
     </div>
   );

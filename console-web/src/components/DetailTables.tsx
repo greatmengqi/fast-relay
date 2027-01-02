@@ -1,5 +1,6 @@
 import type { CellView, LeaseView, RouteView } from "../generated";
 import { formatClock, formatCount, formatTtl, tailId } from "../format";
+import { useI18n, type I18nContextValue } from "../i18n";
 import type { Selection, TablePanel } from "../types";
 
 interface DetailTablesProps {
@@ -26,14 +27,17 @@ function stopAndRun(event: React.MouseEvent, action: () => void): void {
   action();
 }
 
-function cellState(cell: CellView): { label: string; klass: string } {
+function cellState(
+  cell: CellView,
+  t: I18nContextValue["t"],
+): { label: string; klass: string } {
   if (!cell.healthy) {
-    return { label: "UNHEALTHY", klass: "unhealthy" };
+    return { label: t("common.unhealthy"), klass: "unhealthy" };
   }
   if (cell.draining) {
-    return { label: "DRAINING", klass: "draining" };
+    return { label: t("common.draining"), klass: "draining" };
   }
-  return { label: "HEALTHY", klass: "healthy" };
+  return { label: t("common.healthy"), klass: "healthy" };
 }
 
 export function DetailTables({
@@ -54,12 +58,13 @@ export function DetailTables({
   onRevokeLease,
   onRevokeEndpoint,
 }: DetailTablesProps) {
+  const { locale, t } = useI18n();
   return (
-    <section className="dense-grid" aria-label="Dense resource tables">
+    <section className="dense-grid" aria-label={t("detail.aria")}>
       <div className={`dense-panel ${activePanel === "cells" ? "active-panel" : ""}`}>
         <div className="dense-head">
           <div className="dense-title">
-            <span className="micro-label accent-emerald">CELLS</span>
+            <span className="micro-label accent-emerald">{t("detail.cells")}</span>
             <span className="dense-count">
               {cells.length}/{totalCells}
             </span>
@@ -70,23 +75,23 @@ export function DetailTables({
               id="filter-cells"
               className="table-filter"
               value={filters.cells}
-              placeholder="filter cells"
-              aria-label="Filter cells"
+              placeholder={t("detail.filterCells")}
+              aria-label={t("detail.filterCellsAria")}
               onFocus={() => onActivatePanel("cells")}
               onChange={(event) => onFilterChange("cells", event.target.value)}
             />
           </label>
         </div>
         <div className="dense-columns cells-row">
-          <span>CELL / STATE</span>
-          <span>LOAD</span>
-          <span>EP</span>
+          <span>{t("detail.colCellState")}</span>
+          <span>{t("detail.colLoad")}</span>
+          <span>{t("detail.colEp")}</span>
           <span />
         </div>
         <div className="dense-body">
-          {cells.length === 0 && <div className="dense-empty">NO MATCHING CELLS</div>}
+          {cells.length === 0 && <div className="dense-empty">{t("detail.emptyCells")}</div>}
           {cells.map((cell) => {
-            const state = cellState(cell);
+            const state = cellState(cell, t);
             const isSelected = selected?.kind === "cell" && selected.id === cell.cell_id;
             return (
               <div
@@ -94,7 +99,7 @@ export function DetailTables({
                 className={`dense-row cells-row ${isSelected ? "selected" : ""}`}
                 role="button"
                 tabIndex={-1}
-                aria-label={`Select cell ${cell.cell_id}`}
+                aria-label={t("detail.selectCellAria", { id: cell.cell_id })}
                 onClick={() => {
                   onActivatePanel("cells");
                   onSelect({ kind: "cell", id: cell.cell_id });
@@ -104,7 +109,9 @@ export function DetailTables({
                   <i className={`status-dot ${state.klass}`} />
                   <div className="row-stack">
                     <span className="row-title">{cell.cell_id}</span>
-                    <span className="row-sub">{state.label} · e{cell.epoch}</span>
+                    <span className="row-sub">
+                      {state.label} · {t("common.epochShort", { epoch: cell.epoch })}
+                    </span>
                   </div>
                 </div>
                 <span className="row-metric">
@@ -114,13 +121,13 @@ export function DetailTables({
                 <button
                   className="inline-action amber"
                   disabled={cell.draining}
-                  aria-label={`Drain ${cell.cell_id}`}
+                  aria-label={t("detail.drainAria", { id: cell.cell_id })}
                   onClick={(event) => {
                     onActivatePanel("cells");
                     stopAndRun(event, () => onDrain(cell.cell_id));
                   }}
                 >
-                  {cell.draining ? "DRAINING" : "DRAIN"}
+                  {cell.draining ? t("detail.draining") : t("detail.drain")}
                 </button>
               </div>
             );
@@ -131,7 +138,7 @@ export function DetailTables({
       <div className={`dense-panel ${activePanel === "routes" ? "active-panel" : ""}`}>
         <div className="dense-head">
           <div className="dense-title">
-            <span className="micro-label accent-indigo">ROUTES</span>
+            <span className="micro-label accent-indigo">{t("detail.routes")}</span>
             <span className="dense-count">
               {routes.length}/{totalRoutes}
             </span>
@@ -142,21 +149,21 @@ export function DetailTables({
               id="filter-routes"
               className="table-filter"
               value={filters.routes}
-              placeholder="filter routes"
-              aria-label="Filter routes"
+              placeholder={t("detail.filterRoutes")}
+              aria-label={t("detail.filterRoutesAria")}
               onFocus={() => onActivatePanel("routes")}
               onChange={(event) => onFilterChange("routes", event.target.value)}
             />
           </label>
         </div>
         <div className="dense-columns routes-row">
-          <span>ENDPOINT</span>
-          <span>CELL</span>
-          <span>EPOCH</span>
+          <span>{t("detail.colEndpoint")}</span>
+          <span>{t("detail.colCell")}</span>
+          <span>{t("detail.colEpoch")}</span>
           <span />
         </div>
         <div className="dense-body">
-          {routes.length === 0 && <div className="dense-empty">NO MATCHING ROUTES</div>}
+          {routes.length === 0 && <div className="dense-empty">{t("detail.emptyRoutes")}</div>}
           {routes.map((route) => {
             const isSelected = selected?.kind === "endpoint" && selected.id === route.endpoint_id;
             return (
@@ -165,7 +172,7 @@ export function DetailTables({
                 className={`dense-row routes-row ${isSelected ? "selected" : ""}`}
                 role="button"
                 tabIndex={-1}
-                aria-label={`Select route ${route.endpoint_id}`}
+                aria-label={t("detail.selectRouteAria", { id: route.endpoint_id })}
                 onClick={() => {
                   onActivatePanel("routes");
                   onSelect({ kind: "endpoint", id: route.endpoint_id });
@@ -175,20 +182,22 @@ export function DetailTables({
                   <i className="route-glyph">↗</i>
                   <div className="row-stack">
                     <span className="row-title">{route.endpoint_id}</span>
-                    <span className="row-sub">sticky route</span>
+                    <span className="row-sub">{t("detail.stickyRoute")}</span>
                   </div>
                 </div>
                 <span className="row-link">{route.cell_id}</span>
-                <span className="row-metric muted">e{route.epoch}</span>
+                <span className="row-metric muted">
+                  {t("common.epochShort", { epoch: route.epoch })}
+                </span>
                 <button
                   className="inline-action rose"
-                  aria-label={`Revoke endpoint ${route.endpoint_id}`}
+                  aria-label={t("detail.revokeEndpointAria", { id: route.endpoint_id })}
                   onClick={(event) => {
                     onActivatePanel("routes");
                     stopAndRun(event, () => onRevokeEndpoint(route.endpoint_id));
                   }}
                 >
-                  REVOKE
+                  {t("detail.revoke")}
                 </button>
               </div>
             );
@@ -199,7 +208,7 @@ export function DetailTables({
       <div className={`dense-panel ${activePanel === "leases" ? "active-panel" : ""}`}>
         <div className="dense-head">
           <div className="dense-title">
-            <span className="micro-label accent-rose">ACTIVE LEASES</span>
+            <span className="micro-label accent-rose">{t("detail.activeLeases")}</span>
             <span className="dense-count">
               {leases.length}/{totalLeases}
             </span>
@@ -210,20 +219,20 @@ export function DetailTables({
               id="filter-leases"
               className="table-filter"
               value={filters.leases}
-              placeholder="filter leases"
-              aria-label="Filter leases"
+              placeholder={t("detail.filterLeases")}
+              aria-label={t("detail.filterLeasesAria")}
               onFocus={() => onActivatePanel("leases")}
               onChange={(event) => onFilterChange("leases", event.target.value)}
             />
           </label>
         </div>
         <div className="dense-columns leases-row">
-          <span>LEASE / ROUTE</span>
-          <span>SUBJECT / EXPIRY</span>
+          <span>{t("detail.colLeaseRoute")}</span>
+          <span>{t("detail.colSubjectExpiry")}</span>
           <span />
         </div>
         <div className="dense-body">
-          {leases.length === 0 && <div className="dense-empty">NO MATCHING LEASES</div>}
+          {leases.length === 0 && <div className="dense-empty">{t("detail.emptyLeases")}</div>}
           {leases.map((lease) => {
             const isSelected = selected?.kind === "lease" && selected.id === lease.lease_id;
             return (
@@ -232,7 +241,7 @@ export function DetailTables({
                 className={`dense-row leases-row ${isSelected ? "selected" : ""}`}
                 role="button"
                 tabIndex={-1}
-                aria-label={`Select lease ${lease.lease_id}`}
+                aria-label={t("detail.selectLeaseAria", { id: lease.lease_id })}
                 onClick={() => {
                   onActivatePanel("leases");
                   onSelect({ kind: "lease", id: lease.lease_id });
@@ -247,19 +256,25 @@ export function DetailTables({
                 <div className="row-stack">
                   <span className="row-title soft">{lease.subject}</span>
                   <span className="row-sub">
-                    exp {formatClock(lease.expires_at_unix_ms)} · ttl{" "}
-                    {formatTtl(lease.expires_at_unix_ms, nowUnixMs)}
+                    {t("detail.expiry", {
+                      clock: formatClock(lease.expires_at_unix_ms),
+                      ttl: formatTtl(
+                        lease.expires_at_unix_ms,
+                        nowUnixMs,
+                        locale,
+                      ),
+                    })}
                   </span>
                 </div>
                 <button
                   className="inline-action rose"
-                  aria-label={`Revoke lease ${lease.lease_id}`}
+                  aria-label={t("detail.revokeLeaseAria", { id: lease.lease_id })}
                   onClick={(event) => {
                     onActivatePanel("leases");
                     stopAndRun(event, () => onRevokeLease(lease.lease_id));
                   }}
                 >
-                  REVOKE
+                  {t("detail.revoke")}
                 </button>
               </div>
             );

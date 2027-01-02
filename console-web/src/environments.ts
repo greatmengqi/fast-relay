@@ -14,7 +14,12 @@ export interface StoredSession {
   value: string;
 }
 
-export function normalizeBaseUrl(raw: string): string {
+export interface BaseUrlErrorMessages {
+  protocol: string;
+  invalid: string;
+}
+
+export function normalizeBaseUrl(raw: string, messages?: BaseUrlErrorMessages): string {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "/") {
     return "";
@@ -23,9 +28,16 @@ export function normalizeBaseUrl(raw: string): string {
     trimmed.startsWith("http://") || trimmed.startsWith("https://")
       ? trimmed
       : `http://${trimmed}`;
-  const parsed = new URL(withScheme);
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error(messages?.invalid ?? "Enter a valid Director Base URL");
+  }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Director Base URL must use http:// or https://");
+    throw new Error(
+      messages?.protocol ?? "Director Base URL must use http:// or https://",
+    );
   }
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`.replace(/\/+$/, "");
 }
@@ -42,16 +54,19 @@ export function defaultDirectorBaseUrl(): string {
   return "http://127.0.0.1:19480";
 }
 
-export function describeBaseUrl(baseUrl: string): string {
+export function describeBaseUrl(baseUrl: string, sameOriginLabel = "same-origin"): string {
   if (!baseUrl) {
-    return `${window.location.origin} · same-origin`;
+    return `${window.location.origin} · ${sameOriginLabel}`;
   }
   return baseUrl;
 }
 
-export function environmentNameFor(baseUrl: string): string {
+export function environmentNameFor(
+  baseUrl: string,
+  sameOriginName = "Local Director (same-origin)",
+): string {
   if (!baseUrl) {
-    return "Local Director (same-origin)";
+    return sameOriginName;
   }
   try {
     const parsed = new URL(baseUrl);
@@ -103,6 +118,7 @@ export function upsertEnvironment(
   environments: DirectorEnvironment[],
   baseUrl: string,
   name?: string,
+  sameOriginName?: string,
 ): { environments: DirectorEnvironment[]; saved: DirectorEnvironment } {
   const existing = environments.find((entry) => entry.baseUrl === baseUrl);
   if (existing) {
@@ -117,7 +133,7 @@ export function upsertEnvironment(
   }
   const saved: DirectorEnvironment = {
     id: `env-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-    name: name?.trim() || environmentNameFor(baseUrl),
+    name: name?.trim() || environmentNameFor(baseUrl, sameOriginName),
     baseUrl,
   };
   return { environments: [...environments, saved], saved };

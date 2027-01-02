@@ -1,3 +1,5 @@
+import type { Locale } from "./i18n";
+
 export function formatCount(value: number): string {
   return new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(value);
 }
@@ -34,8 +36,17 @@ export function formatBytesRate(value: number): string {
   return `${scaled.toFixed(digits)} ${unit}`;
 }
 
-export function formatAge(ms: number): string {
+export function formatAge(ms: number, locale: Locale = "en"): string {
   const delta = Math.max(0, Date.now() - ms);
+  if (locale === "zh-CN") {
+    if (delta < 1000) {
+      return `${delta} 毫秒前`;
+    }
+    if (delta < 60_000) {
+      return `${(delta / 1000).toFixed(1)} 秒前`;
+    }
+    return `${Math.floor(delta / 60_000)} 分钟前`;
+  }
   if (delta < 1000) {
     return `${delta}ms ago`;
   }
@@ -54,12 +65,27 @@ export function formatClock(unixMs: number): string {
   });
 }
 
-export function formatTtl(expiresAtUnixMs: number, nowUnixMs: number): string {
+export function formatTtl(
+  expiresAtUnixMs: number,
+  nowUnixMs: number,
+  locale: Locale = "en",
+): string {
   const remaining = Math.max(0, expiresAtUnixMs - nowUnixMs);
+  const totalSeconds = Math.floor(remaining / 1000);
+  if (locale === "zh-CN") {
+    if (totalSeconds < 1) {
+      return "0 秒";
+    }
+    if (totalSeconds < 60) {
+      return `${totalSeconds} 秒`;
+    }
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${minutes} 分 ${String(seconds).padStart(2, "0")} 秒`;
+  }
   if (remaining < 1000) {
     return "0s";
   }
-  const totalSeconds = Math.floor(remaining / 1000);
   if (totalSeconds < 60) {
     return `${totalSeconds}s`;
   }
