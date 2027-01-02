@@ -32,6 +32,40 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
 
+  postgres:
+    name: PostgreSQL 16 tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      FAST_RELAY_TEST_POSTGRES_URL: postgres://relay:relay@127.0.0.1:5432/postgres
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # These tests are #[ignore]d by default so that a run without a database
+      # reports them as skipped instead of passing without having run.
+      - name: Tests that require PostgreSQL
+        run: cargo test -p relay-store -p relay-core -- --ignored
+
   cargo-deny:
     name: cargo-deny
     runs-on: ubuntu-latest
