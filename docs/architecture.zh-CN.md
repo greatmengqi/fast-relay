@@ -52,9 +52,9 @@ flowchart LR
 |---|---|
 | `relay-proto` | `claims`（token scope）、`protocol`（HTTP 与 Control DTO）、`e2ee` 与 `mux`（帧）、`host_proof`（transcript）、`seat`（seat feed）、`ticket`、`ts_export`。只有数据与纯校验。 |
 | `relay-store` | `txn`（事务执行器）、`dialect` + `engine`（规则只实现一次，建立在 SQL 原语之上）、`postgres`、`sqlite`、`seat` 与 `admission`（纯规划函数）、`url`。 |
-| `relay-core` | `auth`（签发、密钥跟随）、`control_auth`（seat 授权随时间的变化）、`cell`（`control`、`splice`）、`director`（`admin`）、`forwarder`、`tls`、`rate_limit`、`ingress`、`readiness`、`config`、`metrics`、`server`。 |
-| `relay-sdk` | `host`、`client`、`reconnect`（重连节奏与终止判定）、`proof`、`e2ee`、`transport`、`mux`、`tunnel`。 |
-| `relay-cli` | `args`、`serve`、`admin`、`tunnel`。 |
+| `relay-core` | `auth`（签发、密钥跟随）、`control_auth`（seat 授权随时间的变化）、`cell`（`control`、`splice`）、`director`（`admin`、`pairing`）、`forwarder`、`tls`、`rate_limit`、`ingress`、`readiness`、`config`、`metrics`、`server`。 |
+| `relay-sdk` | `host`、`client`、`profile`（已配对设备配置与滚动 resume）、`reconnect`（重连节奏与终止判定）、`proof`、`e2ee`、`transport`、`mux`、`tunnel`。 |
+| `relay-cli` | `args`、`serve`、`admin`、`pairing`、`tunnel`。 |
 
 ## 3. 凭证
 
@@ -91,6 +91,21 @@ flowchart LR
   token **不被判定**（`keys_unavailable`，503）：调用方应重试，而不是丢弃凭证。
 - 不是格式正确、非空的 ES256 密钥集的应答，永远不会替换最后一份可用的密钥集。并发的校验
   共用一次拉取。
+
+**设备配对与滚动 resume。** 在 JWT 核心之前，设备可以用一次性邀请码配对一次，此后无需
+操作员再次签发 token，即可换取短时效的作用域 JWT。`POST /v1/pair/redeem` 消费 Host 或
+Client 邀请码，返回设备记录、版本为 1 的初始 resume 密钥以及一个短时效 JWT。
+`POST /v1/pair/refresh` 只接受 `device_id` 与 resume 密钥（绝不接受 JWT），返回新的
+JWT；只要 Store 轮换了 current 密钥或通过 grace 密钥恢复，应答还会携带新的 resume 密钥
+与版本。已配对的 Host 可以为自己的 endpoint 签发 Client 邀请码
+（`POST /v1/pair/invites`）；操作员通过 `POST/GET /v1/admin/pair/invites`、
+`GET /v1/admin/devices` 与 `POST /v1/admin/devices/{device_id}/revoke` 管理邀请码与
+设备。Store 的 `pairing_invites`、`endpoint_hosts` 与 `paired_devices` 表只保存邀请码
+与 resume 密钥的 SHA-256 哈希，从不保存 JWT 或明文密钥。出示超过宽限窗口的已退役密钥会
+得到 `401`，且不会修改或吊销设备。客户端与 SDK 在本地配置
+（`~/.fast-relay/profiles/<name>.json`，权限 `0600`）中保存 current resume 密钥以及
+换取它时出示的 fallback 密钥；遇到 `401` 时用 fallback 重试，且绝不采纳更低或相同的
+版本。`expose` 与 `dial` 的 `--profile <name>` 启用自动续期；`--token` 保持原样可用。
 
 ## 4. Host 入座
 
@@ -306,7 +321,9 @@ Cell 持有可用的校验密钥且没有在 drain。Director 的探测同一时
 ## 8. 存储（`relay-store`）
 
 表：`cells`、`seats`、`route_epochs`、`routes`、`leases`、`revocations`、`revoked_tokens`、
-`admission_selector`、`admission_intents`。两个后端的迁移都由 `sqlx::migrate!` 应用。
+`admission_selector`、`admission_intents`、`pairing_invites`、`endpoint_hosts`、
+`paired_devices`。两个后端的迁移都由 `sqlx::migrate!` 应用（配对新增
+`0002_pairing.sql`）。
 
 规则只在 `engine` 里写一次，建立在 `Dialect` 的 SQL 原语之上。PostgreSQL 与 SQLite 各自实现
 这些原语；一套契约测试把每条规则在两个后端上各跑一遍。
@@ -380,7 +397,7 @@ Cell 持有可用的校验密钥且没有在 drain。Director 的探测同一时
 
 ## 13. 形式化模型
 
-`spec/tla/` 里是安置与隔离、Cell 撤离、吊销、准入选择器和密钥跟随器的 TLA+ 模型，对照
-上文提到的函数写成，并在 CI 中由 TLC 检查。它的 README 把每个模型对应到代码，列出每个
-模型证明了什么、假设了什么，并指出把代码约束到模型上的测试。第六个模型描述用一次性
-邀请码配对设备并滚动 resume 密钥，它先于代码写成：这道前门尚未实现。
+`spec/tla/` 里是安置与隔离、Cell 撤离、吊销、准入选择器、密钥跟随器，以及用一次性邀请码
+配对设备并滚动 resume 密钥的 TLA+ 模型，对照上文提到的函数写成，并在 CI 中由 TLC 检查。
+它的 README 把每个模型对应到代码，列出每个模型证明了什么、假设了什么，并指出把代码
+约束到模型上的测试。

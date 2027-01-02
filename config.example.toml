@@ -26,6 +26,22 @@ lease_ttl_secs = 30
 # Lifetime of a host control ticket issued by /v1/assign, in seconds.
 host_ticket_ttl_secs = 3600
 
+# Lifetime of a one-time pairing invite, in seconds.
+pair_invite_ttl_secs = 900
+
+# Lifetime of a paired device's short-lived capability JWT, in seconds.
+pair_token_ttl_secs = 900
+
+# Minimum interval between scheduled rolling resume rotations, in milliseconds.
+pair_rotation_interval_ms = 86400000
+
+# How long a rotated-out resume key stays usable for recovery, in milliseconds.
+pair_grace_window_ms = 86400000
+
+# Lifetime of a rolling resume key, in milliseconds. Must be longer than
+# `pair_rotation_interval_ms` and at least `pair_grace_window_ms`.
+pair_resume_ttl_ms = 2592000000
+
 # How long a Cell waits for a host to join a splice, in milliseconds.
 host_timeout_ms = 5000
 

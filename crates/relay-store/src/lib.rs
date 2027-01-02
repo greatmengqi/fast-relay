@@ -11,6 +11,7 @@ mod delegate;
 mod dialect;
 mod engine;
 pub mod models;
+pub mod pairing;
 mod portable;
 pub mod postgres;
 pub mod seat;
@@ -32,6 +33,10 @@ pub use models::{
     AssignOutcome, CellHeartbeat, CellRecord, DrainChange, HeartbeatOutcome, IntentState,
     LeaseCheck, LeaseRecord, MaintenancePolicy, MaintenanceReport, Placement, ResolveOutcome,
     RouteRecord,
+};
+pub use pairing::{
+    PairedDeviceRecord, PairingError, PairingInviteInput, PairingInviteRecord, RedeemInput,
+    RefreshInput, RefreshKind, RefreshOutcome, hash_secret,
 };
 pub use postgres::{PgBackend, PostgresStore};
 pub use sqlite::{SqliteBackend, SqliteStore};
@@ -62,6 +67,9 @@ pub enum StoreError {
     /// An unknown Cell reported after operators took control of admission.
     #[error("cell {0:?} is not admitted; add it through the admission selector")]
     CellNotAdmitted(String),
+    /// A pairing invite, host pin or rolling resume rule refused the operation.
+    #[error(transparent)]
+    Pairing(#[from] PairingError),
     /// A stored value could not be interpreted.
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
@@ -84,6 +92,7 @@ impl StoreError {
             | Self::Config(_)
             | Self::Admission(_)
             | Self::CellNotAdmitted(_)
+            | Self::Pairing(_)
             | Self::Corrupt(_) => false,
         }
     }
@@ -287,6 +296,44 @@ pub trait RelayStore: Send + Sync + 'static {
 
     /// Runs one maintenance pass unless another Director holds the maintenance lock.
     fn maintain<'a>(&'a self, policy: &'a MaintenancePolicy) -> StoreFuture<'a, MaintenanceReport>;
+
+    /// Creates a one-time pairing invite, storing only the hash of its code.
+    fn create_pairing_invite<'a>(
+        &'a self,
+        input: &'a PairingInviteInput,
+    ) -> StoreFuture<'a, PairingInviteRecord>;
+
+    /// Lists pairing invites, newest first.
+    fn list_pairing_invites(&self) -> StoreFuture<'_, Vec<PairingInviteRecord>>;
+
+    /// Atomically consumes an invite and creates a paired device.
+    fn redeem_pairing_invite<'a>(
+        &'a self,
+        input: &'a RedeemInput,
+    ) -> StoreFuture<'a, PairedDeviceRecord>;
+
+    /// Applies one refresh: scheduled rotation, grace recovery or token-only acceptance.
+    fn refresh_pairing<'a>(&'a self, input: &'a RefreshInput) -> StoreFuture<'a, RefreshOutcome>;
+
+    /// Irreversibly revokes one device. `None` when the device does not exist.
+    fn revoke_paired_device<'a>(
+        &'a self,
+        device_id: &'a str,
+        now_ms: u64,
+    ) -> StoreFuture<'a, Option<bool>>;
+
+    /// Fetches one paired device.
+    fn get_paired_device<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> StoreFuture<'a, Option<PairedDeviceRecord>>;
+
+    /// Lists paired devices, newest first.
+    fn list_paired_devices(&self) -> StoreFuture<'_, Vec<PairedDeviceRecord>>;
+
+    /// Returns the host public key pinned for an endpoint.
+    fn get_endpoint_host_pin<'a>(&'a self, endpoint_id: &'a str)
+    -> StoreFuture<'a, Option<String>>;
 }
 
 /// Opens the store a deployment is configured with.

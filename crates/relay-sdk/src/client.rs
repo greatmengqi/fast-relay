@@ -1,17 +1,19 @@
 //! Dialer side: resolve an endpoint at the Director, join a splice on the Cell
 //! it names, and run the end-to-end handshake with the host.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use relay_proto::ids::random_id;
 use relay_proto::{
-    HandshakeMode, ResolveRequest, ResolveResponse, close_codes, validate_endpoint_id,
+    DeviceRole, HandshakeMode, ResolveRequest, ResolveResponse, close_codes, validate_endpoint_id,
     validate_http_url,
 };
 
 use crate::e2ee::HostIdentityPin;
 use crate::error::SdkError;
 use crate::mux::{MuxConfig, MuxSession};
+use crate::profile::{ProfileSession, with_profile_token};
 use crate::transport::{
     SecureStream, WsRequest, client_handshake, connect_ws, error_summary, init_crypto_provider,
     parse_ca_bundle,
@@ -41,6 +43,8 @@ pub struct ClientConfig {
     pub handshake_timeout: Duration,
     /// Extra root certificate (PEM) trusted for the Director and Cells.
     pub ca_cert_pem: Option<Vec<u8>>,
+    /// Paired-device profile that supplies short-lived JWTs.
+    pub profile: Option<Arc<ProfileSession>>,
 }
 
 impl ClientConfig {
@@ -60,6 +64,7 @@ impl ClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             ca_cert_pem: None,
+            profile: None,
         }
     }
 
@@ -76,6 +81,28 @@ impl ClientConfig {
     pub fn with_ca_cert_pem(mut self, pem: Vec<u8>) -> Self {
         self.ca_cert_pem = Some(pem);
         self
+    }
+
+    /// Uses a paired-device profile for Director credentials.
+    #[must_use]
+    pub fn with_profile(mut self, profile: Arc<ProfileSession>) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    fn validate(&self) -> Result<(), SdkError> {
+        validate_http_url(&self.director_url)?;
+        validate_endpoint_id(&self.endpoint_id)?;
+        if let Some(profile) = &self.profile {
+            profile.ensure_matches(DeviceRole::Client, &self.endpoint_id, &self.director_url)?;
+            let pin = profile.host_pin();
+            if !matches!(pin, HostIdentityPin::Pinned(_)) || self.host_pin != pin {
+                return Err(SdkError::Config(
+                    "dialer host pin must match the profile's pinned host public key".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -134,8 +161,7 @@ impl ClientDialer {
     /// # Errors
     /// Returns [`SdkError`] when the Director URL or endpoint id is invalid.
     pub fn new(config: ClientConfig) -> Result<Self, SdkError> {
-        validate_http_url(&config.director_url)?;
-        validate_endpoint_id(&config.endpoint_id)?;
+        config.validate()?;
         let http = http_client(config.connect_timeout, config.ca_cert_pem.as_deref())?;
         Ok(Self { config, http })
     }
@@ -146,19 +172,29 @@ impl ClientDialer {
     /// Returns [`SdkError::HttpStatus`] when the Director refuses, with any
     /// `Retry-After` it sent.
     pub async fn resolve(&self) -> Result<ResolveResponse, SdkError> {
-        let response = self
-            .http
-            .post(format!(
-                "{}/v1/resolve",
-                self.config.director_url.trim_end_matches('/')
-            ))
-            .bearer_auth(&self.config.token)
-            .json(&ResolveRequest {
-                endpoint_id: self.config.endpoint_id.clone(),
-            })
-            .send()
-            .await?;
-        Ok(checked(response).await?.json().await?)
+        let http = self.http.clone();
+        let url = format!(
+            "{}/v1/resolve",
+            self.config.director_url.trim_end_matches('/')
+        );
+        let request = ResolveRequest {
+            endpoint_id: self.config.endpoint_id.clone(),
+        };
+        with_profile_token(self.config.profile.as_ref(), &self.config.token, |bearer| {
+            let http = http.clone();
+            let url = url.clone();
+            let request = request.clone();
+            async move {
+                let response = http
+                    .post(url)
+                    .bearer_auth(bearer)
+                    .json(&request)
+                    .send()
+                    .await?;
+                Ok(checked(response).await?.json().await?)
+            }
+        })
+        .await
     }
 
     async fn open(

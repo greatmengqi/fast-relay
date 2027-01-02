@@ -7,8 +7,7 @@ correct when several stateless Directors share one Store and Cells fail, drain
 and restart. Five of them follow the Rust code: the header names the functions
 the model was written from, its variables are the rows and fields those
 functions read and write, and every protocol rule it depends on is a switch
-that can be turned off. The sixth, `DevicePairingAndRollingResume`, is written
-ahead of its code. TLC checks each model exhaustively inside a bounded
+that can be turned off. TLC checks each model exhaustively inside a bounded
 configuration, and checks 38 mutants: the same model with one rule off, which
 TLC must reject with a counterexample.
 
@@ -83,6 +82,7 @@ Properties come in three kinds:
 | … `drain_decisions_keep_the_generation_order_of_cell_evacuation` | one generation per decision, answered by every heartbeat |
 | … `reconciliation_keeps_the_invariants_of_revoke_convergence` | `NoFalseEvictionOfUnrevokedSplice` and the safety half of `RevokedLeaseEventuallyClosed`, under clock skew |
 | … `selector_changes_keep_the_invariants_of_admission_selector_cas` | every property of `AdmissionSelectorCAS` |
+| `relay-store/tests/pairing.rs` `randomized_walk_keeps_tla_invariants` | every invariant of `DevicePairingAndRollingResume` and its single-step rules, on SQLite and PostgreSQL; `relay-core/tests/pairing.rs`, `pairing_postgres.rs`, `relay-sdk/tests/profile.rs` and `relay-cli/tests/cli_pairing.rs` drive the HTTP, two-Director and dual-slot client paths |
 | `relay-store/tests/store_contract.rs` `concurrent_placements_of_different_hosts_never_exceed_max_hosts` | `ExactCapacityAccounting` under concurrency |
 | … `revocation_reconcile_trusts_the_lease_row_over_clocks` | the rules `ReconcileReadsLeaseRow` and `PurgeKeepsJudgedRows` |
 | `relay-core/tests/drain_ordering.rs` (4 tests) | `ApplyDecision`, `NoPostUndrainEviction` |
@@ -92,9 +92,12 @@ Properties come in three kinds:
 The store tests run on SQLite always and on PostgreSQL when
 `FAST_RELAY_TEST_POSTGRES_URL` is set, as CI does.
 
-`DevicePairingAndRollingResume` has no code to be held to yet. Its section
-lists the Store statements its rules stand for, and the test for each rule is
-due with the implementation.
+`DevicePairingAndRollingResume` is held to its Store and API code by the
+randomized walk in `relay-store/tests/pairing.rs`, which runs on SQLite and
+PostgreSQL, by the HTTP tests in `relay-core/tests/pairing.rs` and
+`pairing_postgres.rs`, and by the dual-slot client tests in
+`relay-sdk/tests/profile.rs` and `relay-cli/tests/cli_pairing.rs`. Its section
+maps each rule to the Store statements and the Rust functions that carry it.
 
 ## RouteEpochFencing
 
@@ -377,20 +380,19 @@ fetch are one fetch.
 
 An optional front door to the JWT core: a device is paired once with a
 one-time invite and from then on trades a rolling resume key for short-lived
-JWTs. No code follows this model yet; it fixes the rules the implementation
-has to keep, and the table names what is to be written.
+JWTs. The table names the Rust code that follows the model.
 
-| Model | Store and API to be written |
+| Model | Code |
 |---|---|
-| `hostPk` | the endpoint's pinned Host pubkey |
-| `invite[i]` | a `pairing_invites` row: `used_at`, `expires_at`, `pinned_pubkey` |
-| `device[i]` | a `paired_devices` row: `revoked_at`, `pinned_pubkey`, `current_ver`, `grace_ver`; `age` is `now - last_rotated_at` and `graceTtl` is `grace_exp - now` |
-| `client[i]` | what a holder persists, its newest key and the key it presented for it, and the JWT it keeps in memory |
-| `RedeemStart`, `RedeemCommit` | redeem: the read of the invite, then the transaction |
-| `RefreshStart`, `RefreshCommit` | refresh: the read of the row, then the transaction |
-| `Replay` | the same refresh served a second time |
-| `ReplyDelivered`, `ReplyLost` | the reply that carries the minted key, its version and a JWT |
-| `RevokeDevice` | an Admin revocation |
+| `hostPk` | `endpoint_hosts.host_pubkey`, pinned by `pin_host` in `relay-store/src/portable.rs`; migrations `migrations/{sqlite,postgres}/0002_pairing.sql` |
+| `invite[i]` | a `pairing_invites` row (`PairingInviteRecord` in `relay-store/src/pairing.rs`): `used_at`, `expires_at`, `pinned_pubkey`; created by `create_invite_tx`, consumed by `redeem_tx` and `redeem_invite`; `hash_secret` stores only the code hash |
+| `device[i]` | a `paired_devices` row (`PairedDeviceRecord` in `relay-store/src/pairing.rs`): `revoked_at`, `pinned_pubkey`, `current_ver`, `grace_ver`; `age` is `now - last_rotated_at` and `graceTtl` is `grace_exp - now`; `rotate_current`, `recover_grace` and `touch_current` in `portable.rs` |
+| `client[i]` | `DeviceProfile` and `ResumeKey` in `relay-sdk/src/profile.rs`: the newest key, the fallback key it presented for it, and the JWT kept only in memory; `ProfileSession::apply_refresh` adopts only a higher version and its request path retries `401` with the fallback |
+| `RedeemStart`, `RedeemCommit` | `redeem_pairing_invite` -> `redeem_tx` in `relay-store/src/engine.rs`; `redeem` in `relay-core/src/director/pairing.rs`; `redeem_pairing_invite` in `relay-sdk/src/profile.rs` |
+| `RefreshStart`, `RefreshCommit` | `refresh_pairing` -> `refresh_tx` in `relay-store/src/engine.rs`; `refresh` and `mint_device_token` in `relay-core/src/director/pairing.rs`; `ProfileSession::refresh_now` and `with_profile_token` in `relay-sdk/src/profile.rs` |
+| `Replay` | the same refresh served a second time by `refresh_tx`; exercised by the store conformance walk and `relay-core/tests/pairing.rs` |
+| `ReplyDelivered`, `ReplyLost` | `RefreshOutcome` and `RefreshKind` in `relay-store/src/pairing.rs`; the reply carries the new version and secret while the Store keeps only hashes; `ProfileSession` retains the presented key as fallback |
+| `RevokeDevice` | `revoke_paired_device` -> `revoke_tx` and `revoke_device` in `relay-store`; `admin_revoke_device` in `relay-core/src/director/pairing.rs`; `admin_list_devices`, `admin_list_invites` and `host_invite` expose the admin and paired-Host surfaces |
 
 Two Directors race to redeem an invite. The commit turns the invite from
 unused to used, inserts the device row at key version 1 and, for a Host
@@ -535,8 +537,6 @@ a revoked device is the subject of RevokeConvergence.
   The conformance tests are walks, not proofs.
 - Liveness holds under the fairness each model states; none assumes that a
   push is delivered.
-- Device pairing and the rolling resume key are not implemented, so no test
-  holds code to `DevicePairingAndRollingResume`.
 - A restarted Cell has forgotten the drain generation it had applied. Until
   its first heartbeat answer it takes whatever decision reaches it, so a push
   that was in flight across the restart can drain it for one heartbeat.

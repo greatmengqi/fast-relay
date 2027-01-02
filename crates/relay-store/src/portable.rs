@@ -100,6 +100,40 @@ macro_rules! impl_dialect {
         fn membership_of_column(row: &$row, column: &str) -> Result<relay_proto::AdmissionMembership, sqlx::Error> {
             parsed(row, column, $crate::admission::decode)
         }
+        fn invite_of(row: &$row) -> Result<crate::pairing::PairingInviteRecord, sqlx::Error> {
+            Ok(crate::pairing::PairingInviteRecord {
+                code_hash: row.try_get("code_hash")?,
+                invite_id: row.try_get("invite_id")?,
+                role: parsed(row, "role", relay_proto::DeviceRole::parse)?,
+                endpoint_id: row.try_get("endpoint")?,
+                pinned_pubkey: row.try_get("pinned_pubkey")?,
+                label: row.try_get("label")?,
+                created_at_ms: num(row, "created_at")?,
+                expires_at_ms: num(row, "expires_at")?,
+                used_at_ms: opt_num(row, "used_at")?,
+            })
+        }
+
+        fn device_of(row: &$row) -> Result<crate::pairing::PairedDeviceRecord, sqlx::Error> {
+            Ok(crate::pairing::PairedDeviceRecord {
+                device_id: row.try_get("device_id")?,
+                role: parsed(row, "role", relay_proto::DeviceRole::parse)?,
+                endpoint_id: row.try_get("endpoint")?,
+                label: row.try_get("label")?,
+                pinned_host_pubkey: row.try_get("pinned_host_pubkey")?,
+                current_ver: num(row, "current_ver")?,
+                current_key_hash: row.try_get("current_key_hash")?,
+                current_exp_ms: num(row, "current_exp")?,
+                grace_ver: num(row, "grace_ver")?,
+                grace_key_hash: row.try_get("grace_key_hash")?,
+                grace_exp_ms: num(row, "grace_exp")?,
+                last_rotated_at_ms: num(row, "last_rotated_at")?,
+                created_at_ms: num(row, "created_at")?,
+                last_seen_at_ms: num(row, "last_seen_at")?,
+                revoked_at_ms: opt_num(row, "revoked_at")?,
+            })
+        }
+
 
         const ROUTE_SELECT: &str = "SELECT r.endpoint_id, r.cell_id, r.epoch, s.state AS seat_state, s.host_public_key
              FROM routes r
@@ -658,6 +692,240 @@ macro_rules! impl_dialect {
                         .execute(&mut **c)
                         .await
                         .map(|_| ())
+                })
+            }
+
+            fn insert_invite(&self, c: &mut Self::Conn, invite: &crate::pairing::PairingInviteRecord) -> impl Future<Output = Sql<()>> + Send {
+                timed(self.limit(), async move {
+                    sqlx::query(
+                        "INSERT INTO pairing_invites (code_hash, invite_id, role, endpoint, pinned_pubkey,
+                            label, created_at, expires_at, used_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    )
+                    .bind(&invite.code_hash)
+                    .bind(&invite.invite_id)
+                    .bind(invite.role.as_str())
+                    .bind(&invite.endpoint_id)
+                    .bind(invite.pinned_pubkey.as_deref())
+                    .bind(invite.label.as_deref())
+                    .bind(db(invite.created_at_ms))
+                    .bind(db(invite.expires_at_ms))
+                    .bind(invite.used_at_ms.map(db))
+                    .execute(&mut **c)
+                    .await
+                    .map(|_| ())
+                })
+            }
+
+            fn invites(&self, c: &mut Self::Conn) -> impl Future<Output = Sql<Vec<crate::pairing::PairingInviteRecord>>> + Send {
+                timed(self.limit(), async move {
+                    sqlx::query("SELECT * FROM pairing_invites ORDER BY created_at DESC, invite_id ASC")
+                        .fetch_all(&mut **c)
+                        .await?
+                        .iter()
+                        .map(invite_of)
+                        .collect()
+                })
+            }
+
+            fn redeem_invite(&self, c: &mut Self::Conn, code_hash: &str, now_ms: u64) -> impl Future<Output = Sql<bool>> + Send {
+                timed(self.limit(), async move {
+                    let done = sqlx::query(
+                        "UPDATE pairing_invites SET used_at = $2
+                         WHERE code_hash = $1 AND used_at IS NULL AND expires_at > $2",
+                    )
+                    .bind(code_hash)
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                    Ok(done.rows_affected() > 0)
+                })
+            }
+
+            fn invite(&self, c: &mut Self::Conn, code_hash: &str) -> impl Future<Output = Sql<Option<crate::pairing::PairingInviteRecord>>> + Send {
+                timed(self.limit(), async move {
+                    sqlx::query("SELECT * FROM pairing_invites WHERE code_hash = $1")
+                        .bind(code_hash)
+                        .fetch_optional(&mut **c)
+                        .await?
+                        .as_ref()
+                        .map(invite_of)
+                        .transpose()
+                })
+            }
+
+            fn endpoint_pin(&self, c: &mut Self::Conn, endpoint: &str) -> impl Future<Output = Sql<Option<String>>> + Send {
+                timed(self.limit(), async move {
+                    sqlx::query("SELECT host_pubkey FROM endpoint_hosts WHERE endpoint = $1")
+                        .bind(endpoint)
+                        .fetch_optional(&mut **c)
+                        .await?
+                        .map(|row| row.try_get("host_pubkey"))
+                        .transpose()
+                })
+            }
+
+            fn pin_host(&self, c: &mut Self::Conn, endpoint: &str, host_pubkey: &str) -> impl Future<Output = Sql<bool>> + Send {
+                timed(self.limit(), async move {
+                    let done = sqlx::query(
+                        "INSERT INTO endpoint_hosts (endpoint, host_pubkey) VALUES ($1, $2)
+                         ON CONFLICT (endpoint) DO UPDATE SET host_pubkey = excluded.host_pubkey
+                         WHERE endpoint_hosts.host_pubkey = excluded.host_pubkey",
+                    )
+                    .bind(endpoint)
+                    .bind(host_pubkey)
+                    .execute(&mut **c)
+                    .await?;
+                    Ok(done.rows_affected() > 0)
+                })
+            }
+
+            fn insert_device(&self, c: &mut Self::Conn, device: &crate::pairing::PairedDeviceRecord) -> impl Future<Output = Sql<()>> + Send {
+                timed(self.limit(), async move {
+                    sqlx::query(
+                        "INSERT INTO paired_devices (device_id, role, endpoint, label, pinned_host_pubkey,
+                            current_ver, current_key_hash, current_exp, grace_ver, grace_key_hash, grace_exp,
+                            last_rotated_at, created_at, last_seen_at, revoked_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                    )
+                    .bind(&device.device_id)
+                    .bind(device.role.as_str())
+                    .bind(&device.endpoint_id)
+                    .bind(device.label.as_deref())
+                    .bind(device.pinned_host_pubkey.as_deref())
+                    .bind(db(device.current_ver))
+                    .bind(&device.current_key_hash)
+                    .bind(db(device.current_exp_ms))
+                    .bind(db(device.grace_ver))
+                    .bind(device.grace_key_hash.as_deref())
+                    .bind(db(device.grace_exp_ms))
+                    .bind(db(device.last_rotated_at_ms))
+                    .bind(db(device.created_at_ms))
+                    .bind(db(device.last_seen_at_ms))
+                    .bind(device.revoked_at_ms.map(db))
+                    .execute(&mut **c)
+                    .await
+                    .map(|_| ())
+                })
+            }
+
+            fn device(&self, c: &mut Self::Conn, device_id: &str) -> impl Future<Output = Sql<Option<crate::pairing::PairedDeviceRecord>>> + Send {
+                timed(self.limit(), async move {
+                    sqlx::query("SELECT * FROM paired_devices WHERE device_id = $1")
+                        .bind(device_id)
+                        .fetch_optional(&mut **c)
+                        .await?
+                        .as_ref()
+                        .map(device_of)
+                        .transpose()
+                })
+            }
+
+            fn devices(&self, c: &mut Self::Conn) -> impl Future<Output = Sql<Vec<crate::pairing::PairedDeviceRecord>>> + Send {
+                timed(self.limit(), async move {
+                    sqlx::query("SELECT * FROM paired_devices ORDER BY created_at DESC, device_id ASC")
+                        .fetch_all(&mut **c)
+                        .await?
+                        .iter()
+                        .map(device_of)
+                        .collect()
+                })
+            }
+
+            fn rotate_current(
+                &self,
+                c: &mut Self::Conn,
+                device_id: &str,
+                presented_hash: &str,
+                new_hash: &str,
+                new_exp_ms: u64,
+                grace_exp_ms: u64,
+                now_ms: u64,
+                threshold_ms: u64,
+            ) -> impl Future<Output = Sql<bool>> + Send {
+                timed(self.limit(), async move {
+                    let done = sqlx::query(
+                        "UPDATE paired_devices
+                         SET grace_ver = current_ver, grace_key_hash = current_key_hash, grace_exp = $5,
+                             current_ver = current_ver + 1, current_key_hash = $3, current_exp = $4,
+                             last_rotated_at = $6, last_seen_at = $6
+                         WHERE device_id = $1 AND revoked_at IS NULL AND current_key_hash = $2
+                           AND current_exp > $6 AND last_rotated_at <= $7",
+                    )
+                    .bind(device_id)
+                    .bind(presented_hash)
+                    .bind(new_hash)
+                    .bind(db(new_exp_ms))
+                    .bind(db(grace_exp_ms))
+                    .bind(db(now_ms))
+                    .bind(db(threshold_ms))
+                    .execute(&mut **c)
+                    .await?;
+                    Ok(done.rows_affected() > 0)
+                })
+            }
+
+            fn recover_grace(
+                &self,
+                c: &mut Self::Conn,
+                device_id: &str,
+                presented_hash: &str,
+                new_hash: &str,
+                new_exp_ms: u64,
+                now_ms: u64,
+            ) -> impl Future<Output = Sql<bool>> + Send {
+                timed(self.limit(), async move {
+                    let done = sqlx::query(
+                        "UPDATE paired_devices
+                         SET current_ver = current_ver + 1, current_key_hash = $3, current_exp = $4,
+                             last_rotated_at = $5, last_seen_at = $5
+                         WHERE device_id = $1 AND revoked_at IS NULL AND grace_key_hash = $2
+                           AND grace_exp > $5",
+                    )
+                    .bind(device_id)
+                    .bind(presented_hash)
+                    .bind(new_hash)
+                    .bind(db(new_exp_ms))
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                    Ok(done.rows_affected() > 0)
+                })
+            }
+
+            fn touch_current(
+                &self,
+                c: &mut Self::Conn,
+                device_id: &str,
+                presented_hash: &str,
+                now_ms: u64,
+            ) -> impl Future<Output = Sql<bool>> + Send {
+                timed(self.limit(), async move {
+                    let done = sqlx::query(
+                        "UPDATE paired_devices SET last_seen_at = $3
+                         WHERE device_id = $1 AND revoked_at IS NULL AND current_key_hash = $2
+                           AND current_exp > $3",
+                    )
+                    .bind(device_id)
+                    .bind(presented_hash)
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                    Ok(done.rows_affected() > 0)
+                })
+            }
+
+            fn revoke_device(&self, c: &mut Self::Conn, device_id: &str, now_ms: u64) -> impl Future<Output = Sql<bool>> + Send {
+                timed(self.limit(), async move {
+                    let done = sqlx::query(
+                        "UPDATE paired_devices SET revoked_at = $2
+                         WHERE device_id = $1 AND revoked_at IS NULL",
+                    )
+                    .bind(device_id)
+                    .bind(db(now_ms))
+                    .execute(&mut **c)
+                    .await?;
+                    Ok(done.rows_affected() > 0)
                 })
             }
 

@@ -10,6 +10,7 @@ pub mod hex;
 pub mod host_proof;
 pub mod ids;
 pub mod mux;
+pub mod pairing;
 pub mod protocol;
 pub mod seat;
 pub mod ticket;
@@ -23,6 +24,7 @@ pub use e2ee::{
 pub use host_proof::{HOST_PROOF_NOISE_PATTERN, HostProofTranscript};
 pub use ids::{validate_cell_id, validate_endpoint_id, validate_resource_id};
 pub use mux::{MuxFrame, ResetCode};
+pub use pairing::*;
 pub use protocol::*;
 pub use seat::{SeatChange, SeatChangeKind, SeatFeed, SeatState, SeatView};
 pub use ticket::{ConnTicket, bearer_token, decode_base64url_bounded};

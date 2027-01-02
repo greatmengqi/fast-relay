@@ -1,15 +1,19 @@
 //! `expose` and `dial`: TCP through the relay.
 
+use std::sync::Arc;
+
 use anyhow::Context as _;
+use relay_proto::DeviceRole;
 use relay_sdk::{
     ClientConfig, ClientDialer, HostAgent, HostConfig, HostIdentity, HostIdentityPin, HostTarget,
-    MuxConfig, TerminationReason, bridge_secure_tcp, forward_tcp_over_mux, serve_splice_to_tcp,
+    MuxConfig, ProfileSession, ProfileStore, TerminationReason, bridge_secure_tcp,
+    forward_tcp_over_mux, serve_splice_to_tcp,
 };
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::admin::read_ca;
+use crate::admin::{REQUEST_TIMEOUT, read_ca};
 use crate::args::{ClientArgs, DIRECTOR_VAR, DialArgs, ExposeArgs, director_url, host_target};
 
 fn cancel_on_interrupt() -> CancellationToken {
@@ -25,25 +29,73 @@ fn cancel_on_interrupt() -> CancellationToken {
     cancel
 }
 
-pub(crate) async fn expose(client: &ClientArgs, args: ExposeArgs) -> anyhow::Result<()> {
+fn open_profile(
+    name: Option<&str>,
+    ca: Option<&[u8]>,
+) -> anyhow::Result<Option<Arc<ProfileSession>>> {
+    match name {
+        Some(name) => Ok(Some(ProfileSession::open(
+            ProfileStore::user_default()?,
+            name,
+            REQUEST_TIMEOUT,
+            ca,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn static_token(
+    token: Option<&str>,
+    profile: Option<&Arc<ProfileSession>>,
+) -> anyhow::Result<String> {
+    match (token, profile) {
+        (Some(_), Some(_)) => anyhow::bail!("--token and --profile cannot be used together"),
+        (Some(token), None) => Ok(token.to_owned()),
+        (None, Some(_)) => Ok(String::new()),
+        (None, None) => anyhow::bail!("name a credential with --token or --profile"),
+    }
+}
+
+fn expose_target(
+    client: &ClientArgs,
+    args: &ExposeArgs,
+    profile: Option<&Arc<ProfileSession>>,
+) -> anyhow::Result<HostTarget> {
     let director_env = std::env::var(DIRECTOR_VAR).ok();
-    let target = host_target(
-        args.cell.as_deref(),
-        client.director_url.as_deref(),
-        director_env.as_deref(),
-    )?;
+    let Some(profile) = profile else {
+        return host_target(
+            args.cell.as_deref(),
+            client.director_url.as_deref(),
+            director_env.as_deref(),
+        );
+    };
+    if args.cell.is_some() {
+        anyhow::bail!("--profile cannot be combined with --cell");
+    }
+    if let Some(url) = client.director_url.as_deref().or(director_env.as_deref()) {
+        profile.ensure_matches(DeviceRole::Host, &args.endpoint, url)?;
+    }
+    Ok(HostTarget::Director {
+        url: profile.director_url().to_owned(),
+    })
+}
+
+pub(crate) async fn expose(client: &ClientArgs, args: ExposeArgs) -> anyhow::Result<()> {
+    let ca = read_ca(client)?;
+    let profile = open_profile(args.profile.as_deref(), ca.as_deref())?;
+    let token = static_token(args.token.as_deref(), profile.as_ref())?;
+    let target = expose_target(client, &args, profile.as_ref())?;
     let identity = HostIdentity::load_or_create(&args.identity)
         .with_context(|| format!("host identity {}", args.identity.display()))?;
     let public_key = identity.public_key_hex();
-    let config = match target {
-        HostTarget::Cell { ws_url } => {
-            HostConfig::direct(ws_url, &args.endpoint, args.token, identity)
-        }
-        HostTarget::Director { url } => {
-            HostConfig::assigned(url, &args.endpoint, args.token, identity)
-        }
+    let mut config = match target {
+        HostTarget::Cell { ws_url } => HostConfig::direct(ws_url, &args.endpoint, token, identity),
+        HostTarget::Director { url } => HostConfig::assigned(url, &args.endpoint, token, identity),
     };
-    let config = match read_ca(client)? {
+    if let Some(profile) = &profile {
+        config = config.with_profile(profile.clone());
+    }
+    let config = match ca {
         Some(pem) => config.with_ca_cert_pem(pem),
         None => config,
     };
@@ -169,18 +221,58 @@ async fn dial_mux(
     Ok(())
 }
 
+fn dial_director(
+    client: &ClientArgs,
+    args: &DialArgs,
+    profile: Option<&Arc<ProfileSession>>,
+) -> anyhow::Result<String> {
+    let Some(profile) = profile else {
+        return director_url(
+            client.director_url.as_deref(),
+            std::env::var(DIRECTOR_VAR).ok().as_deref(),
+        );
+    };
+    let configured = client
+        .director_url
+        .clone()
+        .or_else(|| std::env::var(DIRECTOR_VAR).ok());
+    if let Some(url) = configured.as_deref() {
+        profile.ensure_matches(DeviceRole::Client, &args.endpoint, url)?;
+    }
+    Ok(profile.director_url().to_owned())
+}
+
+fn dial_pin(
+    host_pubkey: Option<&str>,
+    profile: Option<&Arc<ProfileSession>>,
+) -> anyhow::Result<HostIdentityPin> {
+    let Some(profile) = profile else {
+        return pin(host_pubkey);
+    };
+    let profile_pin = profile.host_pin();
+    if !matches!(&profile_pin, HostIdentityPin::Pinned(_)) {
+        anyhow::bail!("profile has no pinned host public key");
+    }
+    if let Some(pubkey) = host_pubkey {
+        let supplied = HostIdentityPin::from_hex(pubkey).context("--host-pubkey")?;
+        if supplied != profile_pin {
+            anyhow::bail!("--host-pubkey does not match the profile's pinned host public key");
+        }
+    }
+    Ok(profile_pin)
+}
+
 pub(crate) async fn dial(client: &ClientArgs, args: DialArgs) -> anyhow::Result<()> {
-    let director = director_url(
-        client.director_url.as_deref(),
-        std::env::var(DIRECTOR_VAR).ok().as_deref(),
-    )?;
-    let config = ClientConfig::new(
-        director,
-        &args.endpoint,
-        args.token,
-        pin(args.host_pubkey.as_deref())?,
-    );
-    let config = match read_ca(client)? {
+    let ca = read_ca(client)?;
+    let profile = open_profile(args.profile.as_deref(), ca.as_deref())?;
+    let token = static_token(args.token.as_deref(), profile.as_ref())?;
+    let director = dial_director(client, &args, profile.as_ref())?;
+    let host_pin = dial_pin(args.host_pubkey.as_deref(), profile.as_ref())?;
+    let mut config = ClientConfig::new(director, &args.endpoint, token, host_pin);
+    if let Some(profile) = &profile {
+        config = config.with_profile(profile.clone());
+    }
+    let config = match ca {
         Some(pem) => config.with_ca_cert_pem(pem),
         None => config,
     };

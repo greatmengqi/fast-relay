@@ -281,6 +281,28 @@ impl<'e, B: TxBackend> Tx<'e, B> {
         Ok(affected > 0)
     }
 
+    /// Rolls the transaction back at once, discarding every statement of this
+    /// attempt. The runner will not commit it afterwards.
+    ///
+    /// # Errors
+    /// Returns the failure of the rollback statement, or the failure that
+    /// already poisoned the transaction.
+    pub async fn rollback(&mut self) -> Result<(), DbError> {
+        self.ensure_usable()?;
+        let conn = self.conn.as_mut().ok_or_else(checkout_lost)?;
+        let outcome = self.backend.control(conn, TxVerb::Rollback).await;
+        if let Err(error) = &outcome {
+            self.lost.get_or_insert_with(|| DbError {
+                class: FailureClass::LostReply,
+                ..error.clone()
+            });
+        }
+        outcome?;
+        self.state = TxState::RolledBack;
+        self.hooks.clear();
+        Ok(())
+    }
+
     /// Opens a savepoint. Pass the result of the statements that follow to
     /// [`Tx::settle`], which keeps them or undoes them.
     ///

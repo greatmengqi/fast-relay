@@ -3,6 +3,7 @@
 //! Director behind the load balancer can serve any request.
 
 mod admin;
+mod pairing;
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock, Weak};
@@ -51,6 +52,16 @@ pub struct DirectorSettings {
     pub lease_ttl_secs: u64,
     /// Lifetime of a host control ticket.
     pub host_ticket_ttl_secs: u64,
+    /// Lifetime of a one-time pairing invite.
+    pub pair_invite_ttl_secs: u64,
+    /// Lifetime of a paired device's short-lived capability JWT.
+    pub pair_token_ttl_secs: u64,
+    /// Minimum interval between scheduled rolling resume rotations.
+    pub pair_rotation_interval_ms: u64,
+    /// How long a rotated-out resume key stays usable for recovery.
+    pub pair_grace_window_ms: u64,
+    /// Lifetime of a rolling resume key.
+    pub pair_resume_ttl_ms: u64,
     /// Cells pushed to at the same time.
     pub push_concurrency: NonZeroU32,
     /// Deadline for one Cell to confirm a push.
@@ -337,6 +348,7 @@ pub(crate) fn director_api_routes(heartbeat_body_bytes: usize) -> Router<Arc<Dir
         .route("/v1/jwks.json", get(jwks))
         .route("/v1/resolve", post(resolve))
         .route("/v1/assign", post(assign))
+        .merge(pairing::routes())
         .route("/v1/internal/leases/verify", post(internal_verify_lease))
         .route("/v1/internal/tokens/check", post(internal_token_check))
         .merge(admin::routes())

@@ -11,6 +11,7 @@ pub mod e2ee;
 pub mod error;
 pub mod host;
 pub mod mux;
+pub mod profile;
 mod proof;
 mod reconnect;
 pub mod transport;
@@ -26,6 +27,10 @@ pub use error::SdkError;
 pub use host::{HostAgent, HostConfig, HostHandle, HostStatus, HostTarget, IncomingSplice};
 pub use mux::{
     MuxConfig, MuxSession, MuxStream, MuxStreamReader, MuxStreamWriter, bridge_mux_stream_tcp,
+};
+pub use profile::{
+    DeviceProfile, PROFILE_DIR, ProfileSession, ProfileStore, ResumeKey, redeem_pairing_invite,
+    with_profile_token,
 };
 pub use reconnect::TerminationReason;
 pub use relay_proto::HandshakeMode;

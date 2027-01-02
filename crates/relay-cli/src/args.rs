@@ -108,6 +108,108 @@ pub(crate) enum Command {
     Dial(DialArgs),
     /// Write TypeScript bindings of the protocol types.
     GenerateTs(GenerateTsArgs),
+    /// Pair devices with one-time invite codes and manage pairing invites.
+    Pair {
+        #[command(subcommand)]
+        command: PairCommand,
+    },
+    /// List or revoke paired devices.
+    Devices {
+        #[command(subcommand)]
+        command: DevicesCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PairCommand {
+    /// Redeem a one-time invite and save a local device profile.
+    Redeem(PairRedeemArgs),
+    /// Create a pairing invite as a Director administrator.
+    Invite(PairInviteArgs),
+    /// Create a client invite for this host's endpoint with a host token.
+    HostInvite(PairHostInviteArgs),
+    /// List pairing invites without their code secrets.
+    Invites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PairRoleArg {
+    Host,
+    Client,
+}
+
+impl PairRoleArg {
+    pub(crate) const fn device_role(self) -> relay_proto::DeviceRole {
+        match self {
+            Self::Host => relay_proto::DeviceRole::Host,
+            Self::Client => relay_proto::DeviceRole::Client,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct PairRedeemArgs {
+    /// One-time invite code shown when the invite was created.
+    #[arg(long, value_name = "CODE")]
+    pub code: String,
+    /// Host public key to pin when redeeming a host invite.
+    #[arg(long, value_name = "HEX")]
+    pub host_pubkey: Option<String>,
+    /// Host identity file to derive the host public key from.
+    #[arg(long, value_name = "FILE")]
+    pub identity: Option<PathBuf>,
+    /// Profile name to save under ~/.fast-relay/profiles.
+    #[arg(long, default_value = "default", value_name = "NAME")]
+    pub profile: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct PairInviteArgs {
+    /// Role the invite pairs.
+    #[arg(long, value_enum)]
+    pub role: PairRoleArg,
+    /// Endpoint the paired device belongs to.
+    #[arg(long, value_name = "ID")]
+    pub endpoint: String,
+    /// Host public key to pin for a client invite.
+    #[arg(long, value_name = "HEX")]
+    pub host_pubkey: Option<String>,
+    /// Optional label for the paired device.
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct PairHostInviteArgs {
+    /// Endpoint the host is authenticated for.
+    #[arg(long, value_name = "ID")]
+    pub endpoint: String,
+    /// Host token for the endpoint.
+    #[arg(
+        long,
+        env = "FAST_RELAY_TOKEN",
+        hide_env_values = true,
+        value_name = "TOKEN"
+    )]
+    pub token: String,
+    /// Optional label for the paired client.
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DevicesCommand {
+    /// List paired devices.
+    List,
+    /// Revoke a paired device permanently.
+    Revoke(DeviceRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DeviceRevokeArgs {
+    /// Device identifier to revoke.
+    #[arg(value_name = "DEVICE_ID")]
+    pub device_id: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -312,14 +414,18 @@ pub(crate) struct ExposeArgs {
     /// Endpoint to expose.
     #[arg(long, value_name = "ID")]
     pub endpoint: String,
-    /// `host-base` token for the endpoint.
+    /// `host-base` token for the endpoint. Required unless --profile is given.
     #[arg(
         long,
         env = "FAST_RELAY_TOKEN",
         hide_env_values = true,
-        value_name = "TOKEN"
+        value_name = "TOKEN",
+        required_unless_present = "profile"
     )]
-    pub token: String,
+    pub token: Option<String>,
+    /// Device profile under ~/.fast-relay/profiles to use instead of --token.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
     /// Local TCP address splices are connected to.
     #[arg(long, value_name = "ADDR")]
     pub target: SocketAddr,
@@ -340,14 +446,18 @@ pub(crate) struct DialArgs {
     /// Endpoint to reach.
     #[arg(long, value_name = "ID")]
     pub endpoint: String,
-    /// `client` token for the endpoint.
+    /// `client` token for the endpoint. Required unless --profile is given.
     #[arg(
         long,
         env = "FAST_RELAY_TOKEN",
         hide_env_values = true,
-        value_name = "TOKEN"
+        value_name = "TOKEN",
+        required_unless_present = "profile"
     )]
-    pub token: String,
+    pub token: Option<String>,
+    /// Device profile under ~/.fast-relay/profiles to use instead of --token.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
     /// Local TCP address to listen on.
     #[arg(long, value_name = "ADDR")]
     pub listen: SocketAddr,

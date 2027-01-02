@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use backon::{ConstantBuilder, Retryable as _};
 
-use relay_proto::{CellAdmissionState, LeaseGrant, LeaseKind, LeaseVerdict, SeatState, SeatView};
+use relay_proto::{
+    CellAdmissionState, DeviceRole, LeaseGrant, LeaseKind, LeaseVerdict, SeatState, SeatView,
+};
 
 use crate::admission::{self, AdmissionError, Intent, Selector};
 use crate::dialect::{Candidate, Dialect, PlacementRow, Sql};
@@ -12,6 +14,10 @@ use crate::models::{
     AdmissionApplied, AdmissionChange, AdmissionInspection, AdmissionIntent, AssignInput,
     AssignOutcome, CellHeartbeat, CellRecord, DrainChange, HeartbeatOutcome, LeaseCheck,
     LeaseRecord, MaintenancePolicy, MaintenanceReport, Placement, ResolveOutcome, RouteRecord,
+};
+use crate::pairing::{
+    PairedDeviceRecord, PairingError, PairingInviteInput, PairingInviteRecord, RedeemInput,
+    RefreshInput, RefreshKind, RefreshOutcome, hash_secret,
 };
 use crate::seat::{PageKind, SeatCursor, SeatPlan, plan_changes, plan_snapshot, seat_outranks};
 use crate::txn::{FailureClass, RetryPolicy, Tx, run_transaction, with_connection};
@@ -610,6 +616,179 @@ async fn maintain_tx<D: Dialect>(
     }
 }
 
+async fn refuse<T, D: Dialect>(tx: &mut Tx<'_, D>, error: PairingError) -> Sql<Decided<T>> {
+    tx.rollback().await?;
+    Ok(Err(StoreError::Pairing(error)))
+}
+
+fn invite_record(input: &PairingInviteInput, pinned_pubkey: Option<String>) -> PairingInviteRecord {
+    PairingInviteRecord {
+        code_hash: hash_secret(&input.code),
+        invite_id: input.invite_id.clone(),
+        role: input.role,
+        endpoint_id: input.endpoint_id.clone(),
+        pinned_pubkey,
+        label: input.label.clone(),
+        created_at_ms: input.now_ms,
+        expires_at_ms: input.now_ms.saturating_add(input.ttl_ms),
+        used_at_ms: None,
+    }
+}
+
+async fn create_invite_tx<D: Dialect>(
+    d: &D,
+    tx: &mut Tx<'_, D>,
+    invite: &PairingInviteRecord,
+) -> Sql<PairingInviteRecord> {
+    q!(tx, d.insert_invite(invite))?;
+    Ok(invite.clone())
+}
+
+fn normalized_optional_pubkey(raw: &Option<String>) -> Result<Option<String>, PairingError> {
+    raw.as_deref()
+        .map(relay_proto::normalize_host_pubkey)
+        .transpose()
+        .map_err(|error| PairingError::InvalidRequest(error.to_string()))
+}
+
+async fn redeem_tx<D: Dialect>(
+    d: &D,
+    tx: &mut Tx<'_, D>,
+    input: &RedeemInput,
+) -> Sql<Decided<PairedDeviceRecord>> {
+    let code_hash = hash_secret(&input.code);
+    if !q!(tx, d.redeem_invite(&code_hash, input.now_ms))? {
+        return refuse(tx, PairingError::InviteUnavailable).await;
+    }
+    let Some(invite) = q!(tx, d.invite(&code_hash))? else {
+        tx.rollback().await?;
+        return Ok(Err(StoreError::Corrupt("redeemed invite vanished".into())));
+    };
+    let supplied = match normalized_optional_pubkey(&input.host_pubkey) {
+        Ok(pubkey) => pubkey,
+        Err(error) => return refuse(tx, error).await,
+    };
+    let pinned = match invite.role {
+        DeviceRole::Host => {
+            let Some(pubkey) = supplied else {
+                return refuse(
+                    tx,
+                    PairingError::InvalidRequest("host invite requires host_pubkey".into()),
+                )
+                .await;
+            };
+            if !q!(tx, d.pin_host(&invite.endpoint_id, &pubkey))? {
+                return refuse(tx, PairingError::HostPubkeyConflict).await;
+            }
+            Some(pubkey)
+        }
+        DeviceRole::Client => {
+            let invite_pin = invite.pinned_pubkey.as_deref().map(str::to_owned);
+            let invite_pin = match normalized_optional_pubkey(&invite_pin) {
+                Ok(Some(pin)) => pin,
+                Ok(None) | Err(_) => return refuse(tx, PairingError::HostPubkeyMismatch).await,
+            };
+            let endpoint_pin = q!(tx, d.endpoint_pin(&invite.endpoint_id))?;
+            if endpoint_pin.as_deref() != Some(invite_pin.as_str()) {
+                return refuse(tx, PairingError::HostPubkeyMismatch).await;
+            }
+            if supplied.as_deref().is_some_and(|key| key != invite_pin) {
+                return refuse(tx, PairingError::HostPubkeyMismatch).await;
+            }
+            Some(invite_pin)
+        }
+    };
+    let device = PairedDeviceRecord {
+        device_id: input.device_id.clone(),
+        role: invite.role,
+        endpoint_id: invite.endpoint_id,
+        label: invite.label,
+        pinned_host_pubkey: pinned,
+        current_ver: 1,
+        current_key_hash: hash_secret(&input.resume_secret),
+        current_exp_ms: input.now_ms.saturating_add(input.resume_ttl_ms),
+        grace_ver: 0,
+        grace_key_hash: None,
+        grace_exp_ms: 0,
+        last_rotated_at_ms: input.now_ms,
+        created_at_ms: input.now_ms,
+        last_seen_at_ms: input.now_ms,
+        revoked_at_ms: None,
+    };
+    q!(tx, d.insert_device(&device))?;
+    Ok(Ok(device))
+}
+
+async fn refresh_tx<D: Dialect>(
+    d: &D,
+    tx: &mut Tx<'_, D>,
+    input: &RefreshInput,
+) -> Sql<Decided<RefreshOutcome>> {
+    let presented = hash_secret(&input.presented_secret);
+    let candidate = hash_secret(&input.candidate_secret);
+    let new_exp_ms = input.now_ms.saturating_add(input.resume_ttl_ms);
+    let grace_exp_ms = input.now_ms.saturating_add(input.grace_window_ms);
+    let threshold_ms = input.now_ms.saturating_sub(input.rotation_interval_ms);
+    let kind = if q!(
+        tx,
+        d.rotate_current(
+            &input.device_id,
+            &presented,
+            &candidate,
+            new_exp_ms,
+            grace_exp_ms,
+            input.now_ms,
+            threshold_ms,
+        )
+    )? {
+        RefreshKind::Rotated
+    } else if q!(
+        tx,
+        d.recover_grace(
+            &input.device_id,
+            &presented,
+            &candidate,
+            new_exp_ms,
+            input.now_ms,
+        )
+    )? {
+        RefreshKind::Recovered
+    } else if q!(
+        tx,
+        d.touch_current(&input.device_id, &presented, input.now_ms)
+    )? {
+        RefreshKind::TokenOnly
+    } else {
+        return refuse(tx, PairingError::Unauthorized).await;
+    };
+    let Some(device) = q!(tx, d.device(&input.device_id))? else {
+        tx.rollback().await?;
+        return Ok(Err(StoreError::Corrupt("paired device vanished".into())));
+    };
+    let resume_ver = match kind {
+        RefreshKind::TokenOnly => None,
+        RefreshKind::Rotated | RefreshKind::Recovered => Some(device.current_ver),
+    };
+    Ok(Ok(RefreshOutcome {
+        device,
+        kind,
+        resume_ver,
+    }))
+}
+
+async fn revoke_tx<D: Dialect>(
+    d: &D,
+    tx: &mut Tx<'_, D>,
+    device_id: &str,
+    now_ms: u64,
+) -> Sql<Decided<Option<bool>>> {
+    if q!(tx, d.revoke_device(device_id, now_ms))? {
+        return Ok(Ok(Some(true)));
+    }
+    let existed = q!(tx, d.device(device_id))?.is_some();
+    Ok(Ok(existed.then_some(false)))
+}
+
 fn judge_lease(
     lease: Option<&LeaseRecord>,
     placement: Option<&PlacementRow>,
@@ -941,5 +1120,63 @@ impl<D: Dialect> RelayStore for Engine<D> {
         Box::pin(
             async move { Ok(transact!(self, |d, tx| maintain_tx(d, tx, policy).await).await?) },
         )
+    }
+
+    fn create_pairing_invite<'a>(
+        &'a self,
+        input: &'a PairingInviteInput,
+    ) -> StoreFuture<'a, PairingInviteRecord> {
+        Box::pin(async move {
+            let pinned_pubkey =
+                normalized_optional_pubkey(&input.pinned_pubkey).map_err(StoreError::Pairing)?;
+            let invite = invite_record(input, pinned_pubkey);
+            let invite_ref = &invite;
+            let created =
+                transact!(self, |d, tx| create_invite_tx(d, tx, invite_ref).await).await?;
+            Ok(created)
+        })
+    }
+
+    fn list_pairing_invites(&self) -> StoreFuture<'_, Vec<PairingInviteRecord>> {
+        Box::pin(self.read(async |d, c| d.invites(c).await))
+    }
+
+    fn redeem_pairing_invite<'a>(
+        &'a self,
+        input: &'a RedeemInput,
+    ) -> StoreFuture<'a, PairedDeviceRecord> {
+        Box::pin(async move { transact!(self, |d, tx| redeem_tx(d, tx, input).await).await? })
+    }
+
+    fn refresh_pairing<'a>(&'a self, input: &'a RefreshInput) -> StoreFuture<'a, RefreshOutcome> {
+        Box::pin(async move { transact!(self, |d, tx| refresh_tx(d, tx, input).await).await? })
+    }
+
+    fn revoke_paired_device<'a>(
+        &'a self,
+        device_id: &'a str,
+        now_ms: u64,
+    ) -> StoreFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            transact!(self, |d, tx| revoke_tx(d, tx, device_id, now_ms).await).await?
+        })
+    }
+
+    fn get_paired_device<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> StoreFuture<'a, Option<PairedDeviceRecord>> {
+        Box::pin(self.read(async move |d, c| d.device(c, device_id).await))
+    }
+
+    fn list_paired_devices(&self) -> StoreFuture<'_, Vec<PairedDeviceRecord>> {
+        Box::pin(self.read(async |d, c| d.devices(c).await))
+    }
+
+    fn get_endpoint_host_pin<'a>(
+        &'a self,
+        endpoint_id: &'a str,
+    ) -> StoreFuture<'a, Option<String>> {
+        Box::pin(self.read(async move |d, c| d.endpoint_pin(c, endpoint_id).await))
     }
 }
