@@ -681,3 +681,326 @@ async fn a_local_verifier_is_always_ready_and_a_following_one_only_with_keys() {
     );
     assert!(format!("{following:?}").contains("/v1/jwks.json"));
 }
+
+// The rest of this file holds the key follower to `spec/tla/JwksKeyRotation.tla`.
+
+/// One tick of the model. The walk moves the verifier's instants back by whole
+/// ticks instead of sleeping, and a tick is far longer than the walk itself,
+/// so the time that really passes never carries an age over a boundary.
+const TICK: Duration = Duration::from_secs(10);
+const INITIAL_BACKOFF_MIN: u64 = 1;
+const INITIAL_BACKOFF_MAX: u64 = 2;
+const REFRESH_INTERVAL: u64 = 2;
+const COOLDOWN: u64 = 3;
+const MAX_STALE: u64 = 4;
+/// Ages saturate here: older than `MAX_STALE`.
+const OLD: u64 = MAX_STALE + 1;
+
+fn ticks(count: u64) -> Duration {
+    TICK * u32::try_from(count).unwrap()
+}
+
+/// `max_stale` is the one bound read with a strict comparison, so it sits
+/// between two ticks; every other bound is a whole number of them.
+fn model_settings() -> JwksSettings {
+    JwksSettings {
+        max_stale: ticks(MAX_STALE) + TICK / 2,
+        retry_cooldown: ticks(COOLDOWN),
+        refresh_interval: ticks(REFRESH_INTERVAL),
+        initial_backoff_min: ticks(INITIAL_BACKOFF_MIN),
+        initial_backoff_max: ticks(INITIAL_BACKOFF_MAX),
+        request_timeout: ms(5_000),
+        min_refetch_interval: TICK,
+    }
+}
+
+/// The per-Cell variables of the model, and its `Fetch`, `Tick` and `Accepts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FollowerModel {
+    loaded: bool,
+    keys: std::collections::BTreeSet<usize>,
+    fetched_ago: u64,
+    failed: bool,
+    backoff: u64,
+    next_backoff: u64,
+    /// Ground truth: what this incarnation was last served, and how long ago.
+    served: Option<std::collections::BTreeSet<usize>>,
+    true_age: u64,
+}
+
+/// What `verify` answers, as far as the model tells answers apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Accepted,
+    UnknownKey,
+    KeysUnavailable,
+}
+
+impl FollowerModel {
+    fn unloaded() -> Self {
+        Self {
+            loaded: false,
+            keys: std::collections::BTreeSet::new(),
+            fetched_ago: OLD,
+            failed: false,
+            backoff: 0,
+            next_backoff: INITIAL_BACKOFF_MIN,
+            served: None,
+            true_age: OLD,
+        }
+    }
+
+    fn accepts(&self, kid: usize) -> bool {
+        self.loaded && self.keys.contains(&kid) && self.fetched_ago <= MAX_STALE
+    }
+
+    fn refresh_due(&self) -> bool {
+        self.backoff == 0 && (!self.loaded || self.failed || self.fetched_ago >= REFRESH_INTERVAL)
+    }
+
+    fn fetch(&mut self, published: Option<&std::collections::BTreeSet<usize>>) {
+        match published {
+            Some(set) => {
+                *self = Self {
+                    loaded: true,
+                    keys: set.clone(),
+                    fetched_ago: 0,
+                    failed: false,
+                    backoff: 0,
+                    next_backoff: INITIAL_BACKOFF_MIN,
+                    served: Some(set.clone()),
+                    true_age: 0,
+                };
+            }
+            None if self.loaded => {
+                self.failed = true;
+                self.backoff = COOLDOWN;
+            }
+            None => {
+                self.backoff = self.next_backoff;
+                self.next_backoff = (2 * self.next_backoff).min(INITIAL_BACKOFF_MAX);
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        self.fetched_ago = (self.fetched_ago + 1).min(OLD);
+        self.true_age = (self.true_age + 1).min(OLD);
+        self.backoff = self.backoff.saturating_sub(1);
+    }
+
+    /// `VerifyToken` of the model, with the two refusals the code tells apart:
+    /// a set the Director served that lacks the key is an answer, while a
+    /// stale set or a failed fetch leaves the token unjudged.
+    fn verify(
+        &mut self,
+        kid: usize,
+        published: Option<&std::collections::BTreeSet<usize>>,
+    ) -> Verdict {
+        if self.accepts(kid) {
+            return Verdict::Accepted;
+        }
+        if self.backoff == 0 && (!self.loaded || self.fetched_ago > 0) {
+            self.fetch(published);
+            if self.accepts(kid) {
+                return Verdict::Accepted;
+            }
+        }
+        if !self.loaded || self.failed || self.fetched_ago > MAX_STALE {
+            Verdict::KeysUnavailable
+        } else {
+            Verdict::UnknownKey
+        }
+    }
+
+    /// The invariants of the model, for every kid a token can carry.
+    fn check_invariants(&self, kids: usize, at: &str) {
+        for kid in 0..kids {
+            if self.accepts(kid) {
+                let served = self.served.as_ref();
+                assert!(served.is_some(), "{at}: ColdBootFailsClosed");
+                assert!(self.true_age <= MAX_STALE, "{at}: BoundedStaleWindow");
+                assert!(
+                    served.is_some_and(|set| set.contains(&kid)),
+                    "{at}: UnknownKidFailsClosed"
+                );
+            }
+        }
+        if self.served.is_none() {
+            assert!(
+                self.backoff <= INITIAL_BACKOFF_MAX,
+                "{at}: UnloadedNeverEntersLongCooldown"
+            );
+        }
+    }
+}
+
+/// Moves what the verifier remembers one tick into the past. An instant whose
+/// age the model no longer counts is left alone, so nothing is moved further
+/// back than a few ticks.
+fn rewind(verifier: &JwksVerifier, before: &FollowerModel) {
+    let back = |at: Instant| {
+        at.checked_sub(TICK)
+            .expect("the host has been up for a minute")
+    };
+    let mut state = verifier.state.lock().unwrap();
+    *state = match state.clone() {
+        JwksState::Unloaded { retry_at, backoff } => JwksState::Unloaded {
+            retry_at: retry_at.map(|at| if before.backoff > 0 { back(at) } else { at }),
+            backoff,
+        },
+        JwksState::Loaded {
+            keys,
+            fetched_at,
+            failed_at,
+        } => JwksState::Loaded {
+            keys,
+            fetched_at: if before.fetched_ago < OLD {
+                back(fetched_at)
+            } else {
+                fetched_at
+            },
+            failed_at: failed_at.map(|at| if before.backoff > 0 { back(at) } else { at }),
+        },
+    };
+}
+
+#[tokio::test]
+async fn the_key_follower_walks_in_step_with_the_jwks_key_rotation_model() {
+    // k1..k3 are published in turn; the last authority's key never is.
+    let authorities: Vec<TokenAuthority> = (0..4).map(|_| new_authority()).collect();
+    let tokens: Vec<String> = authorities.iter().map(token).collect();
+    let kid_of = |kid: &str| {
+        authorities
+            .iter()
+            .position(|authority| authority.kid() == kid)
+            .unwrap()
+    };
+    let set = |kids: &std::collections::BTreeSet<usize>| JwksView {
+        keys: kids
+            .iter()
+            .flat_map(|kid| authorities[*kid].jwks().keys)
+            .collect(),
+    };
+
+    for seed in [7_u64, 0x5eed, 0xfa57_4e1a] {
+        let mut random = seed | 1;
+        let mut below = move |bound: u64| {
+            random ^= random >> 12;
+            random ^= random << 25;
+            random ^= random >> 27;
+            random.wrapping_mul(0x2545_f491_4f6c_dd1d) % bound
+        };
+        // The Directors: the signing key, whether the previous one is still published, and an outage.
+        let (mut active, mut overlap, mut up) = (0_usize, false, below(2) == 0);
+        let published = |active: usize, overlap: bool| -> std::collections::BTreeSet<usize> {
+            let previous = (overlap && active > 0).then(|| active - 1);
+            std::iter::once(active).chain(previous).collect()
+        };
+        let director = KeyServer::start(DOWN).await;
+        let announce = |active: usize, overlap: bool, up: bool| {
+            director.serve(if up {
+                Served::Keys(set(&published(active, overlap)))
+            } else {
+                DOWN
+            });
+        };
+        announce(active, overlap, up);
+        let mut verifier = director.verifier(model_settings());
+        let mut model = FollowerModel::unloaded();
+
+        for step in 0..600 {
+            let at = format!("seed {seed:#x} step {step}");
+            let jwks = published(active, overlap);
+            let answer = up.then_some(&jwks);
+            match below(100) {
+                0..=29 => {
+                    rewind(&verifier, &model);
+                    model.tick();
+                }
+                30..=34 if active < 2 && !overlap => (active, overlap) = (active + 1, true),
+                35..=39 if overlap => overlap = false,
+                40..=47 => up = !up,
+                // run_refresher, when its sleep would have ended.
+                48..=62 if model.refresh_due() => {
+                    assert_eq!(verifier.fetch().await, up, "{at}");
+                    model.fetch(answer);
+                }
+                // A new Cell process: JwksVerifier::new.
+                63..=65 => {
+                    verifier = director.verifier(model_settings());
+                    model = FollowerModel::unloaded();
+                }
+                _ => {
+                    let kid = usize::try_from(below(4)).unwrap();
+                    let verdict = match verifier.verify(&tokens[kid]).await {
+                        Ok(claims) => {
+                            assert_eq!(claims.sub, "host-1", "{at}");
+                            Verdict::Accepted
+                        }
+                        Err(AuthError::UnknownKey) => Verdict::UnknownKey,
+                        Err(AuthError::KeysUnavailable) => Verdict::KeysUnavailable,
+                        Err(other) => panic!("{at}: {other}"),
+                    };
+                    assert_eq!(
+                        verdict,
+                        model.verify(kid, answer),
+                        "{at}: token of key {kid}"
+                    );
+                }
+            }
+            announce(active, overlap, up);
+
+            // The verifier's own state is the model's, field by field.
+            let now = Instant::now();
+            match verifier.state() {
+                JwksState::Unloaded { retry_at, backoff } => {
+                    assert!(!model.loaded, "{at}");
+                    assert_eq!(
+                        retry_at.is_none_or(|retry| now >= retry),
+                        model.backoff == 0,
+                        "{at}: retry_at"
+                    );
+                    assert_eq!(backoff, ticks(model.next_backoff), "{at}: backoff");
+                }
+                JwksState::Loaded {
+                    keys,
+                    fetched_at,
+                    failed_at,
+                } => {
+                    assert!(model.loaded, "{at}");
+                    let cached: std::collections::BTreeSet<usize> =
+                        keys.iter().map(|key| kid_of(&key.jwk.kid)).collect();
+                    assert_eq!(cached, model.keys, "{at}: keys");
+                    assert_eq!(failed_at.is_some(), model.failed, "{at}: failed_at");
+                    let settings = model_settings();
+                    assert_eq!(
+                        now.duration_since(fetched_at) > settings.max_stale,
+                        model.fetched_ago > MAX_STALE,
+                        "{at}: stale"
+                    );
+                    assert_eq!(
+                        failed_at.is_some_and(
+                            |failed| now.duration_since(failed) < settings.retry_cooldown
+                        ),
+                        model.failed && model.backoff > 0,
+                        "{at}: cooling"
+                    );
+                }
+            }
+            assert_eq!(
+                verifier.is_ready(),
+                model.loaded && model.fetched_ago <= MAX_STALE,
+                "{at}"
+            );
+            // The verifier's bookkeeping never runs ahead of what was really served.
+            assert_eq!(model.fetched_ago, model.true_age, "{at}");
+            assert_eq!(
+                model.loaded.then(|| model.keys.clone()),
+                model.served,
+                "{at}"
+            );
+            model.check_invariants(4, &at);
+        }
+    }
+}

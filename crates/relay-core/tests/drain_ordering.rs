@@ -354,3 +354,66 @@ async fn the_same_decision_arriving_by_push_and_by_heartbeat_is_applied_once() {
     assert!(push(&cell.http_url, stale_undrain).await.draining);
     assert_eq!(ready(&cell.http_url).await, 503);
 }
+
+/// `spec/tla/CellEvacuation.tla`, `ApplyDecision`: whatever reaches the Cell,
+/// by either path, in any order and any number of times, the decision in
+/// force is the newest one it was ever shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_order_decisions_arrive_in_the_cell_holds_the_newest_one_it_was_shown() {
+    let fixture = Fixture::new();
+    let director = Director::start(&fixture).await;
+    let mut config = fixture.cell("cell-1", &director.url);
+    config.heartbeat_interval_ms = 20;
+    let cell = start(config).await;
+    wait_ready(&cell.http_url).await;
+
+    // No deadline of this walk ever comes: what is checked is which decision is in force.
+    let far = now_unix_ms() + 3_600_000;
+    let mut random = 0x5eed_u64;
+    let mut below = move |bound: usize| {
+        random ^= random >> 12;
+        random ^= random << 25;
+        random ^= random >> 27;
+        usize::try_from(random.wrapping_mul(0x2545_f491_4f6c_dd1d) % bound as u64).unwrap()
+    };
+    // Every decision the Store ever recorded; the index is its generation.
+    let mut decisions: Vec<Decision> = vec![(false, None, 0)];
+    let mut shown = 0_usize;
+
+    for step in 0..40 {
+        let generation = decisions.len() as u64;
+        decisions.push(match below(3) {
+            0 => (false, None, generation),
+            1 => (true, None, generation),
+            _ => (true, Some(far), generation),
+        });
+        // The new decision, or one recorded earlier that is only now delivered.
+        let delivered = if below(2) == 0 {
+            decisions.len() - 1
+        } else {
+            below(decisions.len())
+        };
+        if below(2) == 0 {
+            push(&cell.http_url, decisions[delivered]).await;
+        } else {
+            director.decide(decisions[delivered]);
+            director.answered_more(2).await;
+        }
+        shown = shown.max(delivered);
+
+        let (draining, _, in_force) = decisions[shown];
+        assert_eq!(
+            ready(&cell.http_url).await == 503,
+            draining,
+            "step {step}: generation {delivered} was delivered, {in_force} is the newest shown"
+        );
+        // A decision the Cell has already overtaken changes nothing, whatever it says.
+        let overtaken = decisions[below(shown + 1)];
+        assert_eq!(
+            push(&cell.http_url, overtaken).await.draining,
+            draining,
+            "step {step}: generation {} was applied over {in_force}",
+            overtaken.2
+        );
+    }
+}
