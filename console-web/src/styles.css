@@ -697,11 +697,8 @@ button {
   height: 372px;
   margin: 0 9px 8px;
   border: 1px solid #17263a;
-  border-radius: 9px;
-  background:
-    radial-gradient(ellipse 58% 85% at 50% 10%, rgba(14, 165, 233, 0.1), transparent 68%),
-    radial-gradient(ellipse 55% 75% at 78% 96%, rgba(52, 211, 153, 0.045), transparent 72%),
-    #080e17;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #08111d 0%, #0a1421 100%);
   overflow: hidden;
 }
 
@@ -725,41 +722,41 @@ button {
 
 .topology-control-edge {
   fill: none;
-  stroke: #6d8fb5;
-  stroke-width: 1.1;
-  stroke-dasharray: 3 4;
-  stroke-opacity: 0.78;
-  animation: controlFlow 5.2s linear infinite;
+  stroke: #4d6a88;
+  stroke-width: 1;
+  stroke-dasharray: 2 5;
+  stroke-opacity: 0.55;
   vector-effect: non-scaling-stroke;
+  transition: stroke 160ms ease, opacity 160ms ease;
 }
 
 .topology-control-edge.chain {
   stroke: #7dd3fc;
-  stroke-opacity: 0.95;
+  stroke-opacity: 0.9;
 }
 
 .topology-control-edge.dimmed {
-  opacity: 0.22;
-  animation: none;
+  opacity: 0.24;
 }
 
 .topology-flow-base {
   fill: none;
-  stroke: #38bdf8;
-  stroke-width: 1.6;
-  stroke-opacity: 0.62;
+  stroke: #3f9ec8;
+  stroke-width: 1.2;
+  stroke-opacity: 0.5;
   vector-effect: non-scaling-stroke;
+  transition: stroke 160ms ease, stroke-width 160ms ease, stroke-opacity 160ms ease;
 }
 
 .topology-flow-pulse {
   fill: none;
-  stroke: #e0f7ff;
-  stroke-width: 1.8;
-  stroke-dasharray: 3 13;
+  stroke: #cfeeff;
+  stroke-width: 1.35;
+  stroke-dasharray: 2 15;
   stroke-linecap: round;
-  animation: flowPulse 1.9s linear infinite;
+  stroke-opacity: 0.8;
+  animation: flowPulse 3.2s linear infinite;
   vector-effect: non-scaling-stroke;
-  filter: drop-shadow(0 0 2px rgba(56, 189, 248, 0.75));
 }
 
 .topology-flow-group {
@@ -767,38 +764,38 @@ button {
 }
 
 .topology-flow-group.in-chain .topology-flow-base {
-  stroke: #7dd3fc;
-  stroke-width: 2.3;
-  stroke-opacity: 1;
+  stroke: #85d5f6;
+  stroke-width: 1.85;
+  stroke-opacity: 0.95;
 }
 
 .topology-flow-group.in-chain .topology-flow-pulse {
-  stroke: #ffffff;
-  stroke-width: 2.1;
-  animation-duration: 1.35s;
+  stroke: #f2fbff;
+  stroke-width: 1.8;
+  animation-duration: 2.3s;
 }
 
 .topology-flow-group.dimmed {
-  opacity: 0.2;
+  opacity: 0.28;
 }
 
 .topology-flow-idle {
   fill: none;
-  stroke: #2c3f58;
-  stroke-width: 1.25;
-  stroke-opacity: 0.9;
+  stroke: #2d4058;
+  stroke-width: 1.05;
+  stroke-opacity: 0.78;
   vector-effect: non-scaling-stroke;
-  transition: opacity 160ms ease;
+  transition: opacity 160ms ease, stroke 160ms ease;
 }
 
 .topology-flow-idle.chain {
   stroke: #7dd3fc;
-  stroke-opacity: 0.75;
-  stroke-width: 1.6;
+  stroke-opacity: 0.72;
+  stroke-width: 1.4;
 }
 
 .topology-flow-idle.dimmed {
-  opacity: 0.25;
+  opacity: 0.3;
 }
 
 .topology-node,
@@ -810,11 +807,11 @@ button {
 
 .node-card,
 .lease-card-bg {
-  transition: stroke 140ms ease, fill 140ms ease, filter 140ms ease;
+  transition: stroke 140ms ease, fill 140ms ease;
 }
 
 .topology-node:hover .node-card {
-  stroke: #3d6a91;
+  stroke: #3a6284;
 }
 
 .topology-node:focus-visible .node-card {
@@ -822,25 +819,24 @@ button {
 }
 
 .topology-node.selected .node-card {
-  stroke: #38bdf8;
-  stroke-width: 1.8;
-  filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.45));
+  stroke: #5aa9d6;
+  stroke-width: 1.4;
 }
 
 .topology-node.in-chain:not(.selected) .node-card {
-  stroke: #2f82ae;
-  stroke-width: 1.4;
+  stroke: #3c6d8d;
+  stroke-width: 1.15;
 }
 
 .topology-node.dimmed,
 .lease-card.dimmed,
 .topology-overflow-capsule.dimmed {
-  opacity: 0.5;
+  opacity: 0.34;
 }
 
 .lease-card:hover .lease-card-bg {
-  fill: #12243b;
-  stroke: #356b92;
+  fill: #112038;
+  stroke: #35617f;
 }
 
 .lease-card:focus-visible .lease-card-bg {
@@ -848,15 +844,14 @@ button {
 }
 
 .lease-card.selected .lease-card-bg {
-  fill: #102a44;
-  stroke: #38bdf8;
-  stroke-width: 1.7;
-  filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.42));
+  fill: #122338;
+  stroke: #5aa9d6;
+  stroke-width: 1.4;
 }
 
 .lease-card.in-chain:not(.selected) .lease-card-bg {
-  stroke: #2e7ba6;
-  stroke-width: 1.25;
+  stroke: #3c6d8d;
+  stroke-width: 1.15;
 }
 
 .topology-overflow-capsule {
@@ -864,8 +859,7 @@ button {
 }
 
 .topology-overflow-capsule.in-chain .topology-overflow-bg {
-  stroke: #38bdf8;
-  filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.35));
+  stroke: #5aa9d6;
 }
 
 @keyframes flowPulse {
@@ -889,29 +883,29 @@ button {
 }
 
 .svg-node-title.small {
-  font-size: 10px;
+  font-size: 9.6px;
 }
 
 .svg-node-sub {
-  fill: #7c8da8;
+  fill: #8095af;
   font-family: var(--mono);
-  font-size: 8px;
+  font-size: 8.1px;
   letter-spacing: 0.025em;
 }
 
 .svg-node-micro {
-  fill: #8298b5;
+  fill: #7890ad;
   font-family: var(--mono);
-  font-size: 7.4px;
-  letter-spacing: 0.06em;
+  font-size: 7.2px;
+  letter-spacing: 0.05em;
 }
 
 .topology-control-kicker {
-  fill: #7dd3fc;
+  fill: #7293b2;
   font-family: var(--mono);
-  font-size: 7.4px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
+  font-size: 7.2px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
 }
 
 .topology-control-sub {
@@ -929,57 +923,58 @@ button {
 }
 
 .topology-column-label {
-  fill: #a8c2e0;
+  fill: #9db8d5;
   font-family: var(--mono);
-  font-size: 8.3px;
-  font-weight: 650;
+  font-size: 8.6px;
+  font-weight: 600;
   letter-spacing: 0.07em;
 }
 
 .topology-column-tag {
-  fill: #56718f;
+  fill: #5b7692;
   font-family: var(--mono);
-  font-size: 6.8px;
+  font-size: 7px;
   letter-spacing: 0.05em;
 }
 
 .topology-column-arrow {
-  fill: #3f5d7c;
+  fill: #4a6888;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
 }
 
 .topology-lease-subject {
   fill: #e8f0fb;
   font-family: var(--mono);
-  font-size: 8.2px;
+  font-size: 8.4px;
   font-weight: 600;
 }
 
 .topology-lease-ttl {
-  fill: #7dd3fc;
+  fill: #8fc9e6;
   font-family: var(--mono);
-  font-size: 7.2px;
+  font-size: 7.3px;
   font-weight: 600;
 }
 
 .topology-lease-meta {
   fill: #7f97b8;
   font-family: var(--mono);
-  font-size: 6.8px;
+  font-size: 7px;
 }
 
 .topology-overflow-text {
-  fill: #7dd3fc;
+  fill: #8fc9e6;
   font-family: var(--mono);
-  font-size: 6.9px;
+  font-size: 7px;
   font-weight: 600;
 }
 
 .topology-endpoint-state {
   fill: #6d89a8;
   font-family: var(--mono);
-  font-size: 6.8px;
+  font-size: 7px;
   letter-spacing: 0.06em;
 }
 
@@ -1050,7 +1045,6 @@ button {
 
 .legend-dot.active {
   background: var(--cyan);
-  box-shadow: 0 0 6px rgba(56, 189, 248, 0.7);
 }
 
 .legend-hint {
@@ -1109,7 +1103,7 @@ button {
   letter-spacing: 0.03em;
   line-height: 1;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  transition: background 120ms ease, color 120ms ease;
   white-space: nowrap;
 }
 
@@ -1121,7 +1115,7 @@ button {
 .topology-view-tab.active {
   background: #102c44;
   color: #e0f7ff;
-  box-shadow: inset 0 0 0 1px #2d6d97, 0 0 10px rgba(56, 189, 248, 0.12);
+  box-shadow: inset 0 0 0 1px #2d6d97;
 }
 
 .topology-cell-filter {
@@ -1138,9 +1132,9 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 7px;
+  padding: 3.5px 8px;
   border: 1px solid #1b3248;
-  border-radius: 999px;
+  border-radius: 5px;
   background: #08111d;
   color: #7f97b8;
   font-family: var(--mono);
@@ -1187,17 +1181,39 @@ button {
 }
 
 .topology-column-sub {
-  fill: #6882a3;
+  fill: #6b84a0;
   font-family: var(--mono);
-  font-size: 6.8px;
+  font-size: 7.2px;
   letter-spacing: 0.03em;
 }
 
 .cluster-status-text {
   font-family: var(--mono);
-  font-size: 7px;
-  font-weight: 650;
+  font-size: 7.6px;
+  font-weight: 600;
   letter-spacing: 0.03em;
+}
+
+.cluster-card-primary {
+  fill: #dbe8f6;
+  font-family: var(--mono);
+  font-size: 9.4px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.cluster-card-secondary {
+  fill: #8fb3cf;
+  font-family: var(--mono);
+  font-size: 7.9px;
+  font-weight: 600;
+}
+
+.cluster-card-meta {
+  fill: #7c94b0;
+  font-family: var(--mono);
+  font-size: 7.5px;
+  letter-spacing: 0.01em;
 }
 
 .cluster-stat-label {
@@ -1220,46 +1236,46 @@ button {
 }
 
 .cluster-cell-link-text {
-  fill: #7dd3fc;
+  fill: #7fb9d6;
   font-family: var(--mono);
-  font-size: 6.9px;
-  font-weight: 600;
+  font-size: 7.8px;
+  font-weight: 500;
   pointer-events: none;
 }
 
 .cluster-cell-link:hover .cluster-cell-link-text,
 .cluster-cell-link:focus-visible .cluster-cell-link-text {
-  fill: #e0f7ff;
+  fill: #cdeeff;
 }
 
 .cluster-cell-link:hover rect,
 .cluster-cell-link:focus-visible rect {
-  stroke: #3a86b3;
-  fill: #0e2b43;
+  stroke: none;
+  fill: rgba(56, 189, 248, 0.08);
 }
 
 .topology-flow-stale {
   fill: none;
-  stroke: #536173;
-  stroke-width: 1.25;
-  stroke-dasharray: 4 4;
-  stroke-opacity: 0.75;
+  stroke: #4b596b;
+  stroke-width: 1.05;
+  stroke-dasharray: 3 4;
+  stroke-opacity: 0.6;
   vector-effect: non-scaling-stroke;
   transition: opacity 160ms ease;
 }
 
 .topology-flow-stale.chain {
   stroke: #7dd3fc;
-  stroke-opacity: 0.88;
-  stroke-width: 1.5;
+  stroke-opacity: 0.78;
+  stroke-width: 1.35;
 }
 
 .topology-flow-stale.dimmed {
-  opacity: 0.22;
+  opacity: 0.26;
 }
 
 .topology-flow-group.stale {
-  opacity: 0.85;
+  opacity: 0.78;
 }
 
 .lease-card.stale .lease-card-bg {
@@ -1285,8 +1301,8 @@ button {
 
 .topology-lease-state {
   font-family: var(--mono);
-  font-size: 6.8px;
-  font-weight: 650;
+  font-size: 7px;
+  font-weight: 600;
   letter-spacing: 0.04em;
 }
 
@@ -2157,7 +2173,7 @@ kbd {
 }
 
 .topology-stage {
-  height: 250px;
+  height: 304px;
   margin: 0 8px 6px;
 }
 
@@ -3578,6 +3594,9 @@ html[lang="zh-CN"] :is(
     .cluster-status-text,
     .cluster-stat-label,
     .cluster-stat-value,
+    .cluster-card-primary,
+    .cluster-card-secondary,
+    .cluster-card-meta,
     .cluster-cell-link-text
   ) {
   letter-spacing: 0;
@@ -3629,7 +3648,7 @@ html[lang="zh-CN"] :is(
 
 @media (max-height: 780px) {
   .topology-stage {
-    height: 218px;
+    height: 244px;
   }
 
   .topology-viewbar {

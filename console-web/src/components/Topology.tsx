@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { AdminStatusResponse, CellView, LeaseView } from "../generated";
-import { formatBytesRate, formatCompact, formatCount, formatTtl, tailId } from "../format";
+import { formatBytesRate, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
 import { endpointLinkInfo, isLeaseActive, leaseLinkInfo } from "../linkState";
 import type { CellMetricView, Selection } from "../types";
@@ -17,48 +17,46 @@ type TopologyView = "cluster" | "clients";
 
 const VIEW_W = 1320;
 
-const DIR_X = 440;
-const DIR_Y = 9;
-const DIR_W = 440;
-const DIR_H = 46;
-const DIR_CX = DIR_X + DIR_W / 2;
-const CONTROL_BAND_H = 56;
-const CONTROL_BUS_Y = 65;
+const DIR_W = 360;
+const DIR_H = 56;
+const DIR_X = (VIEW_W - DIR_W) / 2;
+const DIR_Y = 36;
+const DIR_CX = VIEW_W / 2;
 
-const CLUSTER_GRID_X = 48;
-const CLUSTER_GRID_W = VIEW_W - CLUSTER_GRID_X * 2;
-const CLUSTER_TOP = 68;
-const CLUSTER_CARD_H = 120;
-const CLUSTER_GAP_X = 18;
-const CLUSTER_GAP_Y = 14;
-const CLUSTER_MIN_H = 236;
-const CLUSTER_BOTTOM = 28;
+const CLUSTER_PAD_X = 32;
+const CLUSTER_PAD_BOTTOM = 36;
+const CLUSTER_GAP_Y = 82;
+const CLUSTER_TOP = DIR_Y + DIR_H + CLUSTER_GAP_Y;
+const CLUSTER_CARD_H = 112;
+const CLUSTER_GAP_X = 112;
+const CLUSTER_GAP_X_3 = 80;
+const CLUSTER_ROW_GAP = 28;
+const CLUSTER_CARD_W_2 = 480;
+const CLUSTER_MIN_H = CLUSTER_TOP + CLUSTER_CARD_H + CLUSTER_PAD_BOTTOM;
 
-const FLOW_TOP_TAG_Y = 11;
-const FLOW_HEADER_DIVIDER_Y = 18;
-const FLOW_HEAD_Y = 32;
-const FLOW_HEAD_SUB_Y = 43;
-const FLOW_DATA_DIVIDER_Y = 49;
-const FLOW_DATA_TOP = 58;
-const FLOW_BOTTOM = 18;
-const FLOW_MIN_H = 242;
+const FLOW_TOP_TAG_Y = 36;
+const FLOW_HEAD_Y = 66;
+const FLOW_HEAD_SUB_Y = 82;
+const FLOW_DATA_TOP = 102;
+const FLOW_BOTTOM = 38;
 
-const FLOW_LEFT_X = 20;
-const FLOW_LEFT_W = 390;
+const FLOW_LEFT_X = 48;
+const FLOW_LEFT_W = 372;
 const FLOW_CELL_X = 540;
 const FLOW_CELL_W = 240;
-const FLOW_CELL_H = 78;
-const FLOW_RIGHT_X = 910;
-const FLOW_RIGHT_W = 390;
-const FLOW_END_H = 28;
-const FLOW_END_GAP = 6;
-const FLOW_CLIENT_H = 30;
-const FLOW_CLIENT_GAP = 5;
-const FLOW_ENDPOINT_GROUP_GAP = 7;
+const FLOW_CELL_H = 86;
+const FLOW_MIN_H = FLOW_DATA_TOP + FLOW_CELL_H + FLOW_BOTTOM;
+const FLOW_RIGHT_X = 900;
+const FLOW_RIGHT_W = 372;
+const FLOW_END_H = 34;
+const FLOW_END_GAP = 9;
+const FLOW_CLIENT_H = 42;
+const FLOW_CLIENT_GAP = 10;
+const FLOW_ENDPOINT_GROUP_GAP = 14;
 const FLOW_MAX_VISIBLE_PER_ENDPOINT = 3;
-const FLOW_OVERFLOW_H = 15;
-const FLOW_OVERFLOW_GAP = 4;
-const FLOW_BLOCK_GAP = 10;
+const FLOW_OVERFLOW_H = 22;
+const FLOW_OVERFLOW_GAP = 8;
+const FLOW_BLOCK_GAP = 34;
 
 type NodeStatus = "healthy" | "draining" | "unhealthy";
 
@@ -85,7 +83,8 @@ const CELL_BADGE_KEYS: Record<NodeStatus, MessageKey> = {
 };
 
 function flowPath(x1: number, y1: number, x2: number, y2: number): string {
-  const sway = Math.max(30, Math.abs(x2 - x1) * 0.45);
+  const dx = Math.abs(x2 - x1);
+  const sway = Math.max(36, dx * 0.55);
   const dir = x2 >= x1 ? 1 : -1;
   return `M ${x1} ${y1} C ${x1 + sway * dir} ${y1}, ${x2 - sway * dir} ${y2}, ${x2} ${y2}`;
 }
@@ -210,7 +209,10 @@ function clusterColumns(count: number): number {
   if (count <= 1) {
     return 1;
   }
-  return Math.min(4, count);
+  if (count <= 3) {
+    return count;
+  }
+  return 2;
 }
 
 function buildClusterLayout(cells: CellView[]): {
@@ -218,24 +220,30 @@ function buildClusterLayout(cells: CellView[]): {
   viewH: number;
 } {
   const sorted = [...cells].sort((a, b) => a.cell_id.localeCompare(b.cell_id));
-  const cols = clusterColumns(sorted.length);
-  const rows = Math.max(1, Math.ceil(sorted.length / cols));
-  const cardW = (CLUSTER_GRID_W - CLUSTER_GAP_X * (cols - 1)) / cols;
+  const count = sorted.length;
+  const cols = clusterColumns(count);
+  const rows = Math.max(1, Math.ceil(count / cols));
+  const available = VIEW_W - CLUSTER_PAD_X * 2;
+  const gapX = cols === 3 ? CLUSTER_GAP_X_3 : CLUSTER_GAP_X;
+  const cardW =
+    cols === 3 ? (available - gapX * 2) / 3 : CLUSTER_CARD_W_2;
   const items: ClusterCellLayout[] = sorted.map((cell, index) => {
     const row = Math.floor(index / cols);
     const col = index % cols;
-    const rowCount = Math.min(cols, sorted.length - row * cols);
-    const rowWidth = rowCount * cardW + Math.max(0, rowCount - 1) * CLUSTER_GAP_X;
+    const rowCount = Math.min(cols, count - row * cols);
+    const rowWidth = rowCount * cardW + Math.max(0, rowCount - 1) * gapX;
     const rowStart = (VIEW_W - rowWidth) / 2;
-    const x = rowStart + col * (cardW + CLUSTER_GAP_X);
-    const y = CLUSTER_TOP + row * (CLUSTER_CARD_H + CLUSTER_GAP_Y);
+    const x = rowStart + col * (cardW + gapX);
+    const y = CLUSTER_TOP + row * (CLUSTER_CARD_H + CLUSTER_ROW_GAP);
     return { cell, x, y, w: cardW, h: CLUSTER_CARD_H, cx: x + cardW / 2 };
   });
   const contentBottom =
-    CLUSTER_TOP + rows * CLUSTER_CARD_H + Math.max(0, rows - 1) * CLUSTER_GAP_Y;
+    CLUSTER_TOP +
+    rows * CLUSTER_CARD_H +
+    Math.max(0, rows - 1) * CLUSTER_ROW_GAP;
   return {
     items,
-    viewH: Math.max(CLUSTER_MIN_H, contentBottom + CLUSTER_BOTTOM),
+    viewH: Math.max(CLUSTER_MIN_H, contentBottom + CLUSTER_PAD_BOTTOM),
   };
 }
 
@@ -243,6 +251,7 @@ function ClusterTopology({
   status,
   selected,
   onSelect,
+  onHover,
   onOpenConnections,
   chain,
   cellMetrics,
@@ -250,6 +259,7 @@ function ClusterTopology({
   status: AdminStatusResponse;
   selected: Selection | null;
   onSelect: (selection: Selection) => void;
+  onHover: (selection: Selection | null) => void;
   onOpenConnections: (cellId: string) => void;
   chain: ChainState;
   cellMetrics?: Record<string, CellMetricView>;
@@ -262,40 +272,8 @@ function ClusterTopology({
       : status.cells.some((cell) => cell.healthy)
         ? "healthy"
         : "unhealthy";
-
-  const topRowItems = layout.items.filter((item) => item.y === CLUSTER_TOP);
-  const busXs = topRowItems.map((item) => item.cx);
-  const busStart = busXs.length > 0 ? Math.min(...busXs) : DIR_CX;
-  const busEnd = busXs.length > 0 ? Math.max(...busXs) : DIR_CX;
-
-  const linkAnchor = (item: ClusterCellLayout, index: number): {
-    path: string;
-    ax: number;
-    ay: number;
-  } => {
-    const isTopRow = item.y === CLUSTER_TOP;
-    if (isTopRow) {
-      const ay = item.y;
-      return {
-        path: `M ${item.cx} ${CONTROL_BUS_Y} L ${item.cx} ${ay}`,
-        ax: item.cx,
-        ay,
-      };
-    }
-    const col = index % clusterColumns(layout.items.length);
-    const cols = clusterColumns(layout.items.length);
-    const gutterRight = col < cols - 1;
-    const sideY = item.y + 18;
-    const gutterX = gutterRight
-      ? item.x + item.w + CLUSTER_GAP_X / 2
-      : Math.max(16, item.x - CLUSTER_GAP_X / 2);
-    const edgeX = gutterRight ? item.x + item.w : item.x;
-    return {
-      path: `M ${gutterX} ${CONTROL_BUS_Y} L ${gutterX} ${sideY} L ${edgeX} ${sideY}`,
-      ax: edgeX,
-      ay: sideY,
-    };
-  };
+  const directorColor = STATUS_COLORS[directorStatus];
+  const directorSelected = chain.directorSelected;
 
   return (
     <svg
@@ -305,109 +283,34 @@ function ClusterTopology({
       role="img"
       aria-label={t("topology.clusterSvgAria")}
     >
-      <defs>
-        <pattern id="topology-grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      {/* Soft curved control links: Director -> Cells */}
+      {layout.items.map((item) => {
+        const startY = DIR_Y + DIR_H;
+        const dy = item.y - startY;
+        const cp = dy * 0.55;
+        const path = `M ${DIR_CX} ${startY} C ${DIR_CX} ${startY + cp}, ${item.cx} ${item.y - cp}, ${item.cx} ${item.y}`;
+        const inChain = chain.cellIds.has(item.cell.cell_id);
+        return (
           <path
-            d="M 28 0 L 0 0 0 28"
-            fill="none"
-            stroke="#152033"
-            strokeWidth="0.7"
-            opacity="0.72"
-          />
-        </pattern>
-        <radialGradient id="topology-glow" cx="50%" cy="10%" r="78%">
-          <stop offset="0%" stopColor="#0ea5e9" stopOpacity="0.10" />
-          <stop offset="55%" stopColor="#0b1c30" stopOpacity="0.04" />
-          <stop offset="100%" stopColor="#090D14" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id="director-card" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#16263e" />
-          <stop offset="100%" stopColor="#0c1626" />
-        </linearGradient>
-        <linearGradient id="cell-card" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#122036" />
-          <stop offset="100%" stopColor="#0d1726" />
-        </linearGradient>
-      </defs>
-
-      <rect width={VIEW_W} height={layout.viewH} fill="url(#topology-grid)" rx="10" />
-      <rect width={VIEW_W} height={layout.viewH} fill="url(#topology-glow)" rx="10" />
-
-      {/* Control plane band */}
-      <rect
-        x="16"
-        y="4"
-        width={VIEW_W - 32}
-        height={CONTROL_BAND_H}
-        rx="12"
-        fill="#0a1626"
-        fillOpacity="0.56"
-        stroke="#213b57"
-        strokeWidth="0.9"
-        strokeDasharray="4 5"
-      />
-      <text x="30" y="24" className="topology-control-kicker">
-        {t("topology.controlPlaneKicker")}
-      </text>
-      <text x="30" y="40" className="topology-control-sub">
-        {t("topology.controlPlaneTag")}
-      </text>
-
-      {/* Control plane dashed bus: Director -> every Cell */}
-      {layout.items.length > 0 && (
-        <>
-          <path
-            d={`M ${DIR_CX} ${DIR_Y + DIR_H} L ${DIR_CX} ${CONTROL_BUS_Y}`}
+            key={`cluster-control-${item.cell.cell_id}`}
+            d={path}
             className={`topology-control-edge ${
-              chain.directorSelected || chain.cellIds.size > 0 ? "chain" : ""
-            }`}
+              directorSelected || inChain ? "chain" : ""
+            } ${chain.dimData && !inChain ? "dimmed" : ""}`}
           />
-          {busEnd > busStart && (
-            <path
-              d={`M ${busStart} ${CONTROL_BUS_Y} L ${busEnd} ${CONTROL_BUS_Y}`}
-              className={`topology-control-edge ${
-                chain.directorSelected || chain.cellIds.size > 0 ? "chain" : ""
-              } ${chain.dimData && !chain.directorSelected ? "dimmed" : ""}`}
-            />
-          )}
-          <circle
-            cx={DIR_CX}
-            cy={DIR_Y + DIR_H}
-            r="2.4"
-            fill={STATUS_COLORS[directorStatus]}
-          />
-          {layout.items.map((item, index) => {
-            const inChain = chain.cellIds.has(item.cell.cell_id);
-            const anchor = linkAnchor(item, index);
-            return (
-              <g key={`cluster-control-${item.cell.cell_id}`}>
-                <path
-                  d={anchor.path}
-                  className={`topology-control-edge ${inChain ? "chain" : ""} ${
-                    chain.dimData && !inChain ? "dimmed" : ""
-                  }`}
-                />
-                <circle
-                  cx={anchor.ax}
-                  cy={anchor.ay}
-                  r="2.2"
-                  fill={inChain ? "#7dd3fc" : "#6d8fb5"}
-                  opacity={chain.dimData && !inChain ? 0.25 : 0.9}
-                />
-              </g>
-            );
-          })}
-        </>
-      )}
+        );
+      })}
 
-      {/* Director node */}
+      {/* Compact, centered Director node */}
       <g
         role="button"
         tabIndex={0}
         aria-label={t("topology.directorNodeAria")}
         className={`topology-node director-node ${
-          chain.directorSelected ? "selected in-chain" : ""
-        }`}
+          directorSelected ? "selected in-chain" : ""
+        } ${chain.dimData && !directorSelected ? "dimmed" : ""}`}
+        onMouseEnter={() => onHover({ kind: "director", id: "director" })}
+        onMouseLeave={() => onHover(null)}
         onClick={() => onSelect({ kind: "director", id: "director" })}
         onKeyDown={(event) =>
           onKeySelect(event, () => onSelect({ kind: "director", id: "director" }))
@@ -418,57 +321,40 @@ function ClusterTopology({
           y={DIR_Y}
           width={DIR_W}
           height={DIR_H}
-          rx="12"
-          fill="url(#director-card)"
-          stroke="#2b3c57"
-          strokeWidth="1.2"
+          rx="10"
+          fill={directorSelected ? "#122238" : "#0f1a29"}
+          stroke={directorSelected ? "#5aa9d6" : "#26384f"}
+          strokeWidth={directorSelected ? 1.4 : 1}
           className="node-card"
         />
-        <rect
-          x={DIR_X + 12}
-          y={DIR_Y}
-          width={DIR_W - 24}
-          height="2.5"
-          rx="1.25"
-          fill="#38bdf8"
-          opacity="0.85"
-        />
         <circle
-          cx={DIR_X + 24}
-          cy={DIR_Y + 23}
-          r="7"
-          fill="#0b1220"
-          stroke={STATUS_COLORS[directorStatus]}
-          strokeWidth="2"
+          cx={DIR_X + 22}
+          cy={DIR_Y + 21}
+          r="3.2"
+          fill={directorColor}
         />
-        <circle
-          cx={DIR_X + 24}
-          cy={DIR_Y + 23}
-          r="2.4"
-          fill={STATUS_COLORS[directorStatus]}
-          className="status-core-pulse"
-        />
-        <text x={DIR_X + 40} y={DIR_Y + 21} className="svg-node-title">
+        <text x={DIR_X + 34} y={DIR_Y + 25} className="svg-node-title">
           DIRECTOR
         </text>
         <text
-          x={DIR_X + DIR_W - 14}
-          y={DIR_Y + 20}
+          x={DIR_X + DIR_W - 18}
+          y={DIR_Y + 24}
           textAnchor="end"
-          className="svg-node-micro"
+          className="svg-node-sub"
+          fill={directorColor}
         >
+          {t(directorStatus === "healthy" ? "common.healthy" : "common.unhealthy")}
+        </text>
+        <text x={DIR_X + 18} y={DIR_Y + 44} className="svg-node-sub">
           {t("topology.directorMeta", {
             version: status.version,
             routes: formatCount(status.routes.length),
             leases: formatCount(status.active_leases),
           })}
         </text>
-        <text x={DIR_X + 40} y={DIR_Y + 37} className="topology-director-sub">
-          {t("topology.directorControlSub")}
-        </text>
       </g>
 
-      {/* Cell matrix */}
+      {/* Airy horizontal Cell cards */}
       {layout.items.map((item) => {
         const { cell } = item;
         const statusKind = cellStatus(cell);
@@ -476,40 +362,23 @@ function ClusterTopology({
         const isSelected = selected?.kind === "cell" && selected.id === cell.cell_id;
         const inChain = chain.cellIds.has(cell.cell_id);
         const badgeText = t(CELL_BADGE_KEYS[statusKind]);
-        const badgeW = Math.max(66, estimateTextWidth(badgeText, 7) + 20);
-        const ratio = cell.capacity > 0 ? Math.min(1, cell.active_splices / cell.capacity) : 0;
-        const barX = item.x + 16;
-        const barW = item.w - 32;
-        const fillW = cell.active_splices > 0 ? Math.max(3, barW * ratio) : 0;
         const metric = cellMetrics?.[cell.cell_id];
-        const statGap = 6;
-        const statW = (item.w - 32 - statGap * 4) / 5;
-        const stats = [
-          {
-            label: t("topology.statSplicesTotal"),
-            value: metric ? formatCount(metric.splicesCreatedTotal) : "—",
-          },
-          {
-            label: t("topology.statControls"),
-            value: metric ? formatCount(metric.controls) : "—",
-          },
-          {
-            label: t("topology.statEndpoints"),
-            value: formatCount(cell.endpoints.length),
-          },
-          {
-            label: t("topology.statBytes"),
-            value: metric ? `${formatCompact(metric.bytesTotal)} B` : "—",
-          },
-          {
-            label: t("topology.statRate"),
-            value: metric ? formatBytesRate(metric.bytesRate) : "—",
-          },
-        ];
         const linkText = t("topology.openConnections");
-        const linkW = estimateTextWidth(linkText, 6.9) + 16;
-        const linkX = item.x + item.w - 14 - linkW;
-        const linkY = item.y + item.h - 19;
+        const linkFont = 7.8;
+        const linkW = estimateTextWidth(linkText, linkFont) + 8;
+        const linkX = item.x + item.w - 20 - linkW;
+        const sep = item.w >= 420 ? "  ·  " : " · ";
+        const summaryLine = [
+          `${t("metrics.splicesTotal")} ${
+            metric ? formatCount(metric.splicesCreatedTotal) : "—"
+          }`,
+          `${t("topology.statEndpoints")} ${formatCount(cell.endpoints.length)}`,
+          `${t("detail.colEpoch")} ${cell.epoch}`,
+        ].join(sep);
+        const rateLine = `${t("metrics.bytesRate")} ${
+          metric ? formatBytesRate(metric.bytesRate) : "—"
+        }`;
+
         return (
           <g
             key={`cluster-cell-${cell.cell_id}`}
@@ -519,6 +388,8 @@ function ClusterTopology({
             className={`topology-node cluster-cell-node status-${statusKind} ${
               isSelected ? "selected" : inChain ? "in-chain" : ""
             } ${chain.dimData && !inChain ? "dimmed" : ""}`}
+            onMouseEnter={() => onHover({ kind: "cell", id: cell.cell_id })}
+            onMouseLeave={() => onHover(null)}
             onClick={() => onSelect({ kind: "cell", id: cell.cell_id })}
             onKeyDown={(event) =>
               onKeySelect(event, () =>
@@ -531,138 +402,75 @@ function ClusterTopology({
               y={item.y}
               width={item.w}
               height={item.h}
-              rx="12"
-              fill="url(#cell-card)"
+              rx="10"
+              fill={
+                isSelected
+                  ? "#122338"
+                  : statusKind === "draining"
+                    ? "#171c22"
+                    : "#0f1a29"
+              }
               stroke={
                 isSelected
-                  ? "#38bdf8"
+                  ? "#5aa9d6"
                   : statusKind === "draining"
-                    ? "#b7791f"
+                    ? "#8d6b2f"
                     : statusKind === "unhealthy"
-                      ? color
-                      : "#24344d"
+                      ? "#8f4a55"
+                      : inChain
+                        ? "#3c6d8d"
+                        : "#24364c"
               }
-              strokeWidth={isSelected ? 1.8 : 1.1}
+              strokeWidth={isSelected ? 1.4 : 1}
               className="node-card"
             />
-            {statusKind === "draining" && (
-              <rect
-                x={item.x}
-                y={item.y}
-                width={item.w}
-                height={item.h}
-                rx="12"
-                fill="#f59e0b"
-                fillOpacity="0.07"
-                pointerEvents="none"
-              />
-            )}
-            <rect
-              x={item.x}
-              y={item.y}
-              width="3.5"
-              height={item.h}
-              rx="1.7"
-              fill={color}
-            />
-            <circle cx={item.x + 22} cy={item.y + 22} r="4.5" fill={color} />
-            {statusKind === "healthy" && (
-              <circle
-                cx={item.x + 22}
-                cy={item.y + 22}
-                r="8.5"
-                fill="none"
-                stroke={color}
-                strokeWidth="1"
-                className="node-pulse"
-              />
-            )}
-            <text x={item.x + 36} y={item.y + 24} className="svg-node-title">
+            <circle cx={item.x + 22} cy={item.y + 25} r="3.2" fill={color} />
+            <text x={item.x + 34} y={item.y + 29} className="svg-node-title">
               {cell.cell_id}
             </text>
             <g className={`cluster-status-badge ${statusKind}`}>
-              <rect
-                x={item.x + item.w - 14 - badgeW}
-                y={item.y + 10}
-                width={badgeW}
-                height="17"
-                rx="8.5"
-                fill={color}
-                fillOpacity="0.11"
-                stroke={color}
-                strokeOpacity="0.38"
-                strokeWidth="0.8"
-              />
-              <circle
-                cx={item.x + item.w - 14 - badgeW + 9}
-                cy={item.y + 18.5}
-                r="2.4"
-                fill={color}
-              />
               <text
-                x={item.x + item.w - 14 - badgeW / 2 + 4}
-                y={item.y + 21}
-                textAnchor="middle"
+                x={item.x + item.w - 20}
+                y={item.y + 28}
+                textAnchor="end"
                 className="cluster-status-text"
                 fill={color}
               >
                 {badgeText}
               </text>
             </g>
-            <text x={item.x + 36} y={item.y + 40} className="svg-node-sub">
-              {t("topology.cellEpochSub", {
-                epoch: cell.epoch,
-                blind: t("topology.blindRelay"),
-              })}
-            </text>
-            <text x={barX} y={item.y + 59} className="svg-node-micro">
+            <text
+              x={item.x + 20}
+              y={item.y + 61}
+              className="cluster-card-primary"
+            >
               {t("topology.splices", {
                 active: formatCount(cell.active_splices),
                 capacity: formatCount(cell.capacity),
               })}
             </text>
             <text
-              x={item.x + item.w - 16}
-              y={item.y + 59}
+              x={item.x + item.w - 20}
+              y={item.y + 61}
               textAnchor="end"
-              className="svg-node-micro"
+              className="cluster-card-secondary"
             >
-              {(ratio * 100).toFixed(1)}%
+              {rateLine}
             </text>
-            <rect
-              x={barX}
-              y={item.y + 65}
-              width={barW}
-              height="5"
-              rx="2.5"
-              fill="#1b2940"
-            />
-            <rect
-              x={barX}
-              y={item.y + 65}
-              width={fillW}
-              height="5"
-              rx="2.5"
-              fill={color}
-            />
-            {stats.map((stat, index) => {
-              const sx = barX + index * (statW + statGap);
-              return (
-                <g key={`cluster-stat-${cell.cell_id}-${index}`}>
-                  <text x={sx} y={item.y + 84} className="cluster-stat-label">
-                    {stat.label}
-                  </text>
-                  <text x={sx} y={item.y + 96} className="cluster-stat-value">
-                    {stat.value}
-                  </text>
-                </g>
-              );
-            })}
+            <text
+              x={item.x + 20}
+              y={item.y + 91}
+              className="cluster-card-meta"
+            >
+              {summaryLine}
+            </text>
             <g
               className="cluster-cell-link"
               role="button"
               tabIndex={-1}
               aria-label={t("topology.openConnectionsAria", { id: cell.cell_id })}
+              onMouseEnter={() => onHover({ kind: "cell", id: cell.cell_id })}
+              onMouseLeave={() => onHover(null)}
               onClick={(event) => {
                 event.stopPropagation();
                 onOpenConnections(cell.cell_id);
@@ -673,19 +481,17 @@ function ClusterTopology({
               }}
             >
               <rect
-                x={linkX}
-                y={linkY}
-                width={linkW}
-                height="14"
-                rx="7"
-                fill="#0b2135"
-                stroke="#235478"
-                strokeWidth="0.8"
+                x={linkX - 4}
+                y={item.y + 77}
+                width={linkW + 8}
+                height="20"
+                rx="4"
+                fill="transparent"
+                stroke="none"
               />
               <text
-                x={linkX + linkW / 2}
-                y={linkY + 9.6}
-                textAnchor="middle"
+                x={linkX}
+                y={item.y + 91}
                 className="cluster-cell-link-text"
               >
                 {linkText}
@@ -914,16 +720,16 @@ function ClientConnections({
   status,
   selected,
   onSelect,
+  onHover,
   chain,
   cellFilter,
-  cellMetrics,
 }: {
   status: AdminStatusResponse;
   selected: Selection | null;
   onSelect: (selection: Selection) => void;
+  onHover: (selection: Selection | null) => void;
   chain: ChainState;
   cellFilter: "all" | string;
-  cellMetrics?: Record<string, CellMetricView>;
 }) {
   const { t, locale } = useI18n();
   const now = status.server_time_unix_ms;
@@ -936,6 +742,15 @@ function ClientConnections({
     [status, visibleCells],
   );
 
+  const hubOffset = (index: number, total: number): number => {
+    if (total <= 1) {
+      return 0;
+    }
+    const max = FLOW_CELL_H / 2 - 22;
+    const step = Math.min(15, (max * 2) / (total - 1));
+    return clamp((index - (total - 1) / 2) * step, -max, max);
+  };
+
   return (
     <svg
       className="topology-svg clients-topology-svg"
@@ -945,107 +760,70 @@ function ClientConnections({
       aria-label={t("topology.clientsSvgAria")}
     >
       <defs>
-        <pattern id="topology-grid" width="28" height="28" patternUnits="userSpaceOnUse">
-          <path
-            d="M 28 0 L 0 0 0 28"
-            fill="none"
-            stroke="#152033"
-            strokeWidth="0.7"
-            opacity="0.72"
-          />
-        </pattern>
-        <radialGradient id="topology-glow" cx="50%" cy="10%" r="78%">
-          <stop offset="0%" stopColor="#0ea5e9" stopOpacity="0.10" />
-          <stop offset="55%" stopColor="#0b1c30" stopOpacity="0.04" />
-          <stop offset="100%" stopColor="#090D14" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id="client-card" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#101e32" />
-          <stop offset="100%" stopColor="#0b1524" />
-        </linearGradient>
-        <linearGradient id="hub-card" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#14263e" />
-          <stop offset="100%" stopColor="#0d1728" />
-        </linearGradient>
-        <linearGradient id="endpoint-card" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#101f34" />
-          <stop offset="100%" stopColor="#0c1625" />
-        </linearGradient>
         <marker
           id="topo-arrow-flow"
           viewBox="0 0 10 10"
           refX="8"
           refY="5"
-          markerWidth="5.5"
-          markerHeight="5.5"
+          markerWidth="4.6"
+          markerHeight="4.6"
           orient="auto"
           markerUnits="userSpaceOnUse"
         >
-          <path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8" />
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#5fa8c7" />
         </marker>
         <marker
           id="topo-arrow-chain"
           viewBox="0 0 10 10"
           refX="8"
           refY="5"
-          markerWidth="6"
-          markerHeight="6"
+          markerWidth="5"
+          markerHeight="5"
           orient="auto"
           markerUnits="userSpaceOnUse"
         >
-          <path d="M 0 0 L 10 5 L 0 10 z" fill="#e0f7ff" />
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#c9efff" />
         </marker>
         <marker
           id="topo-arrow-idle"
           viewBox="0 0 10 10"
           refX="8"
           refY="5"
-          markerWidth="5"
-          markerHeight="5"
+          markerWidth="4.2"
+          markerHeight="4.2"
           orient="auto"
           markerUnits="userSpaceOnUse"
         >
-          <path d="M 0 0 L 10 5 L 0 10 z" fill="#4d6580" />
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#3f536a" />
         </marker>
         <marker
           id="topo-arrow-stale"
           viewBox="0 0 10 10"
           refX="8"
           refY="5"
-          markerWidth="5"
-          markerHeight="5"
+          markerWidth="4.2"
+          markerHeight="4.2"
           orient="auto"
           markerUnits="userSpaceOnUse"
         >
-          <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6b80" />
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#4e5a68" />
         </marker>
       </defs>
 
-      <rect width={VIEW_W} height={viewH} fill="url(#topology-grid)" rx="10" />
-      <rect width={VIEW_W} height={viewH} fill="url(#topology-glow)" rx="10" />
-
-      {/* Top semantic caption */}
+      {/* Top semantic captions */}
       <text x={FLOW_LEFT_X} y={FLOW_TOP_TAG_Y} className="topology-control-kicker">
         {t("topology.zeroInboundTag")}
       </text>
       <text
-        x={VIEW_W - 20}
+        x={FLOW_RIGHT_X + FLOW_RIGHT_W}
         y={FLOW_TOP_TAG_Y}
         textAnchor="end"
         className="topology-column-tag"
       >
         {t("topology.dataPlaneTag")}
       </text>
-      <line
-        x1="20"
-        y1={FLOW_HEADER_DIVIDER_Y}
-        x2={VIEW_W - 20}
-        y2={FLOW_HEADER_DIVIDER_Y}
-        stroke="#182a40"
-        strokeWidth="0.9"
-      />
 
-      {/* Column headers */}
+      {/* Three balanced column headers */}
       <text x={FLOW_LEFT_X} y={FLOW_HEAD_Y} className="topology-column-label">
         {t("topology.clientsColLeft")}
       </text>
@@ -1094,7 +872,7 @@ function ClientConnections({
         ──▶
       </text>
       <text
-        x={(FLOW_CELL_X + FLOW_CELL_W + FLOW_RIGHT_X + FLOW_RIGHT_W) / 2}
+        x={(FLOW_CELL_X + FLOW_CELL_W + FLOW_RIGHT_X) / 2}
         y={FLOW_HEAD_Y + 1}
         textAnchor="middle"
         className="topology-column-arrow"
@@ -1102,14 +880,6 @@ function ClientConnections({
       >
         ◀──
       </text>
-      <line
-        x1="20"
-        y1={FLOW_DATA_DIVIDER_Y}
-        x2={VIEW_W - 20}
-        y2={FLOW_DATA_DIVIDER_Y}
-        stroke="#182a40"
-        strokeWidth="0.9"
-      />
 
       {/* Flow lines behind cards */}
       {blocks.map((block) => {
@@ -1117,23 +887,15 @@ function ClientConnections({
         const hubRight = FLOW_CELL_X + FLOW_CELL_W;
         const clientTotal = block.clientCards.length + block.overflowGroups.length;
         const endpointTotal = block.endpoints.length;
-        const hubOffset = (index: number, total: number, max: number) =>
-          total <= 1 ? 0 : clamp((index - (total - 1) / 2) * 6, -max, max);
         return (
           <g key={`client-flows-${block.cell.cell_id}`}>
             {block.clientCards.map((card, index) => {
               const inChain = chain.leaseIds.has(card.lease.lease_id);
-              const y2 =
-                block.centerY +
-                hubOffset(
-                  index + block.overflowGroups.length,
-                  clientTotal,
-                  FLOW_CELL_H / 2 - 14,
-                );
+              const y2 = block.centerY + hubOffset(index, clientTotal);
               const d = flowPath(
                 card.x + card.w,
                 card.y + card.h / 2,
-                hubLeft - 4,
+                hubLeft - 12,
                 y2,
               );
               return (
@@ -1169,9 +931,9 @@ function ClientConnections({
               const d = flowPath(
                 group.x + group.w,
                 group.y + group.h / 2,
-                hubLeft - 4,
+                hubLeft - 12,
                 block.centerY +
-                  hubOffset(index, clientTotal, FLOW_CELL_H / 2 - 14),
+                  hubOffset(block.clientCards.length + index, clientTotal),
               );
               return (
                 <g
@@ -1200,13 +962,11 @@ function ClientConnections({
             {block.endpoints.map((endpoint, index) => {
               const key = endpointKey(endpoint.cellId, endpoint.endpointId);
               const inChain = chain.endpointKeys.has(key);
-              const y2 =
-                block.centerY +
-                hubOffset(index, endpointTotal, FLOW_CELL_H / 2 - 16);
+              const y2 = block.centerY + hubOffset(index, endpointTotal);
               const d = flowPath(
                 endpoint.x,
                 endpoint.y + endpoint.h / 2,
-                hubRight + 4,
+                hubRight + 12,
                 y2,
               );
               if (endpoint.active) {
@@ -1258,7 +1018,6 @@ function ClientConnections({
         const isSelectedCell =
           selected?.kind === "cell" && selected.id === cell.cell_id;
         const inChainCell = chain.cellIds.has(cell.cell_id);
-        const ratio = cell.capacity > 0 ? Math.min(1, cell.active_splices / cell.capacity) : 0;
         const activeLeaseCount = (status.leases ?? []).filter(
           (lease) =>
             lease.cell_id === cell.cell_id &&
@@ -1267,9 +1026,10 @@ function ClientConnections({
         const totalCellLeases = (status.leases ?? []).filter(
           (lease) => lease.cell_id === cell.cell_id,
         ).length;
-        const metric = cellMetrics?.[cell.cell_id];
         const hubBadgeText = t(CELL_BADGE_KEYS[statusKind]);
-        const hubBadgeW = Math.max(54, estimateTextWidth(hubBadgeText, 5.8) + 13);
+        const hubSummary = `${t("detail.colEpoch")} ${cell.epoch} · ${t(
+          "topology.statEndpoints",
+        )} ${formatCount(cell.endpoints.length)}`;
         return (
           <g key={`client-block-${cell.cell_id}`}>
             {/* Dialer client cards */}
@@ -1302,6 +1062,8 @@ function ClientConnections({
                   } ${inChain ? "in-chain" : ""} ${
                     chain.dimData && !inChain ? "dimmed" : ""
                   }`}
+                  onMouseEnter={() => onHover({ kind: "lease", id: lease.lease_id })}
+                  onMouseLeave={() => onHover(null)}
                   onClick={() => onSelect({ kind: "lease", id: lease.lease_id })}
                   onKeyDown={(event) =>
                     onKeySelect(event, () =>
@@ -1314,72 +1076,57 @@ function ClientConnections({
                     y={card.y}
                     width={card.w}
                     height={card.h}
-                    rx="8"
-                    fill={isSelected ? "#102a44" : card.active ? "#0d1a2b" : "#0b111a"}
+                    rx="9"
+                    fill={
+                      isSelected
+                        ? "#12253a"
+                        : card.active
+                          ? "#0f1b2c"
+                          : "#0c141f"
+                    }
                     stroke={
                       isSelected
-                        ? "#38bdf8"
+                        ? "#5aa9d6"
                         : inChain
-                          ? "#2e7ba6"
+                          ? "#3c6d8d"
                           : card.active
-                            ? "#1f4463"
+                            ? "#284864"
                             : "#2a3546"
                     }
-                    strokeWidth={isSelected ? 1.7 : 1}
+                    strokeWidth={isSelected ? 1.4 : 1}
                     className="lease-card-bg"
                   />
-                  {card.active && (
-                    <rect
-                      x={card.x}
-                      y={card.y + 5}
-                      width="2.5"
-                      height={card.h - 10}
-                      rx="1.25"
-                      fill="#38bdf8"
-                    />
-                  )}
                   <circle
-                    cx={card.x + 13}
+                    cx={card.x + 20}
                     cy={card.y + card.h / 2}
-                    r="2.9"
-                    fill={card.active ? "#38bdf8" : "#5c6a7d"}
+                    r="3"
+                    fill={card.active ? "#4fa8d3" : "#566477"}
                   />
-                  {card.active && (
-                    <circle
-                      cx={card.x + 13}
-                      cy={card.y + card.h / 2}
-                      r="6.4"
-                      fill="none"
-                      stroke="#38bdf8"
-                      strokeWidth="0.9"
-                      className="node-pulse"
-                    />
-                  )}
                   <text
-                    x={card.x + 24}
-                    y={card.y + 11}
+                    x={card.x + 32}
+                    y={card.y + 16}
                     className={`topology-lease-subject ${card.active ? "" : "stale"}`}
                   >
                     {subject}
                   </text>
                   <text
-                    x={card.x + card.w - 12}
-                    y={card.y + 11}
+                    x={card.x + card.w - 18}
+                    y={card.y + 16}
                     textAnchor="end"
                     className={`topology-lease-ttl ${card.active ? "" : "stale"}`}
                   >
                     {t("topology.leaseTtl", { ttl })}
                   </text>
                   <text
-                    x={card.x + 24}
-                    y={card.y + 22.5}
+                    x={card.x + 32}
+                    y={card.y + 30.5}
                     className={`topology-lease-meta ${card.active ? "" : "stale"}`}
                   >
                     {meta}
                   </text>
                   <text
-                    x={card.x + card.w - 12}
-                    y={card.y + 22.5}
+                    x={card.x + card.w - 18}
+                    y={card.y + 30.5}
                     textAnchor="end"
                     className={`topology-lease-state ${card.active ? "active" : "stale"}`}
                   >
@@ -1410,6 +1157,10 @@ function ClientConnections({
                   className={`topology-overflow-capsule ${group.active ? "" : "stale"} ${
                     inChain ? "in-chain" : ""
                   } ${chain.dimData && !inChain ? "dimmed" : ""}`}
+                  onMouseEnter={() =>
+                    onHover({ kind: "endpoint", id: group.endpointId })
+                  }
+                  onMouseLeave={() => onHover(null)}
                   onClick={() =>
                     onSelect({ kind: "endpoint", id: group.endpointId })
                   }
@@ -1424,15 +1175,15 @@ function ClientConnections({
                     y={group.y}
                     width={group.w}
                     height={group.h}
-                    rx={group.h / 2}
-                    fill="#0b1728"
-                    stroke={inChain ? "#38bdf8" : group.active ? "#244b6a" : "#2a3546"}
-                    strokeWidth="0.9"
+                    rx="6"
+                    fill="#0d1725"
+                    stroke={inChain ? "#5aa9d6" : group.active ? "#284864" : "#2a3546"}
+                    strokeWidth="1"
                     className="topology-overflow-bg"
                   />
                   <text
                     x={group.x + group.w / 2}
-                    y={group.y + 10.2}
+                    y={group.y + 14.5}
                     textAnchor="middle"
                     className={`topology-overflow-text ${group.active ? "" : "stale"}`}
                   >
@@ -1450,6 +1201,8 @@ function ClientConnections({
               className={`topology-node client-hub-node status-${statusKind} ${
                 isSelectedCell ? "selected" : inChainCell ? "in-chain" : ""
               } ${chain.dimData && !inChainCell ? "dimmed" : ""}`}
+              onMouseEnter={() => onHover({ kind: "cell", id: cell.cell_id })}
+              onMouseLeave={() => onHover(null)}
               onClick={() => onSelect({ kind: "cell", id: cell.cell_id })}
               onKeyDown={(event) =>
                 onKeySelect(event, () =>
@@ -1462,81 +1215,46 @@ function ClientConnections({
                 y={block.cellTop}
                 width={FLOW_CELL_W}
                 height={FLOW_CELL_H}
-                rx="12"
-                fill="url(#hub-card)"
+                rx="10"
+                fill={
+                  isSelectedCell
+                    ? "#122338"
+                    : statusKind === "draining"
+                      ? "#171c22"
+                      : "#0f1a29"
+                }
                 stroke={
                   isSelectedCell
-                    ? "#38bdf8"
+                    ? "#5aa9d6"
                     : statusKind === "draining"
-                      ? "#b7791f"
+                      ? "#8d6b2f"
                       : statusKind === "unhealthy"
-                        ? color
-                        : "#24344d"
+                        ? "#8f4a55"
+                        : inChainCell
+                          ? "#3c6d8d"
+                          : "#24364c"
                 }
-                strokeWidth={isSelectedCell ? 1.8 : 1.1}
+                strokeWidth={isSelectedCell ? 1.4 : 1}
                 className="node-card"
-              />
-              {statusKind === "draining" && (
-                <rect
-                  x={FLOW_CELL_X}
-                  y={block.cellTop}
-                  width={FLOW_CELL_W}
-                  height={FLOW_CELL_H}
-                  rx="12"
-                  fill="#f59e0b"
-                  fillOpacity="0.07"
-                  pointerEvents="none"
-                />
-              )}
-              <rect
-                x={FLOW_CELL_X}
-                y={block.cellTop}
-                width="3.5"
-                height={FLOW_CELL_H}
-                rx="1.7"
-                fill={color}
               />
               <circle
                 cx={FLOW_CELL_X + 20}
-                cy={block.cellTop + 17}
-                r="4.3"
+                cy={block.cellTop + 21}
+                r="3.2"
                 fill={color}
               />
-              {statusKind === "healthy" && (
-                <circle
-                  cx={FLOW_CELL_X + 20}
-                  cy={block.cellTop + 17}
-                  r="8"
-                  fill="none"
-                  stroke={color}
-                  strokeWidth="0.9"
-                  className="node-pulse"
-                />
-              )}
               <text
                 x={FLOW_CELL_X + 32}
-                y={block.cellTop + 21}
+                y={block.cellTop + 25}
                 className="svg-node-title"
               >
                 {cell.cell_id}
               </text>
               <g className={`cluster-status-badge hub ${statusKind}`}>
-                <rect
-                  x={FLOW_CELL_X + FLOW_CELL_W - 12 - hubBadgeW}
-                  y={block.cellTop + 8}
-                  width={hubBadgeW}
-                  height="16"
-                  rx="8"
-                  fill={color}
-                  fillOpacity="0.11"
-                  stroke={color}
-                  strokeOpacity="0.38"
-                  strokeWidth="0.8"
-                />
                 <text
-                  x={FLOW_CELL_X + FLOW_CELL_W - 12 - hubBadgeW / 2}
-                  y={block.cellTop + 18.2}
-                  textAnchor="middle"
+                  x={FLOW_CELL_X + FLOW_CELL_W - 16}
+                  y={block.cellTop + 24}
+                  textAnchor="end"
                   className="cluster-status-text"
                   fill={color}
                 >
@@ -1544,19 +1262,9 @@ function ClientConnections({
                 </text>
               </g>
               <text
-                x={FLOW_CELL_X + 14}
-                y={block.cellTop + 35}
+                x={FLOW_CELL_X + 16}
+                y={block.cellTop + 48}
                 className="svg-node-sub"
-              >
-                {t("topology.hubEpochSub", {
-                  epoch: cell.epoch,
-                  blind: t("topology.blindRelay"),
-                })}
-              </text>
-              <text
-                x={FLOW_CELL_X + 14}
-                y={block.cellTop + 49}
-                className="svg-node-micro"
               >
                 {t("topology.splices", {
                   active: formatCount(cell.active_splices),
@@ -1564,36 +1272,16 @@ function ClientConnections({
                 })}
               </text>
               <text
-                x={FLOW_CELL_X + FLOW_CELL_W - 14}
-                y={block.cellTop + 49}
+                x={FLOW_CELL_X + FLOW_CELL_W - 16}
+                y={block.cellTop + 48}
                 textAnchor="end"
-                className="svg-node-micro"
+                className="svg-node-sub"
               >
-                {(ratio * 100).toFixed(1)}%
+                {(Math.min(1, cell.capacity > 0 ? cell.active_splices / cell.capacity : 0) * 100).toFixed(1)}%
               </text>
-              <rect
-                x={FLOW_CELL_X + 14}
-                y={block.cellTop + 53}
-                width={FLOW_CELL_W - 28}
-                height="4"
-                rx="2"
-                fill="#1b2940"
-              />
-              <rect
-                x={FLOW_CELL_X + 14}
-                y={block.cellTop + 53}
-                width={
-                  cell.active_splices > 0
-                    ? Math.max(3, (FLOW_CELL_W - 28) * ratio)
-                    : 0
-                }
-                height="4"
-                rx="2"
-                fill={color}
-              />
               <text
-                x={FLOW_CELL_X + 14}
-                y={block.cellTop + 68}
+                x={FLOW_CELL_X + 16}
+                y={block.cellTop + 70}
                 className="svg-node-micro"
               >
                 {t("topology.hubLeaseSummary", {
@@ -1602,15 +1290,12 @@ function ClientConnections({
                 })}
               </text>
               <text
-                x={FLOW_CELL_X + FLOW_CELL_W - 14}
-                y={block.cellTop + 68}
+                x={FLOW_CELL_X + FLOW_CELL_W - 16}
+                y={block.cellTop + 70}
                 textAnchor="end"
                 className="svg-node-micro"
               >
-                {t("topology.hubControlSummary", {
-                  controls: metric ? formatCount(metric.controls) : "—",
-                  endpoints: formatCount(cell.endpoints.length),
-                })}
+                {hubSummary}
               </text>
             </g>
 
@@ -1642,6 +1327,10 @@ function ClientConnections({
                   } ${isSelected ? "selected" : ""} ${inChain ? "in-chain" : ""} ${
                     chain.dimData && !inChain ? "dimmed" : ""
                   }`}
+                  onMouseEnter={() =>
+                    onHover({ kind: "endpoint", id: endpoint.endpointId })
+                  }
+                  onMouseLeave={() => onHover(null)}
                   onClick={() =>
                     onSelect({ kind: "endpoint", id: endpoint.endpointId })
                   }
@@ -1656,64 +1345,45 @@ function ClientConnections({
                     y={endpoint.y}
                     width={endpoint.w}
                     height={endpoint.h}
-                    rx="8"
+                    rx="9"
                     fill={
-                      endpoint.active
-                        ? "#0f1c2f"
-                        : endpoint.stale
-                          ? "#0b111a"
-                          : "#0c1522"
+                      isSelected
+                        ? "#122338"
+                        : endpoint.active
+                          ? "#0f1b2b"
+                          : endpoint.stale
+                            ? "#0c141f"
+                            : "#0d1622"
                     }
                     stroke={
                       isSelected
-                        ? "#38bdf8"
+                        ? "#5aa9d6"
                         : inChain
-                          ? "#2e7ba6"
+                          ? "#3c6d8d"
                           : endpoint.active
-                            ? "#2b5478"
+                            ? "#284864"
                             : endpoint.stale
                               ? "#2a3546"
-                              : "#203047"
+                              : "#223247"
                     }
-                    strokeWidth={isSelected ? 1.7 : 1}
+                    strokeWidth={isSelected ? 1.4 : 1}
                     className="node-card"
                   />
-                  {endpoint.active && (
-                    <rect
-                      x={endpoint.x}
-                      y={endpoint.y + 5}
-                      width="2.5"
-                      height={endpoint.h - 10}
-                      rx="1.25"
-                      fill="#38bdf8"
-                    />
-                  )}
                   <circle
-                    cx={endpoint.x + 17}
-                    cy={endpoint.y + endpoint.h / 2}
-                    r="3.8"
+                    cx={endpoint.x + 20}
+                    cy={endpoint.y + 17}
+                    r="3"
                     fill={
                       endpoint.active
-                        ? "#38bdf8"
+                        ? "#4fa8d3"
                         : endpoint.stale
-                          ? "#5c6a7d"
-                          : "#475569"
+                          ? "#566477"
+                          : "#42566e"
                     }
                   />
-                  {endpoint.active && (
-                    <circle
-                      cx={endpoint.x + 17}
-                      cy={endpoint.y + endpoint.h / 2}
-                      r="7.2"
-                      fill="none"
-                      stroke="#38bdf8"
-                      strokeWidth="0.9"
-                      className="node-pulse"
-                    />
-                  )}
                   <text
-                    x={endpoint.x + 29}
-                    y={endpoint.y + 11.5}
+                    x={endpoint.x + 32}
+                    y={endpoint.y + 14}
                     className={`svg-node-title small ${
                       endpoint.active ? "" : "muted"
                     }`}
@@ -1721,8 +1391,8 @@ function ClientConnections({
                     {endpoint.endpointId}
                   </text>
                   <text
-                    x={endpoint.x + endpoint.w - 12}
-                    y={endpoint.y + 11.5}
+                    x={endpoint.x + endpoint.w - 18}
+                    y={endpoint.y + 14}
                     textAnchor="end"
                     className={`topology-endpoint-state ${
                       endpoint.active ? "active" : endpoint.stale ? "stale" : ""
@@ -1731,8 +1401,8 @@ function ClientConnections({
                     {stateLabel}
                   </text>
                   <text
-                    x={endpoint.x + 29}
-                    y={endpoint.y + 22}
+                    x={endpoint.x + 32}
+                    y={endpoint.y + 27}
                     className="svg-node-sub"
                   >
                     {endpoint.hasRoute
@@ -1764,7 +1434,11 @@ export function Topology({
   const { t } = useI18n();
   const [view, setView] = useState<TopologyView>("cluster");
   const [cellFilter, setCellFilter] = useState<"all" | string>("all");
-  const chain = useMemo(() => buildChain(status, selected), [status, selected]);
+  const [hover, setHover] = useState<Selection | null>(null);
+  const chain = useMemo(
+    () => buildChain(status, hover ?? selected),
+    [status, hover, selected],
+  );
   const sortedCells = useMemo(
     () => [...status.cells].sort((a, b) => a.cell_id.localeCompare(b.cell_id)),
     [status.cells],
@@ -1775,6 +1449,7 @@ export function Topology({
       : "all";
 
   function openConnections(cellId: string): void {
+    setHover(null);
     setCellFilter(cellId);
     setView("clients");
   }
@@ -1795,7 +1470,10 @@ export function Topology({
             role="tab"
             aria-selected={view === "cluster"}
             className={`topology-view-tab ${view === "cluster" ? "active" : ""}`}
-            onClick={() => setView("cluster")}
+            onClick={() => {
+              setHover(null);
+              setView("cluster");
+            }}
           >
             {t("topology.viewCluster")}
           </button>
@@ -1804,7 +1482,10 @@ export function Topology({
             role="tab"
             aria-selected={view === "clients"}
             className={`topology-view-tab ${view === "clients" ? "active" : ""}`}
-            onClick={() => setView("clients")}
+            onClick={() => {
+              setHover(null);
+              setView("clients");
+            }}
           >
             {t("topology.viewClients")}
           </button>
@@ -1858,6 +1539,7 @@ export function Topology({
             status={status}
             selected={selected}
             onSelect={onSelect}
+            onHover={setHover}
             onOpenConnections={openConnections}
             chain={chain}
             cellMetrics={cellMetrics}
@@ -1884,9 +1566,9 @@ export function Topology({
             status={status}
             selected={selected}
             onSelect={onSelect}
+            onHover={setHover}
             chain={chain}
             cellFilter={effectiveFilter}
-            cellMetrics={cellMetrics}
           />
           <div className="topology-legend">
             <span>
