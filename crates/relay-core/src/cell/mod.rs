@@ -133,6 +133,20 @@ struct SpliceEntry {
     phase: SplicePhase,
 }
 
+impl SpliceEntry {
+    /// Sets why the splice is ending. The first cause wins: a seat closing at
+    /// the drain deadline must not turn its drained splice into a host loss.
+    fn cancel(&self, reason: SpliceCancel) -> bool {
+        self.cancel.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(reason);
+            true
+        })
+    }
+}
+
 /// One drain or undrain decision of the Director.
 ///
 /// Decisions reach a Cell on two paths, a push and the answer to each
@@ -496,7 +510,7 @@ impl CellState {
         for splice in inner.splices.values() {
             let matches = endpoint_id.is_some_and(|endpoint| splice.endpoint_id == endpoint)
                 || lease_id.is_some_and(|lease| splice.lease_id == lease);
-            if matches && splice.cancel.send_replace(Some(reason)).is_none() {
+            if matches && splice.cancel(reason) {
                 kicked += 1;
             }
         }
@@ -568,11 +582,7 @@ impl CellState {
         }
         let mut closed = 0_u64;
         for splice in inner.splices.values() {
-            if splice
-                .cancel
-                .send_replace(Some(SpliceCancel::Drained))
-                .is_none()
-            {
+            if splice.cancel(SpliceCancel::Drained) {
                 closed += 1;
             }
         }
