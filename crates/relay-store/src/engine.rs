@@ -19,6 +19,8 @@ use crate::{RelayStore, StoreError, StoreFuture};
 
 /// How often the store starts a placement again after the runner gave up on it.
 const STORE_RESTARTS: usize = 3;
+/// How often a placement chooses again after the Cell it chose filled up first.
+const PLACEMENT_RECHOICES: usize = 8;
 
 /// Runs one primitive inside a transaction attempt.
 macro_rules! q {
@@ -371,29 +373,40 @@ fn keeps_placement(row: &PlacementRow, input: &AssignInput) -> Option<Placement>
     })
 }
 
-async fn assign_tx<D: Dialect>(
-    d: &D,
-    tx: &mut Tx<'_, D>,
-    input: &AssignInput,
-) -> Sql<AssignOutcome> {
+/// How one placement attempt ended.
+// WHY: one value exists per placement attempt; boxing the outcome would add an allocation to save a move.
+#[allow(clippy::large_enum_variant)]
+enum Placing {
+    Done(AssignOutcome),
+    /// Another placement filled the chosen Cell first; nothing was written.
+    CellFilled,
+}
+
+async fn assign_tx<D: Dialect>(d: &D, tx: &mut Tx<'_, D>, input: &AssignInput) -> Sql<Placing> {
     let endpoint = std::slice::from_ref(&input.endpoint_id);
     let epochs = q!(tx, d.lock_endpoints(endpoint))?;
     let current = q!(tx, d.placement(&input.endpoint_id))?;
     if let Some(placement) = current.as_ref().and_then(|row| keeps_placement(row, input)) {
         let lease = ticket_lease(input, &placement.cell_id, placement.epoch);
         q!(tx, d.insert_lease(&lease))?;
-        return Ok(AssignOutcome::Assigned {
+        return Ok(Placing::Done(AssignOutcome::Assigned {
             placement,
             lease,
             moved: false,
-        });
+        }));
     }
     let candidates = q!(tx, d.candidates(input.healthy_after_ms))?;
     let from = current.as_ref().map(|row| row.cell_id.as_str());
     let chosen = match choose_cell(&input.endpoint_id, &candidates, from) {
         Ok(chosen) => chosen,
-        Err(unplaced) => return Ok(unplaced.into()),
+        Err(unplaced) => return Ok(Placing::Done(unplaced.into())),
     };
+    // Placements of other endpoints hold other endpoint mutexes, so the count
+    // this Cell was chosen on may be stale. Under the Cell's own lock, counting
+    // its hosts and writing the route below are one step.
+    if q!(tx, d.lock_host_slots(&chosen.cell_id))? >= chosen.max_hosts {
+        return Ok(Placing::CellFilled);
+    }
     let high_water = epochs.first().map_or(0, |(_, epoch)| *epoch);
     let epoch = high_water
         .max(current.as_ref().map_or(0, |row| row.epoch))
@@ -414,7 +427,7 @@ async fn assign_tx<D: Dialect>(
     }
     let lease = ticket_lease(input, &chosen.cell_id, epoch);
     q!(tx, d.insert_lease(&lease))?;
-    Ok(AssignOutcome::Assigned {
+    Ok(Placing::Done(AssignOutcome::Assigned {
         placement: Placement {
             endpoint_id: input.endpoint_id.clone(),
             cell_id: chosen.cell_id.clone(),
@@ -423,7 +436,7 @@ async fn assign_tx<D: Dialect>(
         },
         lease,
         moved: true,
-    })
+    }))
 }
 
 async fn admission_cells<D: Dialect>(
@@ -748,20 +761,29 @@ impl<D: Dialect> RelayStore for Engine<D> {
                     moved: false,
                 });
             }
-            // The runner gives up after a few aborts; placing a host is worth starting over.
-            let placing = || async { transact!(self, |d, tx| assign_tx(d, tx, input).await).await };
-            let restarts = ConstantBuilder::default()
-                .with_delay(self.policy.max_backoff)
-                .with_max_times(STORE_RESTARTS);
-            Ok(placing
-                .retry(restarts)
-                .when(|error| {
-                    matches!(
-                        error.class,
-                        FailureClass::Retryable | FailureClass::StalePlan
-                    )
-                })
-                .await?)
+            for _ in 0..=PLACEMENT_RECHOICES {
+                // The runner gives up after a few aborts; placing a host is worth starting over.
+                let placing =
+                    || async { transact!(self, |d, tx| assign_tx(d, tx, input).await).await };
+                let restarts = ConstantBuilder::default()
+                    .with_delay(self.policy.max_backoff)
+                    .with_max_times(STORE_RESTARTS);
+                let attempt = placing
+                    .retry(restarts)
+                    .when(|error| {
+                        matches!(
+                            error.class,
+                            FailureClass::Retryable | FailureClass::StalePlan
+                        )
+                    })
+                    .await?;
+                match attempt {
+                    Placing::Done(outcome) => return Ok(outcome),
+                    Placing::CellFilled => {}
+                }
+            }
+            // Every Cell this host chose filled up under it: as good as full for now.
+            Ok(AssignOutcome::CapacityExhausted)
         })
     }
 

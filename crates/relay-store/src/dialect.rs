@@ -182,6 +182,13 @@ pub(crate) trait Dialect: TxBackend + 'static {
         c: &mut Self::Conn,
         healthy_after_ms: u64,
     ) -> impl Future<Output = Sql<Vec<Candidate>>> + Send;
+    /// Per-Cell placement mutex, held until the transaction ends. Returns how
+    /// many hosts are placed on the Cell once the lock is held.
+    fn lock_host_slots(
+        &self,
+        c: &mut Self::Conn,
+        cell_id: &str,
+    ) -> impl Future<Output = Sql<u32>> + Send;
 
     // Leases and revocations.
     fn insert_lease(

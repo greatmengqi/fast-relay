@@ -318,20 +318,35 @@ impl_dialect! {
             })
         }
 
+        fn lock_host_slots(&self, c: &mut Self::Conn, cell_id: &str) -> impl Future<Output = Sql<u32>> + Send {
+            timed(self.limit(), async move {
+                // The transaction already holds SQLite's single write lock.
+                let row = sqlx::query("SELECT count(*) AS assigned_routes FROM routes WHERE cell_id = $1")
+                    .bind(cell_id)
+                    .fetch_one(&mut **c)
+                    .await?;
+                small(&row, "assigned_routes")
+            })
+        }
+
         fn revoked_among(&self, c: &mut Self::Conn, active: &[ActiveLease]) -> impl Future<Output = Sql<Vec<String>>> + Send {
             timed(self.limit(), async move {
                 let rows: Vec<serde_json::Value> = active
                     .iter()
                     .map(|lease| serde_json::json!([lease.lease_id, lease.endpoint_id, db(lease.issued_at_unix_ms)]))
                     .collect();
+                // Same rule as PostgreSQL: the lease row decides while it exists.
                 sqlx::query(
                     "SELECT a.lease_id FROM (
                         SELECT json_extract(value, '$[0]') AS lease_id, json_extract(value, '$[1]') AS endpoint_id,
                                json_extract(value, '$[2]') AS issued_at_ms
                         FROM json_each($1)) a
-                     WHERE EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id = a.lease_id)
+                     LEFT JOIN leases l ON l.lease_id = a.lease_id AND l.endpoint_id = a.endpoint_id
+                     WHERE l.revoked_at_ms IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id = a.lease_id)
                         OR EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id IS NULL
-                                   AND r.endpoint_id = a.endpoint_id AND r.revoked_at_ms >= a.issued_at_ms)
+                                   AND r.endpoint_id = a.endpoint_id AND r.revoked_at_ms >= a.issued_at_ms
+                                   AND (l.lease_id IS NULL OR l.expires_at_ms <= r.revoked_at_ms))
                      ORDER BY a.lease_id",
                 )
                 .bind(serde_json::Value::from(rows).to_string())
@@ -365,14 +380,25 @@ impl_dialect! {
                     .bind(dead_before)
                     .execute(&mut **c)
                     .await?;
-                let leases = sqlx::query("DELETE FROM leases WHERE expires_at_ms < $1")
-                    .bind(db(now.saturating_sub(EXPIRED_LEASE_GRACE_MS)))
-                    .execute(&mut **c)
-                    .await?;
+                let retained_after = db(now.saturating_sub(policy.revocation_retention_ms));
+                // Revocations first: the lease rows kept for them can then go in the same pass.
                 let revocations = sqlx::query("DELETE FROM revocations WHERE revoked_at_ms < $1")
-                    .bind(db(now.saturating_sub(policy.revocation_retention_ms)))
+                    .bind(retained_after)
                     .execute(&mut **c)
                     .await?;
+                // Same rule as PostgreSQL: a row stays while a retained revocation could be mistaken about it.
+                let leases = sqlx::query(
+                    "DELETE FROM leases
+                     WHERE expires_at_ms < $1
+                       AND CASE WHEN revoked_at_ms IS NOT NULL THEN revoked_at_ms < $2
+                                ELSE NOT EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id IS NULL
+                                     AND r.endpoint_id = leases.endpoint_id AND r.revoked_at_ms >= leases.issued_at_ms)
+                           END",
+                )
+                .bind(db(now.saturating_sub(EXPIRED_LEASE_GRACE_MS)))
+                .bind(retained_after)
+                .execute(&mut **c)
+                .await?;
                 let tokens = sqlx::query("DELETE FROM revoked_tokens WHERE expires_at_ms < $1")
                     .bind(db(now))
                     .execute(&mut **c)

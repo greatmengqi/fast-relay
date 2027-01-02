@@ -119,7 +119,8 @@ dead_cell_retention_ms = 600000
 # How long revocations are kept for reconciliation.
 revocation_retention_ms = 604800000
 
-# Longest a cached key set is trusted while the Director cannot be reached.
+# Longest a cached key set is trusted while the Director cannot be reached. At least
+# `jwks_refresh_interval_ms` plus `jwks_request_timeout_ms`.
 jwks_max_stale_ms = 1800000
 
 # Pause between key fetches after one failed, once keys are cached.

@@ -214,7 +214,8 @@ pub struct MaintenancePolicy {
     pub healthy_after_ms: u64,
     /// How long an unhealthy Cell keeps its seats and routes.
     pub dead_cell_retention_ms: u64,
-    /// How long revoked leases and revocation records are kept.
+    /// How long revocation records are kept, and with them the lease rows a
+    /// retained revocation is judged against.
     pub revocation_retention_ms: u64,
 }
 
@@ -223,7 +224,7 @@ pub struct MaintenancePolicy {
 pub struct MaintenanceReport {
     /// `false` when another Director was already running maintenance.
     pub ran: bool,
-    /// Expired or long-revoked leases removed.
+    /// Leases removed: expired and no longer needed to judge a retained revocation.
     pub leases: u64,
     /// Revocation records removed.
     pub revocations: u64,

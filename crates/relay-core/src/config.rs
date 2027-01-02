@@ -363,7 +363,8 @@ config_schema! {
         dead_cell_retention_ms: u64 = 600_000;
         /// How long revocations are kept for reconciliation.
         revocation_retention_ms: u64 = 604_800_000;
-        /// Longest a cached key set is trusted while the Director cannot be reached.
+        /// Longest a cached key set is trusted while the Director cannot be reached. At least
+        /// `jwks_refresh_interval_ms` plus `jwks_request_timeout_ms`.
         jwks_max_stale_ms: u64 = 1_800_000;
         /// Pause between key fetches after one failed, once keys are cached.
         jwks_retry_cooldown_ms: u64 = 30_000;
@@ -675,7 +676,16 @@ impl ServerConfig {
                 60_000,
                 365 * DAY_MS,
             ),
-            ("jwks_max_stale_ms", self.jwks_max_stale_ms, 100, DAY_MS),
+            (
+                "jwks_max_stale_ms",
+                self.jwks_max_stale_ms,
+                // An answered refresh must land before the set it replaces stops being
+                // trusted, or a Cell with a healthy Director reports itself not ready.
+                self.jwks_refresh_interval_ms
+                    .saturating_add(self.jwks_request_timeout_ms)
+                    .max(100),
+                DAY_MS,
+            ),
             (
                 "jwks_retry_cooldown_ms",
                 self.jwks_retry_cooldown_ms,

@@ -35,6 +35,8 @@ use crate::{PoolSettings, StoreError};
 
 /// Advisory lock key that lets one Director at a time run maintenance.
 const MAINTENANCE_LOCK_KEY: i64 = 0x6661_7374_7265_6c02;
+/// Class of the two-key advisory locks that serialize placements onto one Cell.
+const HOST_SLOTS_LOCK_CLASS: i32 = 0x6672_0001;
 /// How much longer than the server-side statement timeout the client waits for a reply.
 const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(2);
 
@@ -349,14 +351,38 @@ impl_dialect! {
             })
         }
 
+        fn lock_host_slots(&self, c: &mut Self::Conn, cell_id: &str) -> impl Future<Output = Sql<u32>> + Send {
+            timed(self.limit(), async move {
+                // An advisory lock, not the Cell's row: heartbeats hold that row and then
+                // wait for endpoint mutexes, which a placement already holds.
+                sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+                    .bind(HOST_SLOTS_LOCK_CLASS)
+                    .bind(cell_id)
+                    .execute(&mut **c)
+                    .await?;
+                // A statement of its own, so it sees what the previous holder committed.
+                let row = sqlx::query("SELECT count(*) AS assigned_routes FROM routes WHERE cell_id = $1")
+                    .bind(cell_id)
+                    .fetch_one(&mut **c)
+                    .await?;
+                small(&row, "assigned_routes")
+            })
+        }
+
         fn revoked_among(&self, c: &mut Self::Conn, active: &[ActiveLease]) -> impl Future<Output = Sql<Vec<String>>> + Send {
             timed(self.limit(), async move {
+                // While a lease row exists it says whether the lease was revoked. Issue and
+                // revocation times come from different clocks and only decide for a row that
+                // is gone, or that had already expired when its endpoint was revoked.
                 sqlx::query(
                     "SELECT a.lease_id
                      FROM unnest($1::text[], $2::text[], $3::bigint[]) AS a(lease_id, endpoint_id, issued_at_ms)
-                     WHERE EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id = a.lease_id)
+                     LEFT JOIN leases l ON l.lease_id = a.lease_id AND l.endpoint_id = a.endpoint_id
+                     WHERE l.revoked_at_ms IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id = a.lease_id)
                         OR EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id IS NULL
-                                   AND r.endpoint_id = a.endpoint_id AND r.revoked_at_ms >= a.issued_at_ms)
+                                   AND r.endpoint_id = a.endpoint_id AND r.revoked_at_ms >= a.issued_at_ms
+                                   AND (l.lease_id IS NULL OR l.expires_at_ms <= r.revoked_at_ms))
                      ORDER BY a.lease_id",
                 )
                 .bind(active.iter().map(|lease| lease.lease_id.as_str()).collect::<Vec<_>>())
@@ -425,18 +451,30 @@ impl_dialect! {
                 .bind(&dead)
                 .execute(&mut **c)
                 .await?;
-                let leases = sqlx::query(
-                    "DELETE FROM leases WHERE lease_id IN (
-                        SELECT lease_id FROM leases WHERE expires_at_ms < $1
-                        ORDER BY lease_id FOR UPDATE SKIP LOCKED)",
-                )
-                .bind(db(now.saturating_sub(EXPIRED_LEASE_GRACE_MS)))
-                .execute(&mut **c)
-                .await?;
+                let retained_after = db(now.saturating_sub(policy.revocation_retention_ms));
+                // Revocations first: the lease rows kept for them can then go in the same pass.
                 let revocations = sqlx::query("DELETE FROM revocations WHERE revoked_at_ms < $1")
-                    .bind(db(now.saturating_sub(policy.revocation_retention_ms)))
+                    .bind(retained_after)
                     .execute(&mut **c)
                     .await?;
+                // Reconciliation reads a lease row before it trusts timestamps, so a row
+                // outlives its lease for as long as a retained revocation could be mistaken
+                // about it: a revoked row with its revocation, an unrevoked one while an
+                // endpoint revocation is stamped at or after its issue time.
+                let leases = sqlx::query(
+                    "DELETE FROM leases WHERE lease_id IN (
+                        SELECT l.lease_id FROM leases l
+                        WHERE l.expires_at_ms < $1
+                          AND CASE WHEN l.revoked_at_ms IS NOT NULL THEN l.revoked_at_ms < $2
+                                   ELSE NOT EXISTS (SELECT 1 FROM revocations r WHERE r.lease_id IS NULL
+                                        AND r.endpoint_id = l.endpoint_id AND r.revoked_at_ms >= l.issued_at_ms)
+                              END
+                        ORDER BY l.lease_id FOR UPDATE OF l SKIP LOCKED)",
+                )
+                .bind(db(now.saturating_sub(EXPIRED_LEASE_GRACE_MS)))
+                .bind(retained_after)
+                .execute(&mut **c)
+                .await?;
                 let tokens = sqlx::query("DELETE FROM revoked_tokens WHERE expires_at_ms < $1")
                     .bind(db(now))
                     .execute(&mut **c)

@@ -3,25 +3,26 @@ English | [简体中文](./README.zh-CN.md)
 # TLA+ specifications of the high-availability protocols
 
 Five executable TLA+ models of the control-plane protocols that keep fast-relay
-correct when several stateless Directors share one authoritative Store and Cells
-fail, drain and restart. TLC checks each model exhaustively inside a bounded
-configuration. It also checks 23 mutants: the same model with one protocol rule
-removed, which TLC must reject with a counterexample.
-
-The models specify the protocol, not a particular commit of the Rust code.
+correct when several stateless Directors share one Store and Cells fail, drain
+and restart. Each model follows the Rust code: its header names the functions
+it was written from, its variables are the rows and fields those functions
+read and write, and every protocol rule it depends on is a switch that can be
+turned off. TLC checks each model exhaustively inside a bounded configuration,
+and checks 28 mutants: the same model with one rule off, which TLC must reject
+with a counterexample.
 
 | Model | Protocol | Distinct states | Mutants caught |
 |---|---|---:|---:|
-| [`RouteEpochFencing`](./RouteEpochFencing.tla) | placement epochs and `409 epoch_stale` fencing | 58,304 | 4 |
-| [`CellEvacuation`](./CellEvacuation.tla) | drain, migration, rollback or supersession, deadline, undrain | 204,420 | 6 |
-| [`RevokeConvergence`](./RevokeConvergence.tla) | revocation push, heartbeat reconciliation, retention | 62,615 | 4 |
-| [`AdmissionSelectorCAS`](./AdmissionSelectorCAS.tla) | compare-and-set on the Cell admission selector | 71,777 | 4 |
-| [`JwksKeyRotation`](./JwksKeyRotation.tla) | key rotation and the Cell-side JWKS follower | 65,780 | 5 |
+| [`RouteEpochFencing`](./RouteEpochFencing.tla) | placement, route epochs, seat fencing, lease judging | 68,736 | 4 |
+| [`CellEvacuation`](./CellEvacuation.tla) | drain generations, migration, capacity, deadline, undrain | 74,942 | 6 |
+| [`RevokeConvergence`](./RevokeConvergence.tla) | revocation push, heartbeat reconciliation, retention | 171,249 | 7 |
+| [`AdmissionSelectorCAS`](./AdmissionSelectorCAS.tla) | compare-and-set on the Cell admission selector | 52,494 | 5 |
+| [`JwksKeyRotation`](./JwksKeyRotation.tla) | key rotation and the Cell-side key follower | 31,390 | 6 |
 
 ## Running
 
 ```sh
-bash scripts/run-tla-check.sh                  # 5 models and 23 mutants
+bash scripts/run-tla-check.sh                  # 5 models and 28 mutants
 bash scripts/run-tla-check.sh CellEvacuation   # one model and its mutants
 ```
 
@@ -37,7 +38,7 @@ minute on a laptop.
 | `TLA_WORKERS` | TLC worker threads for the passing models; defaults to `auto` |
 | `TLA_LOG_DIR` | keep the full TLC output of every run there |
 
-The run ends with `TLA+ check: PASS (28 runs)`, or with `FAIL` and the tail of
+The run ends with `TLA+ check: PASS (33 runs)`, or with `FAIL` and the tail of
 the TLC output of each failed run. `.github/workflows/tla.yml` runs the same
 script on Temurin JDK 17 whenever `spec/tla/`, the script or the workflow
 changes.
@@ -48,32 +49,70 @@ Every protocol rule a model depends on is a boolean constant.
 
 - `<Model>.cfg` sets every rule to `TRUE`. TLC must find no invariant
   violation, no property violation and no deadlock.
-- `<Model>_Buggy_<Rule>.cfg` sets exactly one rule to `FALSE` and names, on
-  its `\* EXPECT:` line, the property TLC must report as violated. The script
+- `<Model>_Buggy_<Rule>.cfg` changes exactly one constant and names, on its
+  `\* EXPECT:` line, the property TLC must report as violated. The script
   fails unless TLC reports that property with a counterexample trace. A mutant
   is checked on one worker, so a safety counterexample is the shortest one and
   the same on every run; a liveness counterexample is a lasso whose length may
   vary.
 
-A mutant that is caught shows two things: the rule is needed, and the
-property is not true by accident.
-
 Properties come in three kinds:
 
 - **invariant**: a predicate on states;
-- **action property**: `[][...]_vars`, a safety property about single steps,
-  used when the property is about what a step may do;
+- **action**: `[][...]_vars`, a safety property about single steps, used when
+  the property is about what a step may do;
 - **temporal**: a liveness property. It holds under the weak fairness stated
   in the model's `Fairness` formula and nothing more.
 
+## How the models and the code are kept together
+
+1. **Traceability.** The header of each `.tla` file lists the functions it
+   follows, and each section below maps variables and rules onto them.
+2. **Mutants.** A rule that is off in a `_Buggy_` configuration is a guard in
+   the code; the counterexample is what removing that guard would allow.
+3. **Conformance tests.** Randomized walks drive the real store, Cell and key
+   follower, keep their own account of what happened, and check the models'
+   properties after every step. Each was verified to fail when the guard it
+   stands for is removed from the code.
+
+| Test | Holds the code to |
+|---|---|
+| `relay-store/tests/spec_conformance.rs` `routes_keep_the_invariants_of_route_epoch_fencing` | `MonotonicEpoch`, `RouteWithinHighWater`, `EpochNamesOneCell`, `NoSplitBrainAdmission`, the fencing rule of `join_effects`, `ExactCapacityAccounting` |
+| … `drain_decisions_keep_the_generation_order_of_cell_evacuation` | one generation per decision, answered by every heartbeat |
+| … `reconciliation_keeps_the_invariants_of_revoke_convergence` | `NoFalseEvictionOfUnrevokedSplice` and the safety half of `RevokedLeaseEventuallyClosed`, under clock skew |
+| … `selector_changes_keep_the_invariants_of_admission_selector_cas` | every property of `AdmissionSelectorCAS` |
+| `relay-store/tests/store_contract.rs` `concurrent_placements_of_different_hosts_never_exceed_max_hosts` | `ExactCapacityAccounting` under concurrency |
+| … `revocation_reconcile_trusts_the_lease_row_over_clocks` | the rules `ReconcileReadsLeaseRow` and `PurgeKeepsJudgedRows` |
+| `relay-core/tests/drain_ordering.rs` (4 tests) | `ApplyDecision`, `NoPostUndrainEviction` |
+| `relay-core/src/test/auth.rs` `the_key_follower_walks_in_step_with_the_jwks_key_rotation_model` | the verifier's state, field by field, and every invariant of `JwksKeyRotation` |
+| `relay-core/src/test/config.rs` `a_cached_key_set_is_trusted_at_least_until_the_refresh_that_replaces_it` | the configuration `FreshWhileAnswered` needs |
+
+The store tests run on SQLite always and on PostgreSQL when
+`FAST_RELAY_TEST_POSTGRES_URL` is set, as CI does.
+
 ## RouteEpochFencing
 
-One endpoint and its Host, placed by two Directors that race on `/v1/assign`.
-Each Director reads the placement `(cell, epoch)` and commits against what it
-read; moving the Host mints `epoch + 1`. Leases, assignment tickets and Cell
-seat reports carry the epoch they were issued under. Cells crash and restart,
-are wrongly suspected while still holding the Host's seat, and are drained;
-seat reports arrive late and out of order.
+One endpoint and its Host, placed by two Directors.
+
+| Model | Code |
+|---|---|
+| `route`, `highWater` | `routes` row, `route_epochs.epoch` |
+| `storeSeat[c]` | `seats` row and its `fenced_at_ms` |
+| `healthy[c]`, `draining[c]` | `cell_is_live`, `cells.draining` |
+| `cellSeat[c]` | `SeatEntry.route_epoch` in `cell/mod.rs` |
+| `AssignRead`, `AssignFinish` | `Engine::assign_route`: the unlocked read, `keeps_placement`, then `assign_tx` under `lock_endpoints` |
+| `HostConnect` | `control_terms`, `CellState::seat` |
+| `Resolve`, `Splice` | `resolve_route`; `CellState::reserve` and `judge_lease` |
+| `ReportSeat`, `DeliverReport`, `CloseFenced` | the seat feed, `join_effects`, `fenced_seats` in `heartbeat_once` |
+| `PurgeDeadCell` | `purge` |
+
+A placed Host whose Cell is live and not draining is answered from an unlocked
+read. Otherwise the endpoint's mutex is taken, the Host is moved and the epoch
+becomes `max(high water, route epoch) + 1`. A Cell seats a Host on a signed
+ticket bound to that Cell and does not ask the Director, so a ticket for a
+placement that has moved on is found when the seat is reported: it is fenced
+and the Cell closes it. A splice is admitted only after the Director judged its
+lease against the route.
 
 Bounds: 2 Directors, 2 Cells, 1 Dialer, 1 crash or wrong suspicion, each Cell
 drained at most once and never the last one, 2 seat reports in flight.
@@ -81,152 +120,221 @@ drained at most once and never the last one, 2 seat reports in flight.
 | Property | Kind | Statement |
 |---|---|---|
 | `TypeOK` | invariant | every variable stays in its type |
-| `MonotonicEpoch` | action | `route.epoch` never decreases |
-| `NoSplitBrainAdmission` | invariant | a splice is only admitted by the `(cell, epoch)` that is authoritative at that moment, so one epoch never admits on two Cells |
-| `EventualFailover` | temporal | once the placement at epoch `e` stops being servable, the Host ends up seated on a running, healthy, non-draining Cell at an epoch above `e` |
+| `MonotonicEpoch` | action | the high-water mark never falls; a route is never replaced by one at a lower epoch, and one on another Cell comes at a strictly higher epoch |
+| `RouteWithinHighWater` | invariant | the route never runs ahead of the epochs issued |
+| `EpochNamesOneCell` | invariant | no two tickets, leases, seats, reports or reads name different Cells at the same epoch |
+| `NoSplitBrainAdmission` | invariant | whenever a splice can be admitted, it is by the `(cell, epoch)` the route names at that moment |
+| `HostEventuallyServed` | temporal | the Host ends up seated where the route says, on a Cell that is running, live and not draining |
+| `EventualFailover` | temporal | a draining Cell ends up with neither the route nor the Host; with `MonotonicEpoch`, the Host is then seated at a strictly higher epoch |
 
 | Mutant | Rule removed | Violates | Trace |
 |---|---|---|---:|
-| `AssignWithoutCAS` | `/v1/assign` commits only against the placement it read | `MonotonicEpoch` | 9 states |
-| `VerifyIgnoresEpoch` | lease verify requires the current `(cell, epoch)` | `NoSplitBrainAdmission` | 7 states |
-| `StaleSeatReportOverwrites` | a seat report for another `(cell, epoch)` is refused | `MonotonicEpoch` | 9 states |
-| `DrainLeavesHostSeated` | a draining Cell tells its Host to ask for a new placement | `EventualFailover` | lasso |
+| `AssignWithoutEndpointLock` | a move reads and writes under the endpoint's mutex | `EpochNamesOneCell` | 5 states |
+| `VerifyIgnoresEpoch` | `judge_lease` requires the current `(cell, epoch)` | `NoSplitBrainAdmission` | 9 states |
+| `StaleSeatReportTakesRoute` | a reported seat takes the route only above its epoch | `MonotonicEpoch` | 9 states |
+| `DrainLeavesHostSeated` | a draining Cell tells its Host to ask for a placement | `EventualFailover` | lasso |
 
-Assumptions: the Director's verify and the Cell's splice registration are one
-step, taken at the Store transaction; a Cell that the Store declared failed
-loses its placement, so returning to it costs a new epoch; seat reports are
-delayed and reordered but not lost; faults are finite and a crashed Cell
-restarts.
+Abstractions: a seat is named by its epoch, not by the Cell's generation
+counter; a seat report is applied whatever its order, which covers a delayed
+page and a stale snapshot; failure detection is an event of the Store, right or
+wrong; the Cell's own draining flag is the Store's; judging a lease and
+registering the splice are one step.
 
 ## CellEvacuation
 
-The evacuation of one Cell, the Source, with a Target and a Backup. Drain
-decisions are persisted first and numbered by the Store (1 drains, 2 undrains,
-3 drains again). A decision reaches the Source as a push or a heartbeat
-acknowledgement, in any order and any number of times. The Source arms a
-deadline timer when it applies a drain and cancels it when it applies an
-undrain. Meanwhile the Host migrates: the Target's slot is reserved when the
-placement moves and the Source's slot is released when the Host settles. A
-Target that crashes or is disabled before the Host settles leads to a rollback
-to the Source, if it is healthy and no longer draining, or to supersession by
-the Backup in one transaction. Another Host may take a slot, which is how a
-Target comes to lack capacity.
+The evacuation of one Cell, the Source.
 
-Bounds: 3 Cells with 1 Host slot each, 1 splice per Cell, 3 drain decisions,
-1 fault (crash, disable or competing placement), 1 seat report in flight.
+| Model | Code |
+|---|---|
+| `decision` | `cells.draining`, `cells.drain_generation`, written by `set_drain` with `RETURNING` |
+| `inbox` | `CellDrainRequest.generation` (push) and `HeartbeatResponse.drain_generation` |
+| `applied`, `timer` | `Drain { draining, generation, timer }` in `cell/mod.rs` |
+| `ApplyDecision`, `TimerFire` | `CellState::set_drain`, `finish_drain` |
+| `route`, `other[c]`, `Hosts(c)` | `routes`; `assigned_routes` is counted from them |
+| `MoveRead`, `MoveCommit` | `assign_tx`: `candidates`, then `lock_host_slots` and the route write |
+| `HostConnect` | `CellState::seat` (`cell_draining`, `cell_full`) |
+| `AdmitSplice` | `CellState::reserve`, `judge_lease` |
+| `ReportSeat`, `DeliverReport` | `join_effects`, `fenced_seats` |
+
+Every drain and undrain is recorded first and gets the next generation in the
+statement that records it. It reaches the Source as a push and in every
+heartbeat answer, in any order and any number of times; the Source drops a
+decision older than the one in force. A Host is moved by the same placement as
+any other Host: nothing is reserved ahead. A Cell's hosts are counted from the
+routes, and counted again under the Cell's placement lock before the route is
+written. A Target that dies before the Host is seated is left by the next
+placement, back to the Source if it is live and no longer draining, or to
+another Cell.
+
+Bounds: 3 Cells taking 1 Host each, 1 splice per Cell, 2 drain decisions
+(a repeated drain included), 1 fault (crash, closure or another Host arriving),
+1 seat report in flight.
 
 | Property | Kind | Statement |
 |---|---|---|
 | `TypeOK` | invariant | every variable stays in its type |
-| `NoPostUndrainEviction` | invariant | a deadline only closes splices on behalf of the newest decision the Source has seen; the timer of a drain that was undrained or replaced never does |
-| `NoStaleSourceResurrection` | invariant | the placement is always the newest one minted; a late seat report never reinstates an older `(cell, epoch)` |
-| `ExactCapacityAccounting` | invariant | every Cell's slot counter equals the placements that reference it, is never negative and never above capacity |
+| `NoPostUndrainEviction` | invariant | a deadline only closes splices on behalf of the newest decision the Source has been shown; the timer of a drain that was undrained or replaced never does |
+| `NoStaleSourceResurrection` | action | a late seat report never reinstates an older `(cell, epoch)` |
+| `ExactCapacityAccounting` | invariant | no Cell is given more Hosts than it takes, however placements interleave |
 | `NoNewAdmissionWhileDraining` | action | no step opens a splice on the Source while it drains |
-| `EventualCellQuiescence` | temporal | a Source that stays draining ends up with no splice, no seat and no placement |
+| `EventualCellQuiescence` | temporal | a Source that stays draining ends up with no splice, no seat and no route |
 
 | Mutant | Rule removed | Violates | Trace |
 |---|---|---|---:|
-| `StaleDecisionReapplied` | the Source ignores a decision older than the one it applied | `NoPostUndrainEviction` | 10 states |
+| `StaleDecisionReapplied` | `set_drain` drops a decision below the generation in force | `NoPostUndrainEviction` | 10 states |
 | `UndrainKeepsTimer` | applying an undrain cancels the deadline timer | `NoPostUndrainEviction` | 10 states |
-| `StaleSeatReportOverwrites` | a seat report for another `(cell, epoch)` is refused | `NoStaleSourceResurrection` | 5 states |
-| `SupersedeLeaksSlot` | superseding a Target gives its reserved slot back | `ExactCapacityAccounting` | 5 states |
-| `DrainingAdmitsSplice` | a draining Cell answers new splices with `503` | `NoNewAdmissionWhileDraining` | 6 states |
+| `StaleSeatReportTakesRoute` | a reported seat takes the route only above its epoch | `NoStaleSourceResurrection` | 6 states |
+| `PlacementWithoutCellLock` | a placement counts the Cell's hosts again under its lock | `ExactCapacityAccounting` | 8 states |
+| `DrainingAdmitsSplice` | `reserve` answers `503 cell_draining` | `NoNewAdmissionWhileDraining` | 6 states |
 | `DrainWithoutDeadline` | applying a drain arms its deadline timer | `EventualCellQuiescence` | lasso |
 
-`StaleDecisionReapplied` is the delayed-acknowledgement race: drain, undrain,
-the Source applies the undrain, a new splice opens, the old drain
-acknowledgement arrives, re-arms the timer and the timer closes the new splice.
+`PlacementWithoutCellLock` is a race the code had: two placements of
+different Hosts each held only their own endpoint's mutex, read the same host
+count and both wrote a route to a Cell with one place left.
 
-Assumptions: drain state is modelled for the Source only; the deadline timer
-is a cancellable token that may fire at any moment after it is armed, which
-covers every grace period including zero; a crash and its detection are one
-step; decisions in flight are lost with the Cell incarnation they were
-addressed to; faults are finite and every fault is eventually repaired.
+Abstractions: other Hosts are a count per Cell; drain state is modelled for
+the Source only; every drain has a deadline, whose timer is a token that may
+fire at any moment after it is armed, which covers every grace period
+including zero; a crash and its detection are one step. `finish_drain` also
+checks that the Cell is still draining; the model relies on the token alone,
+so the code has one guard more than the model needs.
 
 ## RevokeConvergence
 
-A revocation is written to the Store first. The Director that took it pushes
-it to every Cell at once; each push may be delivered, dropped or time out, and
-a Director crash loses its pushes. Independently, every Cell heartbeat lists
-the leases of its open splices and the acknowledgement names those that carry
-a revocation record; the Cell closes them with `4001`. A lease that reaches its
-TTL is not revoked and its splice stays open. Revocation records are collected
-after a retention window. Cells become unreachable, hang, crash and restart.
+One endpoint whose splices run on one Cell.
 
-Bounds: 2 Directors, 2 Cells, 1 lease, 2 Cell faults.
+| Model | Code |
+|---|---|
+| `row[l]`, `marked[l]` | `leases` row, `leases.revoked_at_ms` |
+| `revoked`, `record` | the `revocations` row written by `revoke_endpoint` or `revoke_lease` |
+| `stampLe[l]` | `r.revoked_at_ms >= a.issued_at_ms` in `revoked_among` |
+| `Revoked(l)`, `Reconcile` | `revoked_among` |
+| `PurgeLease`, `RetentionGC` | `purge` |
+| `queue`, `flying`, `PushStart`, `PushFail` | `fan_out_revoke`: `for_each_concurrent(revoke_concurrency)`, `revoke_cell_timeout_ms` |
+| `PushDeliver` | `apply_revoke`, `kick` |
+| `HeartbeatSend`, `HeartbeatAnswer` | `heartbeat_request` (`active_leases`), `heartbeat_once` |
+
+A revocation names the endpoint or one lease. It is committed first: the rows
+of the leases it covers that are still live are marked, and a record is
+written. Which of the leases a Cell lists are revoked is read from the lease
+row while it exists. An endpoint revocation also ends splices whose lease had
+already expired or whose row is gone, and for those the issue time is compared
+with the revocation time. The two stamps come from different Directors' clocks,
+and a millisecond holds more than one event, so for a lease issued close to the
+revocation the order of the stamps is not the order of the events. Maintenance
+therefore keeps a lease row for as long as a retained revocation could be
+mistaken about it.
+
+Bounds: 2 Cells, 2 leases (one of them only resolved after the revocation),
+1 revocation, 1 push at a time, 1 Cell fault.
 
 | Property | Kind | Statement |
 |---|---|---|
 | `TypeOK` | invariant | every variable stays in its type |
-| `NoFalseEvictionOfUnrevokedSplice` | invariant | only an explicitly revoked lease is ever closed with `4001`; a splice whose lease expired normally is never evicted |
-| `HungCellDoesNotBlockHealthyPush` | invariant | a push to a healthy Cell never waits behind a push to a hung one |
-| `RevokedLeaseEventuallyClosed` | temporal | a revoked lease's splice is closed on every Cell, with no fairness on pushes: all of them may be dropped |
+| `NoFalseEvictionOfUnrevokedSplice` | invariant | reconciliation only closes a splice whose lease the revocation covers: not one whose lease merely expired, not one issued since |
+| `FanOutWithinConcurrency` | invariant | the fan-out never holds more slots than `revoke_concurrency` |
+| `RevokedLeaseEventuallyClosed` | temporal | every covered lease's splice ends up closed, with no fairness on pushes: all of them may be dropped |
+| `HungCellDoesNotBlockHealthyPush` | temporal | a push to a Cell that never answers gives its slot back, so every push gets one |
 
 | Mutant | Rule removed | Violates | Trace |
 |---|---|---|---:|
-| `ExpiryTreatedAsRevoke` | reconciliation goes by revocation record, not by "no longer live" | `NoFalseEvictionOfUnrevokedSplice` | 6 states |
-| `SequentialFanOut` | pushes to different Cells do not wait for each other | `HungCellDoesNotBlockHealthyPush` | 3 states |
-| `NoHeartbeatReconcile` | the acknowledgement carries `revoked_lease_ids` | `RevokedLeaseEventuallyClosed` | lasso |
+| `ExpiryTreatedAsRevoke` | reconciliation goes by revocation, not by "no longer live" | `NoFalseEvictionOfUnrevokedSplice` | 6 states |
+| `StampsDecideFalseEviction` | `revoked_among` reads the lease row before it compares stamps | `NoFalseEvictionOfUnrevokedSplice` | 6 states |
+| `StampsDecideMissedRevocation` | the same rule | `RevokedLeaseEventuallyClosed` | lasso |
+| `PurgeForgetsJudgedRow` | `purge` keeps a row a retained revocation is judged against | `NoFalseEvictionOfUnrevokedSplice` | 8 states |
+| `NoHeartbeatReconcile` | the heartbeat answer carries `revoked_lease_ids` | `RevokedLeaseEventuallyClosed` | lasso |
+| `PushWithoutDeadline` | a push ends by `revoke_cell_timeout_ms` | `HungCellDoesNotBlockHealthyPush` | lasso |
 | `EarlyRetentionGC` | records outlive the retention window | `RevokedLeaseEventuallyClosed` | lasso |
 
-Assumptions: the retention window is longer than a live Cell's heartbeat round
-trip and than the lease TTL. The model has no clock and represents the window
-by that guarantee: a record is collected once its lease has expired and every
-Cell that is not crashed has completed a heartbeat round trip begun after the
-record was written. A heartbeat exchange is lost only when its Cell faults; an
-unreachable or hung Cell eventually answers again.
+The two `StampsDecide…` mutants are what the code did: it compared stamps
+without reading the lease row, so it closed a lease issued in the millisecond
+of an endpoint revocation and missed a revoked one stamped by a faster clock.
+
+Abstractions: stamps are modelled by the one fact the rule reads, whether a
+lease's issue stamp is at or before the revocation's, which is certain for a
+lease that expired before the revocation and arbitrary for one issued close to
+it; the retention window is longer than a live Cell's heartbeat round trip and
+is modelled by that guarantee, with no clock; a heartbeat answer is applied in
+the step that computes it.
 
 ## AdmissionSelectorCAS
 
-The selector says, for every Cell, which Hosts it may be given: `general`,
-`existing_only` or `migration_only`. It changes only by compare-and-set on a
-generation, and each change is recorded under an attempt id, so a caller that
-lost the answer replays the same attempt. Two Directors race on the selector
-while Hosts are placed, reconnect, are migrated onto migration-only Cells and
-leave. A placement reads the selector without a lock and commits later.
+| Model | Code |
+|---|---|
+| `admission`, `generation`, `selAttempt` | `cells.admission`, the `admission_selector` row |
+| `SetAdmission` | `set_admission_tx` (refused with `BoundaryActive` past generation 0) |
+| `Propose`, `Submit` | `apply_admission`: `decide_intent`, `decide_apply`, `write_selector … WHERE generation = $5` |
+| `cas[d].read` | `expected_membership_sha256`, `require_fingerprint` |
+| `Place`, `Reconnect` | `assign_tx`: `choose_cell` with `migrating_from`, `keeps_placement` |
+| `fit[c]` | `cell_is_live` and not draining |
 
-Bounds: 2 Directors, 2 general Cells and 1 migration-only Cell at the start,
-1 Host, 3 selector changes in total.
+Until the first operator change a Cell's state can be set directly and the
+generation does not move, so a change at generation 0 must also name the
+membership it read. From then on the membership changes only by compare-and-set
+on the generation, each change recorded under an attempt id, so a caller that
+lost the answer replays the same attempt. A Host with no route goes to a
+`general` Cell. A Host whose Cell is not live or is draining is moved, to a
+`general` or a `migration_only` Cell. A Host whose Cell is live keeps it
+whatever its admission state.
+
+Bounds: 2 Directors, 1 general and 1 migration-only Cell at the start, 1 Host,
+3 selector changes, 1 direct setting, 1 Cell failure.
 
 | Property | Kind | Statement |
 |---|---|---|
 | `TypeOK` | invariant | every variable stays in its type |
-| `SingleWinnerPerGeneration` | invariant | at most one attempt commits generation `g` to `g + 1` |
-| `StickyPreservedAcrossUpdates` | invariant | a Host's assignment changes only when it is placed, migrated or leaves, never because of a Cell's admission state |
-| `NewPlacementOnlyOnGeneral` | invariant | a brand-new Host is only ever committed to a Cell that is `general` at that moment |
-| `NoLegacyCellReEnable` | invariant | a Cell retired to `existing_only` past the first change is never opened again |
+| `SingleWinnerPerGeneration` | action | a step that installs an attempt raises the generation by exactly one |
+| `ChangeReplacesWhatItRead` | action | a committed change replaces exactly the membership its author read, also at generation 0 |
+| `NoLegacyCellReEnable` | action | past the first change, a Cell retired to `existing_only` is never opened again |
+| `StickyPreservedAcrossUpdates` | action | a Host that has a Cell is given another only when its own is not live or is draining |
+| `NewPlacementOnlyOnGeneral` | action | a Host that had no Cell is put on one that is `general` in that transaction |
 | `EveryAttemptDecided` | temporal | every attempt is answered |
-| `ContendedGenerationAdvances` | temporal | a generation contended by an admissible attempt is left behind |
+| `ContendedGenerationAdvances` | temporal | past the first change, a generation contended by an admissible attempt is left behind |
 
 | Mutant | Rule removed | Violates | Trace |
 |---|---|---|---:|
-| `NoGenerationCheck` | a change commits only at the generation it read | `SingleWinnerPerGeneration` | 5 states |
+| `NoGenerationCheck` | `write_selector` only at the generation the change read | `SingleWinnerPerGeneration` | 6 states |
+| `NoFingerprintAtGenerationZero` | a change at generation 0 names the membership it read | `ChangeReplacesWhatItRead` | 4 states |
 | `LegacyReenabled` | past the first change, an `existing_only` Cell stays so | `NoLegacyCellReEnable` | 5 states |
-| `StalePlacementCommit` | a placement commits only if its Cell is still `general` | `NewPlacementOnlyOnGeneral` | 5 states |
-| `StickyOnlyOnGeneral` | a sticky Host keeps its Cell whatever the Cell's state | `StickyPreservedAcrossUpdates` | 5 states |
+| `NewHostOnMigrationOnly` | `choose_cell` gives a `migration_only` Cell only a moving Host | `NewPlacementOnlyOnGeneral` | 2 states |
+| `StickyOnlyOnGeneral` | `keeps_placement` does not look at the admission state | `StickyPreservedAcrossUpdates` | 6 states |
 
-Assumptions: a proposal changes one Cell of the membership it read; an answer
-is lost at most once per attempt; operators keep at least one `general` Cell.
+Abstractions: the set of Cells is fixed (no heartbeat of a new Cell, no
+`add_migration_cells`); the membership is stored once, so there is no
+membership drift to refuse; a proposal changes one Cell of the membership it
+read; an answer is lost at most once per attempt; operators keep one `general`
+Cell.
 
 ## JwksKeyRotation
 
+| Model | Code |
+|---|---|
+| `loaded`, `keys`, `fetchedAgo`, `failed` | `JwksState::{Unloaded, Loaded { keys, fetched_at, failed_at }}` |
+| `backoff`, `nextBackoff` | `retry_at` and `backoff` of `Unloaded`; `failed_at + retry_cooldown` of `Loaded` |
+| `Accepts(c, k)` | `known && !stale` in `JwksVerifier::verify` |
+| `Fetch` | `JwksVerifier::fetch` |
+| `Refresh`, `RefreshDue` | `JwksVerifier::run_refresher` |
+| `VerifyToken` | the on-demand fetch of `verify` (`cooling`, `just_fetched`) |
+| `ColdStart` | `JwksVerifier::new` |
+| `Jwks` | `TokenAuthority::jwks` |
+
 The Directors sign with one key and rotate in two steps: publish the new
 signing key next to the previous one, then stop publishing the previous one.
-The JWKS endpoint may answer `503`. A Cell is `Unloaded` until its first
-successful fetch and `Loaded` after. `Unloaded` retries after a short delay.
-`Loaded` pauses for a long cooldown after a failed fetch and keeps using its
-cached keys, but only while they are younger than `MaxStale`. A Cell refreshes
-in the background and also fetches once when a token carries a kid its cache
-cannot vouch for.
+The endpoint may answer `503`. A Cell is `Unloaded` until its first successful
+fetch and retries after a short pause that doubles up to a ceiling. Once
+`Loaded` it pauses for the cooldown after a failed fetch and keeps using its
+cached keys, but only while they are younger than `MaxStale`. The refresher
+fetches a refresh interval after a success; a token whose kid the cache cannot
+vouch for fetches once.
 
 Time is discrete. The verifier only reads differences from `now`, so the model
-stores `fetched_at` and `failed_at` as ages and the retry time as a countdown.
-A token is its kid, and `Accepts(c, k)` is the verdict; the invariants hold
-for every kid, including one that no Director ever published, in every
-reachable state. The verifier's own bookkeeping is kept apart from ground
+stores `fetched_at` as an age and `retry_at` and `failed_at` as a countdown.
+Time does not pass a refresh that is due. A token is its kid, and the
+invariants hold for every kid, including one no Director ever published, in
+every reachable state. The verifier's bookkeeping is kept apart from ground
 truth: what was really served to this incarnation, and how long ago.
 
-Bounds: 2 Cells, 3 keys, short retry 1, refresh interval 2, cooldown 3,
+Bounds: 2 Cells, 3 keys, pauses 1 then 2, refresh interval 2, cooldown 3,
 `MaxStale` 4 ticks, 1 outage, 1 cold start; the endpoint may be down when the
 Cells boot.
 
@@ -234,32 +342,54 @@ Cells boot.
 |---|---|---|
 | `TypeOK` | invariant | every variable stays in its type |
 | `ColdBootFailsClosed` | invariant | nothing is accepted before this incarnation's first successful fetch |
-| `UnloadedNeverEntersLongCooldown` | invariant | until that first fetch, the next attempt is never further away than the short retry |
+| `UnloadedNeverEntersLongCooldown` | invariant | until that first fetch, the next attempt is never further away than the ceiling of the short pause |
 | `BoundedStaleWindow` | invariant | nothing is accepted on keys that were really fetched more than `MaxStale` ago |
 | `UnknownKidFailsClosed` | invariant | only a kid that was in the set most recently served to the Cell is accepted |
+| `FreshWhileAnswered` | invariant | a Cell whose last fetch was answered never holds a stale set, so it stays ready |
 | `EventualKeyPickup` | temporal | once the endpoint stays up, every Cell ends up holding exactly the published set |
 
 | Mutant | Rule removed | Violates | Trace |
 |---|---|---|---:|
-| `ColdStartKeepsKeys` | a restarted Cell trusts nothing it held before | `ColdBootFailsClosed` | 3 states |
+| `ColdStartKeepsKeys` | `JwksVerifier::new` starts `Unloaded` | `ColdBootFailsClosed` | 3 states |
 | `UnloadedLongCooldown` | a failed fetch while `Unloaded` never starts the cooldown | `UnloadedNeverEntersLongCooldown` | 2 states |
-| `FailedFetchRenewsAge` | a failed fetch does not renew the age of the cached set | `BoundedStaleWindow` | 9 states |
-| `FetchMergesKeys` | a fetched set replaces the cached one | `UnknownKidFailsClosed` | 6 states |
-| `NoPeriodicRefresh` | the Cell refreshes without waiting for a token | `EventualKeyPickup` | lasso |
+| `FailedFetchRenewsAge` | a failed fetch leaves `fetched_at` alone | `BoundedStaleWindow` | 11 states |
+| `FetchMergesKeys` | a fetched set replaces the cached one | `UnknownKidFailsClosed` | 7 states |
+| `NoPeriodicRefresh` | `run_refresher` fetches without waiting for a token | `EventualKeyPickup` | lasso |
+| `StaleBeforeRefresh` | `RefreshInterval <= MaxStale` (a configuration, not a rule) | `FreshWhileAnswered` | 8 states |
 
-Assumptions: outages and cold starts are finite; the exponential backoff of an
-`Unloaded` Cell is represented by its upper bound, the short retry.
+`StaleBeforeRefresh` is a configuration the code used to accept: with
+`jwks_max_stale_ms` below `jwks_refresh_interval_ms` a Cell reported itself not
+ready before each refresh, although its Director answered every one.
+`ServerConfig::validate` now refuses it.
+
+Abstractions: a fetch takes no time, so the deadline of one request, which the
+validation adds to the refresh interval, does not appear;
+`jwks_min_refetch_interval_ms` is one tick; concurrent verifications sharing a
+fetch are one fetch.
 
 ## Limits
 
 - The checks are exhaustive for the bounds above and say nothing beyond them.
-- A model is as good as its abstractions, which each section lists.
-- Liveness holds under the fairness each model states; none of the models
-  assumes that a push is delivered.
-- Conformance of the Rust code to these models is not checked mechanically.
+  The conformance tests are walks, not proofs.
+- Liveness holds under the fairness each model states; none assumes that a
+  push is delivered.
+- A restarted Cell has forgotten the drain generation it had applied. Until
+  its first heartbeat answer it takes whatever decision reaches it, so a push
+  that was in flight across the restart can drain it for one heartbeat.
+- A revocation push closes every splice of the endpoint that is on the Cell
+  when it lands, also one admitted since the revocation was committed. Only
+  reconciliation tells them apart.
+- Reconciliation reaches a Cell that heartbeats. A Cell cut off from every
+  Director keeps its splices, and a revocation is applied when it returns only
+  if that is within `revocation_retention_ms`.
+- Placement no longer gives a Cell more Hosts than `max_hosts`. A Host whose
+  Cell refuses it as full for another reason, such as a lowered `max_hosts`,
+  still keeps that Cell for as long as it is live.
 
-## Changing a model
+## Changing a model or the code it follows
 
-Keep `TypeOK` in every passing configuration. When a rule is added, give it a
-constant and a `_Buggy_` configuration with an `\* EXPECT:` line. When bounds
-grow, watch the run time: liveness checking dominates it.
+Keep `TypeOK` in every passing configuration. A new rule gets a constant, a
+`_Buggy_` configuration with an `\* EXPECT:` line, and a test that fails when
+the guard is removed from the code. When bounds grow, watch the run time:
+liveness checking dominates it, and a property of the form `<>[]P` is far
+cheaper to check than one `~>` per value.

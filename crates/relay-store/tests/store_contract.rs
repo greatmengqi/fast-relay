@@ -57,11 +57,13 @@ contract!(
     route_epoch_is_monotonic_and_a_late_report_cannot_lower_it,
     a_reported_seat_epoch_above_the_row_raises_the_next_epoch,
     concurrent_assigns_for_one_endpoint_settle_on_one_placement,
+    concurrent_placements_of_different_hosts_never_exceed_max_hosts,
     assign_is_atomic_when_its_last_write_fails,
     admission_states_gate_fresh_and_migrating_hosts,
     resolve_tells_unknown_offline_and_unavailable_apart,
     lease_verdicts_cover_every_refusal,
     revocation_reconcile_tells_revoked_from_expired,
+    revocation_reconcile_trusts_the_lease_row_over_clocks,
     drain_is_persisted_with_its_deadline_and_counts_only_splice_leases,
     every_drain_decision_gets_a_higher_generation_which_heartbeats_report,
     revoked_tokens_are_remembered,
@@ -742,6 +744,57 @@ async fn concurrent_assigns_for_one_endpoint_settle_on_one_placement(t: TestStor
     );
 }
 
+async fn concurrent_placements_of_different_hosts_never_exceed_max_hosts(t: TestStore) {
+    // Each placement holds only its own endpoint's mutex. Counting a Cell's
+    // hosts and writing the route must still be one step, or every placement
+    // that read the count before the others committed lands on the same Cell.
+    for round in 0..3_u64 {
+        let store = t.store.clone();
+        let (small, roomy) = (format!("small-{round}"), format!("roomy-{round}"));
+        for (id, max_hosts) in [(&small, 2), (&roomy, 3)] {
+            let mut cell = FakeCell::new(id);
+            cell.max_hosts = max_hosts;
+            cell.beat(store.as_ref(), NOW).await;
+        }
+        let asks = (0..12).map(|host| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                assign(
+                    store.as_ref(),
+                    &format!("host-{round}-{host}"),
+                    true,
+                    NOW + 1,
+                )
+                .await
+            })
+        });
+        let outcomes: Vec<AssignOutcome> = futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let placed_hosts = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, AssignOutcome::Assigned { .. }))
+            .count();
+        let refused = outcomes
+            .iter()
+            .filter(|outcome| **outcome == AssignOutcome::CapacityExhausted)
+            .count();
+        assert_eq!((placed_hosts, refused), (5, 7), "round {round}");
+        let loads: Vec<(String, u32)> = store
+            .list_cells()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|cell| cell.cell_id == small || cell.cell_id == roomy)
+            .map(|cell| (cell.cell_id, cell.assigned_routes))
+            .collect();
+        assert_eq!(loads, [(roomy, 3), (small, 2)], "round {round}");
+        // The Cells of this round are full for good; the next round brings its own.
+    }
+}
+
 async fn assign_is_atomic_when_its_last_write_fails(t: TestStore) {
     let store = t.store.as_ref();
     cells(store, &["cell-1"]).await;
@@ -1097,28 +1150,145 @@ async fn revocation_reconcile_tells_revoked_from_expired(t: TestStore) {
     let outcome = cell.beat(store, NOW + 1_000).await;
     assert_eq!(outcome.revoked_lease_ids, ["l-old", "l-single"]);
 
-    // Lease rows are purged long before revocations are; the verdict does not change.
+    // Expired leases go long before revocations do, except the revoked ones:
+    // their rows are what the verdict is read from. The verdict does not change.
     let much_later = NOW + 200_000;
     cell.beat(store, much_later).await;
-    assert!(store.maintain(&policy(much_later)).await.unwrap().leases >= 4);
-    assert_eq!(store.get_lease("l-single").await.unwrap(), None);
+    assert_eq!(store.maintain(&policy(much_later)).await.unwrap().leases, 2);
+    assert_eq!(store.get_lease("l-keep").await.unwrap(), None);
+    assert_eq!(store.get_lease("l-new").await.unwrap(), None);
+    for id in ["l-single", "l-old"] {
+        let row = store.get_lease(id).await.unwrap().unwrap();
+        assert!(row.revoked_at_ms.is_some(), "{id}");
+    }
     assert_eq!(
         cell.beat(store, much_later + 1).await.revoked_lease_ids,
         ["l-old", "l-single"]
     );
 
-    // Past the retention window the revocations themselves go.
+    // Past the retention window the revocations go, and those rows with them.
     let retention_over = NOW + 4_000_000;
     cell.beat(store, retention_over).await;
+    let report = store.maintain(&policy(retention_over)).await.unwrap();
+    assert_eq!((report.leases, report.revocations), (2, 2));
+    assert_eq!(store.count_revocations().await.unwrap(), 0);
+    assert_eq!(store.get_lease("l-single").await.unwrap(), None);
+}
+
+async fn revocation_reconcile_trusts_the_lease_row_over_clocks(t: TestStore) {
+    // Leases are stamped by the Director that issued them and revocations by the
+    // one that recorded them. Their clocks differ, and a millisecond holds more
+    // than one event, so the order of two stamps is not the order of the events.
+    let store = t.store.as_ref();
+    let mut cell = FakeCell::new("cell-1");
+    // A directly attached host: the endpoint is placed at epoch 1 without a ticket lease.
+    cell.join("host-a", None, NOW);
+    cell.beat(store, NOW).await;
+    let active = |id: &str, issued: u64| ActiveLease {
+        lease_id: id.to_owned(),
+        endpoint_id: "host-a".to_owned(),
+        issued_at_unix_ms: issued,
+    };
+    let lease =
+        |id: &str, issued: u64, ttl: u64| splice_lease(id, "host-a", "cell-1", 1, issued, ttl);
+
+    // Issued before the revocation by a Director whose clock runs ahead.
+    store
+        .insert_lease(&lease("l-fast-clock", NOW + 50, 30_000))
+        .await
+        .unwrap();
+    // Expired before the revocation; its splice is still running.
+    store
+        .insert_lease(&lease("l-expired", NOW - 5_000, 1_000))
+        .await
+        .unwrap();
     assert_eq!(
         store
-            .maintain(&policy(retention_over))
+            .revoke_endpoint("host-a", "compromised", NOW)
+            .await
+            .unwrap(),
+        1
+    );
+    // Issued after the revocation: in the same millisecond, and by a slow clock.
+    store
+        .insert_lease(&lease("l-same-ms", NOW, 30_000))
+        .await
+        .unwrap();
+    store
+        .insert_lease(&lease("l-slow-clock", NOW - 50, 30_000))
+        .await
+        .unwrap();
+
+    let revoked_at =
+        |id: &'static str| async move { store.get_lease(id).await.unwrap().unwrap().revoked_at_ms };
+    assert_eq!(revoked_at("l-fast-clock").await, Some(NOW));
+    assert_eq!(revoked_at("l-same-ms").await, None);
+    assert_eq!(revoked_at("l-slow-clock").await, None);
+
+    cell.active_leases = vec![
+        active("l-fast-clock", NOW + 50),
+        active("l-expired", NOW - 5_000),
+        active("l-same-ms", NOW),
+        active("l-slow-clock", NOW - 50),
+    ];
+    // What was revoked is closed, and only that: the endpoint's older splices,
+    // expired lease or not, and nothing issued since.
+    assert_eq!(
+        cell.beat(store, NOW + 100).await.revoked_lease_ids,
+        ["l-expired", "l-fast-clock"]
+    );
+    for (id, verdict) in [
+        ("l-fast-clock", LeaseVerdict::Revoked),
+        ("l-same-ms", LeaseVerdict::Valid),
+        ("l-slow-clock", LeaseVerdict::Valid),
+    ] {
+        // The Cell's own check and the reconcile agree about every live lease.
+        let check = store
+            .verify_lease(id, LeaseKind::Splice, "host-a", "cell-1", 1, NOW + 100)
+            .await
+            .unwrap();
+        assert_eq!(check.verdict, verdict, "{id}");
+    }
+
+    // Long after every lease expired, maintenance has removed none of these rows:
+    // each is stamped at or before the revocation, so without its row the stamps
+    // alone would decide, and for three of the four they would decide wrongly.
+    let expired_long_ago = NOW + 200_000;
+    cell.beat(store, expired_long_ago).await;
+    assert_eq!(
+        store
+            .maintain(&policy(expired_long_ago))
             .await
             .unwrap()
-            .revocations,
-        2
+            .leases,
+        0
     );
-    assert_eq!(store.count_revocations().await.unwrap(), 0);
+    assert_eq!(
+        cell.beat(store, expired_long_ago + 1)
+            .await
+            .revoked_lease_ids,
+        ["l-expired", "l-fast-clock"]
+    );
+
+    // A later revocation of the endpoint covers the splices the first one did not.
+    let again = expired_long_ago + 2;
+    assert_eq!(
+        store
+            .revoke_endpoint("host-a", "again", again)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        cell.beat(store, again + 1).await.revoked_lease_ids,
+        ["l-expired", "l-fast-clock", "l-same-ms", "l-slow-clock"]
+    );
+
+    // Once both revocations are past their retention, the rows go with them.
+    let retention_over = again + 4_000_000;
+    cell.beat(store, retention_over).await;
+    let report = store.maintain(&policy(retention_over)).await.unwrap();
+    assert_eq!((report.leases, report.revocations), (4, 2));
 }
 
 async fn drain_is_persisted_with_its_deadline_and_counts_only_splice_leases(t: TestStore) {
