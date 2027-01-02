@@ -29,16 +29,29 @@ check-everything: fmt-check check test-no-run clippy
 ci: check-everything test
 
 generate-ts:
-    cargo run -p relay-cli --bin fast-relay -- generate-ts --out web/src/generated
+    cargo run -p relay-cli --bin fast-relay -- generate-ts --out console-web/src/generated
 
-ui-install:
-    npm --prefix web install
+console-web-install:
+    npm --prefix console-web ci --registry=https://registry.npmjs.org/
 
-ui-build:
-    npm --prefix web run build
+console-web-build:
+    npm --prefix console-web run build
 
-ui-dev:
-    npm --prefix web run dev
+console-web-dev:
+    npm --prefix console-web run dev
+
+console-desktop-install:
+    npm --prefix console-desktop ci --registry=https://registry.npmjs.org/
+
+console-desktop-build:
+    npm --prefix console-desktop run build
+
+console-desktop-start:
+    npm --prefix console-desktop run start
+
+ui-install: console-web-install
+ui-build: console-web-build
+ui-dev: console-web-dev
 
 pre-pr-check BASE="origin/main":
     bash scripts/git/pre-pr-check.sh {{BASE}}

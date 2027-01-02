@@ -32,30 +32,7 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
 
-  web:
-    name: frontend build and embedded dist
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install frontend dependencies
-        run: npm ci --prefix web --registry=https://registry.npmjs.org/
-
-      - name: Build Director console
-        run: npm --prefix web run build
-
-      - name: Verify checked-in embedded assets are current
-        run: git diff --exit-code -- web/dist
-
-  deny:
+  cargo-deny:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
@@ -64,3 +41,39 @@ jobs:
 
       - name: Check advisories, bans, licenses and sources
         uses: EmbarkStudios/cargo-deny-action@v2
+
+  console:
+    name: console-web and console-desktop build
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            console-web/package-lock.json
+            console-desktop/package-lock.json
+
+      - name: Install console-web dependencies
+        run: npm ci --prefix console-web --registry=https://registry.npmjs.org/
+
+      - name: Build console-web
+        run: npm --prefix console-web run build
+
+      - name: Test console-web
+        run: npm --prefix console-web test
+
+      - name: Install console-desktop dependencies
+        run: npm ci --prefix console-desktop --registry=https://registry.npmjs.org/
+
+      - name: Type-check and compile console-desktop main/preload
+        run: npm --prefix console-desktop run build
+
+      - name: Test console-desktop security helpers
+        run: npm --prefix console-desktop test

@@ -28,6 +28,7 @@ use crate::cell::{
     cell_http_heartbeat_loop, cell_metrics, combined_heartbeat_loop,
 };
 use crate::config::{Role, ServerConfig};
+use crate::cors::{CorsConfig, cors_middleware};
 use crate::director::{
     DirectorConfig, DirectorState, director_api_routes, director_health, director_metrics,
     director_reaper_loop, metrics_response,
@@ -159,10 +160,14 @@ fn scheme_urls(addr: SocketAddr, tls_enabled: bool) -> (String, String) {
     }
 }
 
-fn with_http_layers(router: Router, config: &ServerConfig, metrics: Arc<Metrics>) -> Router {
+fn with_http_layers(
+    router: Router,
+    config: &ServerConfig,
+    metrics: Arc<Metrics>,
+) -> Result<Router, CoreError> {
     let rate_state = Arc::new(RateLimitState::new(config, metrics));
     let timeout = Duration::from_millis(config.request_timeout_ms.max(1));
-    router
+    let router = router
         .layer(DefaultBodyLimit::disable())
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
@@ -170,7 +175,13 @@ fn with_http_layers(router: Router, config: &ServerConfig, metrics: Arc<Metrics>
             timeout,
         ))
         .layer(RequestBodyLimitLayer::new(config.max_request_body_bytes))
-        .layer(from_fn_with_state(rate_state, rate_limit_middleware))
+        .layer(from_fn_with_state(rate_state, rate_limit_middleware));
+    let cors = CorsConfig::new(&config.cors_origins)?;
+    if cors.is_enabled() {
+        Ok(router.layer(from_fn_with_state(Arc::new(cors), cors_middleware)))
+    } else {
+        Ok(router)
+    }
 }
 
 fn spawn_serve(
@@ -293,8 +304,7 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
         .await?;
 
     let metrics_for_handler = metrics.clone();
-    let app = Router::new()
-        .merge(ui_routes())
+    let mut app = Router::new()
         .merge(director_api_routes().with_state(director.clone()))
         .merge(cell_api_routes().with_state(cell.clone()))
         .route(
@@ -314,7 +324,10 @@ pub async fn start_combined(config: ServerConfig) -> Result<RunningServer, CoreE
                 async move { metrics_response(&metrics) }
             }),
         );
-    let app = with_http_layers(app, &config, metrics);
+    if let Some(ui_dir) = &config.ui_dir {
+        app = app.merge(ui_routes(ui_dir)?);
+    }
+    let app = with_http_layers(app, &config, metrics)?;
 
     spawn_serve(listener, tls, app, cancel.clone(), &tracker);
     tracker.spawn(director_reaper_loop(director.clone(), cancel.clone()));
@@ -369,13 +382,15 @@ pub async fn start_director(config: ServerConfig) -> Result<RunningServer, CoreE
         http,
     });
 
-    let app = Router::new()
-        .merge(ui_routes())
+    let mut app = Router::new()
         .merge(director_api_routes())
         .route("/healthz", get(director_health))
-        .route("/metrics", get(director_metrics))
-        .with_state(director.clone());
-    let app = with_http_layers(app, &config, metrics);
+        .route("/metrics", get(director_metrics));
+    if let Some(ui_dir) = &config.ui_dir {
+        app = app.merge(ui_routes(ui_dir)?);
+    }
+    let app = app.with_state(director.clone());
+    let app = with_http_layers(app, &config, metrics)?;
 
     spawn_serve(listener, tls, app, cancel.clone(), &tracker);
     tracker.spawn(director_reaper_loop(director.clone(), cancel.clone()));
@@ -461,7 +476,7 @@ pub async fn start_cell(config: ServerConfig) -> Result<RunningServer, CoreError
         .route("/healthz", get(cell_health))
         .route("/metrics", get(cell_metrics))
         .with_state(cell.clone());
-    let app = with_http_layers(app, &config, metrics);
+    let app = with_http_layers(app, &config, metrics)?;
 
     spawn_serve(listener, tls, app, cancel.clone(), &tracker);
     tracker.spawn(cell_http_heartbeat_loop(cell.clone(), cancel.clone()));

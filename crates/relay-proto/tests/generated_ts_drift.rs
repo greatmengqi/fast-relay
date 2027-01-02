@@ -36,9 +36,9 @@ fn checked_in_typescript_bindings_match_rust_export() {
     export_typescript(&fresh_dir).expect("export bindings to temp dir");
 
     let checked_in_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../web/src/generated")
+        .join("../../console-web/src/generated")
         .canonicalize()
-        .expect("checked-in web/src/generated must exist");
+        .expect("checked-in console-web/src/generated must exist");
 
     let fresh = collect_ts_files(&fresh_dir);
     let checked_in = collect_ts_files(&checked_in_dir);

@@ -24,16 +24,28 @@ E2EE keys are negotiated directly between host and client.
   automatically, and the Cell remains completely blind to streams and frames.
 - **Capability security**: ES256 (P-256) JWTs bound to one scope and one endpoint,
   short-TTL leases bound to one Cell, real-time revocation, drain, and quotas.
-- **Operational Director console**: an embedded dark NOC console at `/` (redirecting
-  to `/ui`) with a live interactive SVG topology (`Director → Cells → Endpoints →
-  Active Splices`), KPI strip, dense Cells/Routes/Active Leases tables with `/`
-  filters and inline `DRAIN`/`REVOKE`, a slide-out Node Inspector with two-step
-  confirmation and live result cards, a diffed millisecond Live Event Feed,
-  Prometheus trends plus parsed/raw metric views, an Admin API Playground, and a
-  `⌘K` fuzzy command palette with keyboard shortcuts.
+- **Decoupled Director console (`console-web/`)**: the Rust binary has zero
+  compile-time frontend dependency (no `include_bytes!` / checked-in `dist/`).
+  The console is a standalone React 19 + TypeScript + Vite + Tailwind CSS v4 +
+  shadcn/ui (Radix UI) + TanStack Query + cmdk + sonner SPA that can run from
+  any origin against any Director Base URL (with saved environments), or be
+  optionally mounted by the Director with `--ui-dir <dist>` at `/ui`. It keeps
+  the obsidian NOC A+C fused experience: live interactive SVG topology
+  (`Director → Cells → Endpoints → Active Splices`), KPI strip, dense
+  Cells/Routes/Active Leases tables with `/` filters and inline
+  `DRAIN`/`REVOKE`, a right-hand Radix Sheet Node Inspector, diffed millisecond
+  Live Event Feed, Prometheus trends plus parsed/raw metric views, Admin API
+  Playground, and a `cmdk` `⌘K` command palette with `j/k/d/r` shortcuts.
+- **Electron desktop shell (`console-desktop/`)**: a thin TypeScript Electron
+  wrapper reusing the same `console-web` bundle with native macOS
+  `hiddenInset` title bar drag regions, native menus (`⌘K`, refresh, DevTools),
+  `contextIsolation: true`, `nodeIntegration: false`, and `electron-builder`
+  packaging for `.app`/`.dmg`.
 - **Typed protocol bindings**: `ts-rs` v11 exports Director/protocol DTOs to
-  `web/src/generated/` via `fast-relay generate-ts --out web/src/generated`; the
-  test suite includes a generated-binding drift check and embedded UI/proxy tests.
+  `console-web/src/generated/` via
+  `fast-relay generate-ts --out console-web/src/generated`; the test suite
+  includes a generated-binding drift check plus `--cors-origin` / `--ui-dir`
+  integration tests that pass in a pure Rust environment with no frontend build.
 - **Hardened edge**: pre-auth `governor` global/per-IP rate limits, HTTP body
   size and request timeout limits, bounded WebSocket frame sizes, host Control
   idle timeout cleanup, and optional native TLS (HTTPS + WSS) via rustls.
@@ -60,11 +72,30 @@ state machines and the threat model.
 | `relay-core` | `crates/relay-core` | Director control plane, Cell data plane, ES256 authority/JWKS verification, metrics, combined/director/cell startup. |
 | `relay-sdk` | `crates/relay-sdk` | `HostAgent`, `ClientDialer`, `MuxSession`/`MuxStream`/`MuxTunnel`, Noise XX record layer (`snow`) with persistent host identity and pinning, reconnect/backoff, WebSocket TLS/custom-CA setup. |
 | `relay-cli` | `crates/relay-cli` | `fast-relay` binary: `serve`, `status`, `revoke`, `cell drain`, `token issue`, `expose`, `dial`, `generate-ts`. |
+| `console-web` | `console-web/` | Standalone Director NOC console (React 19, TypeScript, Vite, Tailwind CSS v4, Radix UI/shadcn-style primitives, TanStack Query, cmdk, sonner). Protocol DTOs are not hand-written: they come from `console-web/src/generated/`. |
+| `console-desktop` | `console-desktop/` | Thin Electron desktop shell (TypeScript, main/preload, secure defaults, native menu, electron-builder macOS packaging) that loads the same `console-web` UI. |
 
-The Director console source lives in `web/` (React 18 + Vite 5 + TypeScript), and
-its built assets are checked in under `web/dist/` and embedded into the binary
-with `include_bytes!`. Rust-only builds and tests therefore do not need Node.js;
-run `npm --prefix web run build` (or `just ui-build`) after frontend changes.
+The Rust workspace and frontend are fully decoupled: `cargo build` / `cargo test`
+never embed, require, or touch frontend build output. The Director can still
+serve a locally built bundle when explicitly asked with `--ui-dir <path>`, and
+can allow browser calls from an independently hosted console or Vite dev server
+with `--cors-origin <origin>`. By default no CORS wildcard is enabled and no UI
+routes are mounted.
+
+Frontend stack overview:
+
+- `console-web/`: React 19 + TypeScript + Vite 6, Tailwind CSS v4
+  (`@tailwindcss/vite`), shadcn/ui-style primitives over Radix UI
+  (`@radix-ui/react-dialog`, `@radix-ui/react-tabs`, `@radix-ui/react-tooltip`,
+  `class-variance-authority`, `clsx`, `tailwind-merge`), `lucide-react` icons,
+  `cmdk` command palette, `sonner` toasts, `@tanstack/react-query` polling and
+  cache invalidation. Uses `npm` with the public registry lockfile
+  (`console-web/package-lock.json`).
+- `console-desktop/`: TypeScript + Electron (`titleBarStyle: 'hiddenInset'` on
+  macOS, `contextIsolation: true`, `nodeIntegration: false`, custom
+  `fast-relay-console://` protocol with CSP, `capturePage()` screenshot helper
+  via `FAST_RELAY_CAPTURE_PATH` in development/verification), plus
+  `electron-builder` macOS `.app`/`.dmg` configuration.
 
 ## Quick start (single-process combined mode)
 
@@ -154,11 +185,43 @@ fast-relay --director http://127.0.0.1:9000 --admin-token "$ADMIN_TOKEN" \
 Admin endpoints also accept `x-fast-relay-admin-secret` when the server was
 started with `--admin-secret` / `FAST_RELAY_ADMIN_SECRET`.
 
-### Director console UI
+### Director console UI (`console-web/` + `console-desktop/`)
 
-The binary embeds the Director console and serves it at `/ui` (`/` redirects to
-`/ui`). Authenticate with the admin secret (`x-fast-relay-admin-secret`) or an
-admin JWT; the credential is kept only in browser `sessionStorage` for that tab.
+The console is a standalone SPA that connects to any Director Base URL. On the
+login screen or the top connection bar you can enter a Director Base URL
+(defaults to same-origin when served by the Director, or
+`http://127.0.0.1:19480` for standalone/dev/Electron), save multiple named
+environment profiles, and switch clusters. Authenticate with the admin secret
+(`x-fast-relay-admin-secret`) or an admin JWT; the credential is kept only in
+browser `sessionStorage` for that tab/session.
+
+There are three supported ways to run it:
+
+```sh
+# 1. Independent console (Vite dev or static dist) against a separate Director.
+npm --prefix console-web ci
+npm --prefix console-web run dev                 # http://127.0.0.1:5173, default Director http://127.0.0.1:19480
+
+# Director must allow the console origin when it is cross-origin:
+fast-relay --data-dir .fast-relay serve --role director --listen 127.0.0.1:19480 \
+  --internal-secret "$INTERNAL_SECRET" \
+  --cors-origin http://127.0.0.1:5173
+
+# Static build served by any web server (nginx, python -m http.server, ...):
+npm --prefix console-web run build
+npx --prefix console-web vite preview --base /ui/ --port 4173
+
+# 2. Optional single-host mode: mount console-web/dist in the Director binary.
+fast-relay --data-dir .fast-relay serve --role combined --listen 127.0.0.1:19480 \
+  --ui-dir console-web/dist                     # serves /ui (and / redirects to /ui)
+
+# 3. Electron desktop shell reusing the same console-web build.
+npm --prefix console-web run build
+npm --prefix console-desktop ci
+npm --prefix console-desktop run start           # native window loading ../console-web/dist
+npm --prefix console-desktop run dev             # Vite dev server + Electron
+npm --prefix console-desktop run dist            # electron-builder macOS .app/.dmg
+```
 
 The console keeps an obsidian NOC interaction model: the KPI strip and interactive
 topology sit above three dense tables (Cells, Routes, Active Leases) with
@@ -176,21 +239,31 @@ cards. The bottom workbench switches between:
 3. **Admin API Playground** — a live log of issued admin requests with JSON
    request/response bodies for troubleshooting and copying.
 
-`⌘K` / `Ctrl+K` opens fuzzy search over Cells, Endpoints, Leases and operations
-(`drain <cell>`, `revoke <lease|endpoint>`, `refresh`, `toggle pause`); `j`/`k`
-moves selection, `d` drains, `r` revokes, `/` filters, and `Esc` closes. In
+`⌘K` / `Ctrl+K` opens the `cmdk` fuzzy command palette over Cells, Endpoints,
+Leases and operations (`drain <cell>`, `revoke <lease|endpoint>`, `refresh`,
+`toggle pause`, `switch director environment`); `j`/`k` moves selection, `d`
+drains, `r` revokes, `/` filters, `Esc` closes. Drain/Revoke and error feedback
+use `sonner` toasts, polling/caching/pause and post-action invalidation use
+`@tanstack/react-query`, and the right-hand Node Inspector is a Radix Sheet. In
 separated mode the console aggregates Director `/metrics` with each Cell's
 metrics through the admin-only proxy `GET /v1/admin/cells/{cell_id}/metrics`.
+In Electron on macOS, the preload bridge exposes minimal desktop metadata so the
+top bar automatically reserves traffic-light space and applies
+`-webkit-app-region: drag` / `no-drag` regions.
 
-Frontend source and generated bindings:
+Frontend source, generated bindings and CI commands:
 
 ```sh
-# Regenerate ts-rs v11 TypeScript bindings (checked in under web/src/generated/).
-fast-relay generate-ts --out web/src/generated   # or: just generate-ts
+# Regenerate ts-rs v11 TypeScript bindings (checked in under console-web/src/generated/).
+fast-relay generate-ts --out console-web/src/generated   # or: just generate-ts
 
-# Rebuild the checked-in embedded assets under web/dist/.
-npm --prefix web ci
-npm --prefix web run build                       # or: just ui-build
+# Build/serve the standalone console (no checked-in dist/).
+npm --prefix console-web ci --registry=https://registry.npmjs.org/
+npm --prefix console-web run build                        # or: just console-web-build
+
+# Compile the Electron main/preload TypeScript (CI skips the Electron binary download).
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm --prefix console-desktop ci --registry=https://registry.npmjs.org/
+npm --prefix console-desktop run build                    # or: just console-desktop-build
 ```
 
 ## Separated Director + Cell deployment
@@ -246,6 +319,8 @@ Useful server flags (all have TOML-file equivalents):
 | `--rate-limit-global-burst <n>` | `20000` | Global token bucket burst capacity. |
 | `--rate-limit-per-ip-per-second <n>` | `500` | Per-client-IP pre-auth request rate. |
 | `--rate-limit-per-ip-burst <n>` | `1000` | Per-client-IP token bucket burst capacity. |
+| `--cors-origin <origin>` | - | Explicit CORS origin allowed to call the Director API from a browser (repeatable/comma-separated; wildcard `*` rejected; env `FAST_RELAY_CORS_ORIGIN`). |
+| `--ui-dir <path>` | - | Optional prebuilt `console-web/dist` directory served at `/ui` with `/` redirecting to `/ui`; when unset no UI routes are mounted (env `FAST_RELAY_UI_DIR`). |
 | `--config <file.toml>` | - | Load defaults from TOML; explicit CLI flags override file values. |
 
 Example TOML config:
@@ -271,12 +346,15 @@ request_timeout_ms = 30000
 control_idle_timeout_ms = 75000
 # tls_cert_path = "cert.pem"
 # tls_key_path = "key.pem"
+cors_origin = "http://127.0.0.1:5173"
+ui_dir = "console-web/dist"
 ```
 
 Environment variables: `FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`,
 `FAST_RELAY_DATA_DIR`, `FAST_RELAY_LOG_FORMAT` (`text` or `json`),
 `FAST_RELAY_INTERNAL_SECRET`, `FAST_RELAY_ADMIN_SECRET`,
 `FAST_RELAY_TLS_CERT`, `FAST_RELAY_TLS_KEY`, `FAST_RELAY_IDENTITY_KEY`,
+`FAST_RELAY_CORS_ORIGIN`, `FAST_RELAY_UI_DIR`,
 `FAST_RELAY_CA_CERT`, `FAST_RELAY_HOST_PUBKEY`,
 `FAST_RELAY_HOST_TOKEN`, `FAST_RELAY_CLIENT_TOKEN`, `RUST_LOG`.
 
@@ -378,19 +456,26 @@ The integration suite runs real loopback TCP and WebSocket servers with no mocks
     renders valid Prometheus text with histogram buckets/sum/count, and
     `RunningServer::shutdown` cancels active control/splice tasks promptly
     without hanging.
-18. `director_ui` (`crates/relay-core/tests/director_ui.rs`): embedded `/ui`
-    console assets are served with `/` redirecting to `/ui`, the formal fused
-    console title/features are present, and the admin-only cross-Cell metrics
-    proxy forwards Prometheus text (`401` unauthenticated, `404` unknown Cell).
+18. `director_ui` (`crates/relay-core/tests/director_ui.rs`): `--ui-dir` static
+    serving at `/ui` (with `/` redirect, SPA fallback, asset content types,
+    traversal/missing-asset `404`), no UI routes when unset, configurable CORS
+    headers/preflight and wildcard rejection, startup validation of invalid UI
+    dirs, plus the admin-only cross-Cell metrics proxy (`401` unauthenticated,
+    `404` unknown Cell).
+19. `cli_cors_ui` (`crates/relay-cli/tests/cli_cors_ui.rs`): compiled
+    `fast-relay serve` with `--cors-origin` / `--ui-dir` flags, TOML `ui_dir`,
+    and `FAST_RELAY_CORS_ORIGIN` env configuration.
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` and `cli_expose_dial_smoke.rs`
 additionally execute the compiled `fast-relay` binary for `serve`,
 `token issue`, `status`, `revoke`, `cell drain`, `expose`, and `dial`.
 
 `crates/relay-proto/tests/generated_ts_drift.rs` verifies that checked-in
-`web/src/generated/` files match `export_typescript`. Frontend changes should
-pass `npm --prefix web run build`, and CI's `web` job rebuilds the console and
-checks that checked-in `web/dist/` matches the source build.
+`console-web/src/generated/` files match `export_typescript`. CI runs pure Rust
+(`cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace`, `cargo deny check`) without Node, and a separate
+`console` job runs `npm ci` + `npm run build` for `console-web` and TypeScript
+compilation for `console-desktop` with `ELECTRON_SKIP_BINARY_DOWNLOAD=1`.
 
 ## Protocol and API surface
 
@@ -400,8 +485,10 @@ checks that checked-in `web/dist/` matches the source build.
   `GET /v1/admin/cells/{cell_id}/metrics` (admin-only Cell metrics proxy),
   `GET /v1/jwks.json`, `GET /healthz`, `GET /metrics`,
   `POST /v1/internal/leases/verify` (internal secret).
-- Embedded Director console: `GET /` redirects to `/ui`; `GET /ui`,
-  `GET /ui/assets/app.js`, and `GET /ui/assets/app.css` serve the built console.
+- Optional mounted Director console (`--ui-dir`): `GET /` redirects to `/ui`;
+  `GET /ui` and `GET /ui/*` serve the local `console-web/dist` bundle with SPA
+  fallback. Without `--ui-dir` these routes are not mounted. CORS responses are
+  emitted only for explicit `--cors-origin` entries.
 - WebSocket (Cell): `GET /v1/control?endpoint=...` (host control),
   `GET /v1/splice?splice_id=...` (dialer), `GET /v1/splice/host?splice_id=...&endpoint=...`
   (host join), `POST /v1/internal/revoke`, `POST /v1/internal/drain`.
