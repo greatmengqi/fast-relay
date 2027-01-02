@@ -213,6 +213,10 @@ flowchart LR
 Director 自身不保存状态。可以在负载均衡后面运行任意多个；它们必须共用数据库、签名密钥与
 内部密钥。
 
+Kubernetes 清单（PostgreSQL 16 + 2 个无状态 Director + 3 个带优雅 drain 的 Cell +
+Console Web，含 Kustomize base/dev/demo overlay 与生产检查清单）见
+[deploy/k8s/README.zh-CN.md](./deploy/k8s/README.zh-CN.md)。
+
 ```sh
 fast-relay keygen signing-key --out /etc/fast-relay/signing-key.pem
 

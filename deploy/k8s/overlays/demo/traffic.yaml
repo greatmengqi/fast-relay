@@ -1,0 +1,102 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-traffic
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: demo-traffic
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-relay
+      app.kubernetes.io/instance: fast-relay
+      app.kubernetes.io/component: demo-traffic
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fast-relay
+        app.kubernetes.io/instance: fast-relay
+        app.kubernetes.io/component: demo-traffic
+    spec:
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: tools
+          image: fast-relay:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - cp /usr/local/bin/fast-relay /tools/fast-relay && chmod 0755 /tools/fast-relay
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tools
+              mountPath: /tools
+      containers:
+        - name: traffic
+          image: python:3.12-slim-bookworm
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-u", "/app/traffic.py"]
+          env:
+            - name: DIRECTOR_URL
+              value: http://fast-relay-director:8080
+            - name: FAST_RELAY_BIN
+              value: /tools/fast-relay
+            - name: SIGNING_KEY_PATH
+              value: /etc/fast-relay/signing-key.pem
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: HOME
+              value: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: script
+              mountPath: /app
+              readOnly: true
+            - name: tools
+              mountPath: /tools
+              readOnly: true
+            - name: signing-key
+              mountPath: /etc/fast-relay
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: script
+          configMap:
+            name: demo-traffic-script
+        - name: tools
+          emptyDir: {}
+        - name: signing-key
+          secret:
+            secretName: fast-relay-secrets
+            defaultMode: 0440
+            items:
+              - key: signing-key.pem
+                path: signing-key.pem
+        - name: tmp
+          emptyDir: {}

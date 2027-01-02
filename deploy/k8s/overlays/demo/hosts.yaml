@@ -1,0 +1,154 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-host
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: demo-host
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: demo-host
+  ports:
+    - name: control
+      port: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: demo-host
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/instance: fast-relay
+    app.kubernetes.io/component: demo-host
+spec:
+  serviceName: demo-host
+  replicas: 6
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fast-relay
+      app.kubernetes.io/instance: fast-relay
+      app.kubernetes.io/component: demo-host
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fast-relay
+        app.kubernetes.io/instance: fast-relay
+        app.kubernetes.io/component: demo-host
+    spec:
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: bootstrap
+          image: fast-relay:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              index="${POD_NAME##*-}"
+              case "$index" in
+                0) endpoint="prod-api-01@prod" ;;
+                1) endpoint="prod-db-tunnel@prod" ;;
+                2) endpoint="dev-mac-studio@dev" ;;
+                3) endpoint="gpu-worker-01@ml" ;;
+                4) endpoint="edge-gateway-02@edge" ;;
+                5) endpoint="prod-cache-03@prod" ;;
+                *) echo "unknown demo-host ordinal: $index" >&2; exit 1 ;;
+              esac
+              printf '%s' "$endpoint" > /state/endpoint
+              /usr/local/bin/fast-relay keygen host-identity --out /state/host-identity > /state/host-pubkey.txt
+              /usr/local/bin/fast-relay token issue --scope host-base \
+                --endpoint "$endpoint" --subject "host-$index" --ttl-secs 86400 \
+                --signing-key-path /etc/fast-relay/signing-key.pem > /state/host.token
+              chmod 600 /state/host-identity /state/host.token
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: state
+              mountPath: /state
+            - name: signing-key
+              mountPath: /etc/fast-relay
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: host
+          image: fast-relay:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              endpoint="$(cat /state/endpoint)"
+              target_ip=""
+              i=0
+              while [ "$i" -lt 30 ]; do
+                set -- $(getent ahostsv4 demo-echo 2>/dev/null || true)
+                if [ -n "${1:-}" ]; then
+                  target_ip="$1"
+                  break
+                fi
+                i=$((i + 1))
+                sleep 1
+              done
+              if [ -z "$target_ip" ]; then
+                echo "could not resolve demo-echo" >&2
+                exit 1
+              fi
+              exec /usr/local/bin/fast-relay --director-url http://fast-relay-director:8080 expose \
+                --endpoint "$endpoint" \
+                --token "$(cat /state/host.token)" \
+                --target "${target_ip}:9000" \
+                --identity /state/host-identity
+          env:
+            - name: FAST_RELAY_LOG_FORMAT
+              value: json
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: state
+              mountPath: /state
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: state
+          emptyDir: {}
+        - name: signing-key
+          secret:
+            secretName: fast-relay-secrets
+            defaultMode: 0440
+            items:
+              - key: signing-key.pem
+                path: signing-key.pem
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fast-relay
+resources:
+  - ../dev
+  - configmaps.yaml
+  - echo.yaml
+  - hosts.yaml
+  - traffic.yaml
+  - pairing-seed.yaml
+images:
+  - name: fast-relay
+    newTag: dev
+  - name: console-web
+    newTag: dev

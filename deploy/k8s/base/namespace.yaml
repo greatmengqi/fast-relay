@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fast-relay
+  labels:
+    app.kubernetes.io/name: fast-relay
+    app.kubernetes.io/part-of: fast-relay
