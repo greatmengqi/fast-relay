@@ -31,4 +31,8 @@ issued_at_unix_ms: number,
 /**
  * Expiry time in milliseconds since the Unix epoch.
  */
-expires_at_unix_ms: number, };
+expires_at_unix_ms: number, 
+/**
+ * Number of active splices currently holding this lease on its Cell, when reported.
+ */
+active_splices?: number | null, };

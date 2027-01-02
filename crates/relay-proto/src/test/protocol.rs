@@ -49,6 +49,7 @@ fn heartbeat_roundtrip_and_validation() {
         draining: false,
         cell_incarnation: "inc-1".into(),
         ready: true,
+        active_lease_ids: vec!["lease-1".into()],
     };
     let encoded = serde_json::to_vec(&heartbeat).unwrap();
     let decoded: HeartbeatRequest = serde_json::from_slice(&encoded).unwrap();
@@ -61,8 +62,9 @@ fn heartbeat_roundtrip_and_validation() {
 
     let response = HeartbeatResponse {
         ok: true,
-        draining: false,
+        draining: true,
         server_time_unix_ms: 42,
+        drain_deadline_ms: Some(4200),
     };
     let decoded: HeartbeatResponse =
         serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
@@ -177,6 +179,8 @@ fn lease_verify_and_status_roundtrip() {
             endpoints: vec!["echo@dev".into()],
             cell_incarnation: "inc-1".into(),
             ready: true,
+            drain_deadline_ms: Some(1234),
+            active_lease_ids: vec!["lease-1".into()],
         }],
         routes: vec![RouteView {
             endpoint_id: "echo@dev".into(),
@@ -193,6 +197,7 @@ fn lease_verify_and_status_roundtrip() {
             epoch: 1,
             issued_at_unix_ms: 1,
             expires_at_unix_ms: 2,
+            active_splices: Some(1),
         }],
     };
     let decoded: AdminStatusResponse =

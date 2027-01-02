@@ -60,6 +60,10 @@ pub struct ServerConfig {
     /// Database URL: `postgres://`/`postgresql://` selects PostgreSQL, `sqlite://`
     /// selects a SQLite file, and unset defaults to `<data_dir>/director.db`.
     pub database_url: Option<String>,
+    /// Maximum PostgreSQL connection pool size (validated to 4..=256).
+    pub database_max_connections: u32,
+    /// PostgreSQL pool acquire timeout in milliseconds.
+    pub database_acquire_timeout_ms: u64,
     /// Optional path to a shared PKCS#8 PEM signing key for stateless Directors.
     pub signing_key_path: Option<PathBuf>,
     /// Optional inline PEM signing key (for example from an environment variable).
@@ -113,12 +117,16 @@ pub struct ServerConfig {
     pub rate_limit_per_ip_per_second: u32,
     /// Per-client-IP burst capacity.
     pub rate_limit_per_ip_burst: u32,
+    /// Reverse proxy IPs/CIDRs trusted to supply `X-Forwarded-For`.
+    pub trusted_proxies: Vec<String>,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_request_body_bytes: usize,
     /// Per-request HTTP timeout in milliseconds.
     pub request_timeout_ms: u64,
     /// Idle timeout for host Control WebSocket sessions in milliseconds.
     pub control_idle_timeout_ms: u64,
+    /// Default drain grace deadline in milliseconds when a drain request omits one.
+    pub drain_default_deadline_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -130,6 +138,8 @@ impl Default for ServerConfig {
                 .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 9000))),
             data_dir: PathBuf::from(".fast-relay"),
             database_url: None,
+            database_max_connections: 32,
+            database_acquire_timeout_ms: 10_000,
             signing_key_path: None,
             signing_key_pem: None,
             verify_key_paths: Vec::new(),
@@ -156,9 +166,11 @@ impl Default for ServerConfig {
             rate_limit_global_burst: 20_000,
             rate_limit_per_ip_per_second: 500,
             rate_limit_per_ip_burst: 1_000,
+            trusted_proxies: Vec::new(),
             max_request_body_bytes: 1024 * 1024,
             request_timeout_ms: 30_000,
             control_idle_timeout_ms: 75_000,
+            drain_default_deadline_ms: 30_000,
         }
     }
 }
@@ -189,6 +201,32 @@ impl ServerConfig {
     #[must_use]
     pub fn with_database_url(mut self, url: impl Into<String>) -> Self {
         self.database_url = Some(url.into());
+        self
+    }
+
+    /// Sets PostgreSQL connection pool size and acquire timeout.
+    #[must_use]
+    pub const fn with_database_pool(
+        mut self,
+        max_connections: u32,
+        acquire_timeout_ms: u64,
+    ) -> Self {
+        self.database_max_connections = max_connections;
+        self.database_acquire_timeout_ms = acquire_timeout_ms;
+        self
+    }
+
+    /// Sets the trusted reverse proxy IPs or CIDRs used for client IP extraction.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<String>) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
+    }
+
+    /// Sets the default drain grace deadline in milliseconds.
+    #[must_use]
+    pub const fn with_drain_default_deadline_ms(mut self, deadline_ms: u64) -> Self {
+        self.drain_default_deadline_ms = deadline_ms;
         self
     }
 

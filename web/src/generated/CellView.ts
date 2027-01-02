@@ -51,4 +51,12 @@ cell_incarnation: string,
 /**
  * Latest readiness reported via heartbeat.
  */
-ready: boolean, };
+ready: boolean, 
+/**
+ * Persisted absolute drain deadline in milliseconds since the Unix epoch.
+ */
+drain_deadline_ms?: number | null, 
+/**
+ * Lease ids currently active on the Cell, as last reported by heartbeat.
+ */
+active_lease_ids?: Array<string>, };

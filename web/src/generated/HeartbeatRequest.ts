@@ -43,4 +43,8 @@ cell_incarnation: string,
 /**
  * Whether the Cell is ready to accept new work (JWKS warm and not draining).
  */
-ready: boolean, };
+ready: boolean, 
+/**
+ * Lease ids currently held by live or pending splices on this Cell.
+ */
+active_lease_ids?: Array<string>, };

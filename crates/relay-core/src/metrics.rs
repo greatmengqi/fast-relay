@@ -64,6 +64,7 @@ pub struct Metrics {
     host_timeouts: Family<RoleLabel, Counter>,
     rate_limited: Family<ScopeLabel, Counter>,
     epoch_fencing_rejections: Family<RoleLabel, Counter>,
+    jwks_refresh_failures: Counter,
 }
 
 impl Default for Metrics {
@@ -161,6 +162,12 @@ impl Metrics {
             "Total lease or assignment verifications rejected for stale route epochs",
             epoch_fencing_rejections.clone(),
         );
+        let jwks_refresh_failures = Counter::default();
+        registry.register(
+            "fast_relay_jwks_refresh_failures",
+            "Total JWKS refresh or stale-key verification failures observed by Cells",
+            jwks_refresh_failures.clone(),
+        );
         Self {
             registry,
             controls,
@@ -177,6 +184,7 @@ impl Metrics {
             host_timeouts,
             rate_limited,
             epoch_fencing_rejections,
+            jwks_refresh_failures,
         }
     }
 
@@ -262,6 +270,17 @@ impl Metrics {
         self.epoch_fencing_rejections
             .get_or_create(&Self::role(role))
             .inc();
+    }
+
+    /// Records a JWKS refresh or stale-key verification failure.
+    pub fn record_jwks_refresh_failure(&self) {
+        self.jwks_refresh_failures.inc();
+    }
+
+    /// Returns the number of JWKS refresh failures recorded so far.
+    #[must_use]
+    pub fn jwks_refresh_failures(&self) -> u64 {
+        self.jwks_refresh_failures.get()
     }
 
     /// Renders all metrics in Prometheus/OpenMetrics text exposition format.

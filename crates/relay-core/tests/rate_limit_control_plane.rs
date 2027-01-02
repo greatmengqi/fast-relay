@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pretty_assertions::assert_eq;
 use relay_core::auth::INTERNAL_SECRET_HEADER;
-use relay_core::{Role, ServerConfig, start_cell, start_director};
+use relay_core::{Role, ServerConfig, start_cell, start_combined, start_director};
 use relay_proto::{
     HeartbeatRequest, LeaseVerifyRequest, LeaseVerifyResponse, PROTOCOL_VERSION, ResolveRequest,
     TokenScope,
@@ -71,6 +71,7 @@ fn spawn_control_plane_probes(
             draining: false,
             cell_incarnation: "inc-probe".to_owned(),
             ready: true,
+            active_lease_ids: Vec::new(),
         };
         let verify = LeaseVerifyRequest {
             lease_id: "missing-lease".to_owned(),
@@ -277,4 +278,217 @@ async fn per_ip_resolve_flood_does_not_rate_limit_control_plane_or_mark_cell_off
     host.shutdown().await;
     cell.shutdown().await;
     director.shutdown().await;
+}
+
+async fn resolve_status_with_forwarded_for(
+    base_url: &str,
+    token: &str,
+    forwarded_for: Option<&str>,
+) -> u16 {
+    let mut builder = reqwest::Client::new()
+        .post(format!("{base_url}/v1/resolve"))
+        .bearer_auth(token)
+        .json(&ResolveRequest {
+            endpoint_id: ENDPOINT.to_owned(),
+        });
+    if let Some(value) = forwarded_for {
+        builder = builder.header("x-forwarded-for", value);
+    }
+    builder
+        .send()
+        .await
+        .expect("resolve request")
+        .status()
+        .as_u16()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_buckets_keep_exempt_paths_available() {
+    let dir = temp_dir();
+    let server = start_combined(
+        ServerConfig::default()
+            .with_listen_addr(loopback_ephemeral())
+            .with_data_dir(dir.path())
+            .with_rate_limits(1, 1, 1, 1),
+    )
+    .await
+    .expect("start combined");
+    let token = server
+        .authority()
+        .expect("authority")
+        .issue_token(
+            TokenScope::ClientConnect,
+            "client-exempt-paths",
+            Some(ENDPOINT),
+            120,
+        )
+        .expect("client token")
+        .0;
+    let client = reqwest::Client::new();
+    let base_url = server.http_url.clone();
+    wait_for(
+        || async {
+            client
+                .get(format!("{base_url}/readyz"))
+                .send()
+                .await
+                .is_ok_and(|response| response.status().as_u16() == 200)
+        },
+        "combined server ready before exhaust",
+    )
+    .await;
+
+    let first = resolve_status_with_forwarded_for(&base_url, &token, None).await;
+    assert_ne!(first, 429, "first resolve should consume the bucket");
+    let second = resolve_status_with_forwarded_for(&base_url, &token, None).await;
+    assert_eq!(second, 429, "second resolve must be rate limited");
+
+    for path in [
+        "/healthz",
+        "/readyz",
+        "/metrics",
+        "/v1/jwks.json",
+        "/ui",
+        "/ui/assets/app.js",
+    ] {
+        let response = client
+            .get(format!("{base_url}{path}"))
+            .send()
+            .await
+            .expect("exempt GET request");
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "exempt path {path} must stay available"
+        );
+    }
+    let root = client
+        .get(format!("{base_url}/"))
+        .send()
+        .await
+        .expect("root request");
+    assert_ne!(root.status().as_u16(), 429, "root path must be exempt");
+
+    let heartbeat = client
+        .post(format!("{base_url}/v1/cells/heartbeat"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("heartbeat request");
+    assert_ne!(
+        heartbeat.status().as_u16(),
+        429,
+        "internal heartbeat path must be exempt"
+    );
+    let verify = client
+        .post(format!("{base_url}/v1/internal/leases/verify"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("internal verify request");
+    assert_ne!(
+        verify.status().as_u16(),
+        429,
+        "internal API path must be exempt"
+    );
+    assert_eq!(
+        resolve_status_with_forwarded_for(&base_url, &token, None).await,
+        429,
+        "resolve must remain rate limited after exempt probes"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn untrusted_spoofed_forwarded_for_is_ignored() {
+    let dir = temp_dir();
+    let server = start_combined(
+        ServerConfig::default()
+            .with_listen_addr(loopback_ephemeral())
+            .with_data_dir(dir.path())
+            .with_rate_limits(1_000_000, 1_000_000, 1, 1),
+    )
+    .await
+    .expect("start combined");
+    let token = server
+        .authority()
+        .expect("authority")
+        .issue_token(
+            TokenScope::ClientConnect,
+            "client-spoof-xff",
+            Some(ENDPOINT),
+            120,
+        )
+        .expect("client token")
+        .0;
+
+    let first =
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some("203.0.113.10")).await;
+    assert_ne!(first, 429);
+    let second =
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some("203.0.113.11")).await;
+    assert_eq!(
+        second, 429,
+        "untrusted peers must not gain independent buckets from spoofed XFF"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_proxy_forwarded_for_limits_clients_independently() {
+    let dir = temp_dir();
+    let server = start_combined(
+        ServerConfig::default()
+            .with_listen_addr(loopback_ephemeral())
+            .with_data_dir(dir.path())
+            .with_rate_limits(1_000_000, 1_000_000, 1, 1)
+            .with_trusted_proxies(vec!["127.0.0.1/32".to_owned(), "10.0.0.0/8".to_owned()]),
+    )
+    .await
+    .expect("start combined");
+    let token = server
+        .authority()
+        .expect("authority")
+        .issue_token(
+            TokenScope::ClientConnect,
+            "client-trusted-xff",
+            Some(ENDPOINT),
+            120,
+        )
+        .expect("client token")
+        .0;
+
+    let client_a_chain = "198.51.100.5, 10.1.2.3";
+    assert_ne!(
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some(client_a_chain)).await,
+        429
+    );
+    assert_eq!(
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some(client_a_chain)).await,
+        429,
+        "same forwarded client must share one bucket after skipping trusted hops"
+    );
+    let client_b_chain = "198.51.100.6, 10.9.8.7";
+    assert_ne!(
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some(client_b_chain)).await,
+        429,
+        "different forwarded clients must have independent buckets"
+    );
+    assert_eq!(
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some(client_b_chain)).await,
+        429
+    );
+
+    assert_ne!(
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some("not-an-ip")).await,
+        429,
+        "malformed XFF falls back to the peer bucket"
+    );
+    assert_eq!(
+        resolve_status_with_forwarded_for(&server.http_url, &token, Some("not-an-ip")).await,
+        429,
+        "malformed XFF must reuse the peer bucket"
+    );
+    server.shutdown().await;
 }

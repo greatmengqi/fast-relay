@@ -15,4 +15,8 @@ draining: boolean,
 /**
  * Director wall clock in milliseconds since the Unix epoch.
  */
-server_time_unix_ms: number, };
+server_time_unix_ms: number, 
+/**
+ * Authoritative absolute drain deadline in milliseconds since the Unix epoch.
+ */
+drain_deadline_ms?: number | null, };

@@ -55,12 +55,27 @@ pub enum StoreError {
     /// Invalid store configuration.
     #[error("configuration error: {0}")]
     Config(String),
+    /// Route changed or became ineligible while issuing a lease.
+    #[error("stale route")]
+    StaleRoute,
+    /// Stored value could not be decoded or converted losslessly.
+    #[error("decode error: {0}")]
+    Decode(String),
 }
 
 /// Abstract state store shared by the Director and the combined role.
 pub trait RelayStore: Send + Sync + 'static {
     /// Inserts or refreshes a Cell heartbeat and synchronises its endpoint routes.
     fn upsert_cell_heartbeat<'a>(&'a self, hb: &'a CellHeartbeat) -> StoreFuture<'a, CellRecord>;
+
+    /// Inserts or refreshes a Cell heartbeat using the Director's heartbeat freshness cutoff.
+    fn upsert_cell_heartbeat_with_healthy_after<'a>(
+        &'a self,
+        hb: &'a CellHeartbeat,
+        _healthy_after_ms: u64,
+    ) -> StoreFuture<'a, CellRecord> {
+        self.upsert_cell_heartbeat(hb)
+    }
 
     /// Marks Cells whose last heartbeat is older than `cutoff_ms` as unhealthy and
     /// removes their endpoint routes. Returns the affected Cell ids.
@@ -76,11 +91,22 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Fetches one Cell by id.
     fn get_cell<'a>(&'a self, cell_id: &'a str) -> StoreFuture<'a, Option<CellRecord>>;
 
-    /// Sets the draining flag of a Cell.
+    /// Sets the draining flag of a Cell without an explicit deadline.
     fn set_cell_draining<'a>(
         &'a self,
         cell_id: &'a str,
         draining: bool,
+        now_ms: u64,
+    ) -> StoreFuture<'a, Option<CellRecord>> {
+        self.set_cell_drain_state(cell_id, draining, None, now_ms)
+    }
+
+    /// Sets the draining flag and absolute drain deadline of a Cell.
+    fn set_cell_drain_state<'a>(
+        &'a self,
+        cell_id: &'a str,
+        draining: bool,
+        drain_deadline_ms: Option<u64>,
         now_ms: u64,
     ) -> StoreFuture<'a, Option<CellRecord>>;
 

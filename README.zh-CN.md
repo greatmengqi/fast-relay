@@ -223,13 +223,15 @@ Cell；客户端通过 `http://127.0.0.1:9000` 向 Director 做 resolve。只要
 | `--role combined\|director\|cell` | `combined` | 进程角色。 |
 | `--listen <addr>` | `127.0.0.1:9000` | HTTP/WebSocket 监听地址（`:0` 会分配临时端口）。 |
 | `--data-dir <dir>` | `.fast-relay` | 本地 SQLite 数据库（未设置 `--database-url` 时）、host 身份与可选开发签名密钥（`signing-key.pem`）。 |
-| `--database-url <url>` | - | 以 `postgres://`/`postgresql://` 开头时选择 `PostgresStore`；`sqlite://<path>` 或未设置时选择 SQLite。环境变量：`FAST_RELAY_DATABASE_URL`。 |
+| `--database-url <url>` | - | 以 `postgres://`/`postgresql://` 开头时选择 `PostgresStore`；`sqlite://<path>` 或未设置时选择 SQLite。PostgreSQL 部署在打开存储前必须提供显式签名密钥。环境变量：`FAST_RELAY_DATABASE_URL`。 |
+| `--database-max-connections <n>` | `32` | PostgreSQL 连接池大小（`4..=256`）。环境变量：`FAST_RELAY_DATABASE_MAX_CONNECTIONS`；TOML：`database_max_connections`。 |
+| `--database-acquire-timeout-ms <ms>` | `10000` | PostgreSQL 连接池获取超时。环境变量：`FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`；TOML：`database_acquire_timeout_ms`。 |
 | `--signing-key-path <pem>` | `<data-dir>/signing-key.pem` | 共享 PKCS#8 PEM ES256 签名密钥。环境变量：`FAST_RELAY_SIGNING_KEY_PATH`。 |
 | `--signing-key-pem <pem>` | - | 内联 PKCS#8 PEM 签名密钥（生产环境优先用环境变量）。环境变量：`FAST_RELAY_SIGNING_KEY_PEM`。 |
 | `--verify-key-path <pem>` | - | 用于平滑轮换的历史验证密钥 PEM 路径（可重复）；内联 PEM 用 `FAST_RELAY_VERIFY_KEYS_PEM`。 |
 | `--jwks-max-stale-ms <ms>` | `1800000` | Cell 缓存远程 JWKS 的有界 stale-if-error 窗口。 |
 | `--jwks-fetch-retry-after-ms <ms>` | `30000` | 远程 JWKS 刷新失败后的冷却时间。 |
-| `--jwks-refresh-interval-ms <ms>` | `60000` | 远程 JWKS 周期刷新间隔。 |
+| `--jwks-refresh-interval-ms <ms>` | `60000` | 远程 JWKS 周期刷新间隔；实际刷新阈值为 `min(interval, max_stale / 2)`。 |
 | `--cell-id <id>` | `cell-local` | Cell 标识（cell 与 combined 角色）。 |
 | `--director-url <url>` | - | cell 角色必填；Cell 通过该 Director/LB 基础 URL 心跳、拉取 JWKS 并校验 lease。 |
 | `--advertise-url <ws-url>` | 由绑定地址推导 | 面向 dialer 的 Cell WebSocket URL。 |
@@ -250,6 +252,8 @@ Cell；客户端通过 `http://127.0.0.1:9000` 向 Director 做 resolve。只要
 | `--rate-limit-global-burst <n>` | `20000` | 全局令牌桶突发容量。 |
 | `--rate-limit-per-ip-per-second <n>` | `500` | 按客户端 IP 的认证前请求速率。 |
 | `--rate-limit-per-ip-burst <n>` | `1000` | 按客户端 IP 的令牌桶突发容量。 |
+| `--trusted-proxy <ip\|cidr>` | - | 可重复/逗号分隔的可信代理跳点，用于解析 `X-Forwarded-For` 客户端 IP（支持 IPv4/IPv6/CIDR）。环境变量：`FAST_RELAY_TRUSTED_PROXIES`；TOML：`trusted_proxies`（别名 `trusted_proxy`）。 |
+| `--drain-default-deadline-ms <ms>` | `30000` | 未提供 `deadline_ms` 时 drain 强制关闭剩余 splice 的默认宽限期；`0` 表示立即强制关闭，上限 24 小时。环境变量：`FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`；TOML：`drain_default_deadline_ms`。 |
 | `--config <file.toml>` | - | 从 TOML 加载默认值；显式 CLI 参数会覆盖文件值。 |
 
 示例 TOML 配置：
@@ -265,15 +269,19 @@ heartbeat_interval_ms = 500
 max_splices_per_endpoint = 4
 cell_capacity = 1024
 host_timeout_ms = 5000
+drain_default_deadline_ms = 30000
 rate_limit_enabled = true
 rate_limit_global_per_second = 10000
 rate_limit_global_burst = 20000
 rate_limit_per_ip_per_second = 500
 rate_limit_per_ip_burst = 1000
+# trusted_proxies = ["10.0.0.0/8", "192.168.0.0/16"]
 max_request_body_bytes = 1048576
 request_timeout_ms = 30000
 control_idle_timeout_ms = 75000
 # database_url = "postgres://relay:change-me@db:5432/fast_relay"
+# database_max_connections = 32
+# database_acquire_timeout_ms = 10000
 # signing_key_path = "/etc/fast-relay/signing-key.pem"
 # verify_key_path = ["/etc/fast-relay/previous-signing-key.pem"]
 # jwks_max_stale_ms = 1800000
@@ -289,6 +297,8 @@ control_idle_timeout_ms = 75000
 `FAST_RELAY_TLS_CERT`、`FAST_RELAY_TLS_KEY`、`FAST_RELAY_IDENTITY_KEY`、
 `FAST_RELAY_CA_CERT`、`FAST_RELAY_HOST_PUBKEY`、
 `FAST_RELAY_HOST_TOKEN`、`FAST_RELAY_CLIENT_TOKEN`、`FAST_RELAY_DATABASE_URL`、
+`FAST_RELAY_DATABASE_MAX_CONNECTIONS`、`FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`、
+`FAST_RELAY_TRUSTED_PROXIES`、`FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`、
 `FAST_RELAY_SIGNING_KEY_PATH`、`FAST_RELAY_SIGNING_KEY_PEM`、
 `FAST_RELAY_VERIFY_KEYS_PEM`、`RUST_LOG`。
 
@@ -319,37 +329,73 @@ flowchart LR
 
 - **存储选择**：`--database-url`（或 `FAST_RELAY_DATABASE_URL`）以
   `postgres://`/`postgresql://` 开头时启用 `PostgresStore`；`sqlite://<path>` 或未设置
-  时保留本地 SQLite 文件。PostgreSQL 迁移在启动时持有 `pg_advisory_lock` 执行，多个
-  Director 并发启动安全。热路径写入遵循确定性加锁顺序（Cell 行、endpoint advisory
-  lock、route 行），使用 `FOR UPDATE`/`FOR UPDATE SKIP LOCKED`；清理与 lease reaper
-  使用 `pg_try_advisory_xact_lock`。
+  时保留本地 SQLite 文件。PostgreSQL 部署**必须**显式提供签名密钥
+  （`--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PATH` 或
+  `--signing-key-pem`/`FAST_RELAY_SIGNING_KEY_PEM`），否则在打开存储前以配置错误拒绝
+  启动，不会生成节点本地随机密钥；SQLite/combined 保留开发用自动生成行为。
+  PostgreSQL 迁移在启动时持有 `pg_advisory_lock` 执行，多个 Director 并发启动安全。
+  连接池通过 `--database-max-connections`/`database_max_connections`（默认 `32`，
+  `4..=256`）与 `--database-acquire-timeout-ms`/`database_acquire_timeout_ms`
+  （默认 `10000` ms；环境变量 `FAST_RELAY_DATABASE_MAX_CONNECTIONS` /
+  `FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`）调节。命中的粘性 resolve/assign 走无锁
+  只读 `routes JOIN cells` 快路径；路由缺失或过期才进入确定性加锁顺序事务（Cell 行、
+  endpoint advisory lock、route 行，使用 `FOR UPDATE`/`FOR UPDATE SKIP LOCKED`）。
+  lease 创建使用单条条件 `INSERT ... SELECT` 校验当前 route/cell/epoch 与
+  healthy/ready/非 draining 状态；并发路由变更返回 `StaleRoute`，重试一次后仍失败则
+  返回 `409 epoch_stale`。候选选择排除已满 Cell，并按 `active_splices / capacity`
+  升序、再按 `active_splices` 与 `cell_id` 排序。
 - **共享签名密钥**：每个 Director 通过 `--signing-key-path`/
   `FAST_RELAY_SIGNING_KEY_PATH` 或 `FAST_RELAY_SIGNING_KEY_PEM` 获得同一个 PKCS#8
-  密钥，因此所有 Director 发布的 `/v1/jwks.json` 完全一致且 active `kid` 相同。密钥
-  轮换时通过可重复的 `--verify-key-path` 或 `FAST_RELAY_VERIFY_KEYS_PEM` 加入历史
-  公钥；Cell 缓存完整的密钥 map，成功的 JWKS 刷新若缺少请求的 `kid` 会立即 fail
-  closed，仅在网络/5xx 失败且处于 `--jwks-max-stale-ms`（默认 30 分钟）窗口内才使用
-  过期缓存，并有 `--jwks-fetch-retry-after-ms` 冷却（默认 30 秒）。
+  密钥，因此所有 Director 发布的 `/v1/jwks.json` 完全一致且 active `kid` 相同。轮换
+  分两步：1）在所有 Director 部署新 active 密钥，同时通过可重复的
+  `--verify-key-path` 或 `FAST_RELAY_VERIFY_KEYS_PEM` 保留旧 active 密钥在验证集合中；
+  2）等待 Cell 刷新 JWKS 且旧密钥签发的令牌/lease 全部过期后，再移除旧验证密钥。Cell
+  缓存完整多密钥 map，并在每次心跳后台 `warm_up` 刷新（即使当前 ready）；刷新阈值为
+  `min(jwks_refresh_interval_ms, jwks_max_stale_ms / 2)`。成功刷新但缺少请求的 `kid`
+  时该令牌立即 fail closed（未知 `kid` 刷新风暴受 `--jwks-fetch-retry-after-ms`
+  节流）；空或非法 JWKS 负载按刷新失败处理，绝不视为成功的空密钥集。仅网络/5xx/非法
+  负载等刷新失败可在 `--jwks-max-stale-ms`（默认 30 分钟）窗口内回退到缓存密钥，
+  超出后校验器不就绪（`503 jwks_unavailable`）。刷新失败 WARN 每个
+  `--jwks-fetch-retry-after-ms` 窗口最多一条（其余为 DEBUG），并计入
+  `fast_relay_jwks_refresh_failures`。
 - **Host 动态分配**：`POST /v1/assign`（host 认证）选择健康、ready、非 draining 且
-  负载比最低的 Cell，事务性更新粘性路由，在 Cell 变化时递增 `route_epoch`，返回
-  `{cell_id, cell_ws_url, route_epoch, expires_at_unix_ms, token}`，其中 `token` 是
-  绑定 Cell、endpoint 与 epoch 的短期 `HostControl` 票据。`fast-relay expose
-  --director-url <lb-url>`（或全局 `--director`）启用 HA 模式：`HostAgent` 在启动和
-  重连时调用 `/v1/assign`，并在所在 Cell drain 或故障时自动迁移；`expose --cell
-  <ws-url>` 仍作为直连兼容模式保留。
+  未满的负载比（`active_splices / capacity`）最低 Cell，事务性更新粘性路由，在 Cell
+  变化时递增 `route_epoch`，返回 `{cell_id, cell_ws_url, route_epoch,
+  expires_at_unix_ms, token}`，其中 `token` 是绑定 Cell、endpoint 与 epoch 的短期
+  `HostControl` 票据。`fast-relay expose --director-url <lb-url>`（或全局
+  `--director`）启用 HA 模式：`HostAgent` 在启动和重连时调用 `/v1/assign`，并在所在
+  Cell drain 或故障时自动迁移；`expose --cell <ws-url>` 仍作为直连兼容模式保留。
 - **严格 epoch 隔离**：`HostControl` 与 `LeaseSplice` claims 携带 `route_epoch`。
   Cell 在接收 host assignment 和校验 lease 时严格校验；`POST
   /v1/internal/leases/verify` 要求携带的 epoch 同时等于当前路由 epoch 与 lease
   epoch，落后或超前都返回 `409` 与 `error: "epoch_stale"`，并递增
   `fast_relay_epoch_fencing_rejections_total{role=...}`。
-- **先持久化再 drain/undrain**：`drain` 与 `undrain` 先更新 PostgreSQL，再带重试
-  推送 Cell；推送失败不会丢失权威状态。Cell 心跳上报 `cell_incarnation`、`ready` 与
-  负载，并幂等应用 Director 返回的权威 `draining` 标志。`POST
+- **先持久化再 drain/undrain**：`drain` 先把 draining 标志与绝对
+  `drain_deadline_ms` 持久化到 PostgreSQL，再带重试推送 Cell；推送失败不会丢失权威
+  状态。省略 `deadline_ms` 时应用 `--drain-default-deadline-ms`/
+  `drain_default_deadline_ms`（默认 `30000`，环境变量
+  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`）；上限 24 小时，`0` 表示立即强制关闭。
+  心跳上报 `cell_incarnation`、`ready`、负载与 `active_lease_ids`，ack 返回权威
+  `draining` 与 `drain_deadline_ms`，Cell 幂等应用并在重启或漏推后按持久化 deadline
+  自愈（管理员状态与 drain 响应暴露活跃 splice 视图）。drain 计时器带 generation/取消令牌，因此 `undrain` 会立即
+  取消旧计时器，后续 drain 会替换旧 deadline（只有最新 deadline 生效）。`POST
   /v1/admin/cells/{cell_id}/undrain`（CLI：`fast-relay cell undrain <cell-id>`）将
-  draining 的 Cell 恢复服务。
-- **就绪探针**：`GET /readyz` 与 `/healthz` 一样公开。Director/Combined 通过
-  `store.ping()` 检查存储，失败返回 `503 dependency_unavailable`；Cell draining 时
-  返回 `503 cell_draining`，尚无可用 JWKS 缓存时返回 `503 jwks_unavailable`。
+  draining 的 Cell 恢复服务。活跃状态新增 `CellView.drain_deadline_ms`、
+  `CellView.active_lease_ids`、`LeaseView.active_splices` 与
+  `DrainResponse.active_splices`/`active_leases`/`stale_leases`（心跳请求携带
+  `active_lease_ids`）。
+- **就绪探针**：`GET /readyz` 与 `/healthz` 一样公开。Director/Combined 通过带短 TTL
+  共享缓存（约 500 ms）与 singleflight 的 `store.ping()` 检查存储，正/负结果均共享，
+  恶意探针风暴不会放大数据库连接池消耗；失败返回 `503 dependency_unavailable`，探针
+  失败告警已节流。Cell draining 时返回 `503 cell_draining`，尚无可用 JWKS 缓存时
+  返回 `503 jwks_unavailable`。
+- **客户端 IP、限流豁免与可信代理**：全局与按 IP 限流豁免 `/healthz`、`/readyz`、
+  `/metrics`、`/v1/cells/heartbeat`、`/v1/internal/*`、`/v1/jwks.json`、`/ui`、
+  `/ui/*` 与 `/`。按 IP 令牌桶默认使用真实 TCP 对端地址，忽略来自非可信对端的
+  `X-Forwarded-For`。可配置可重复/逗号分隔的 `--trusted-proxy`（IP 或 CIDR；
+  `FAST_RELAY_TRUSTED_PROXIES`，TOML `trusted_proxies`，别名 `trusted_proxy`）信任
+  代理跳点：XFF 从右向左跳过可信代理，取第一个有效的非可信地址；畸形 XFF 回退到
+  对端地址。
 
 最小 HA 拓扑示例（在两个 Director 前放置外部 TCP/HTTP 负载均衡器，对外提供同一逻辑
 URL `RELAY_URL`，例如 `http://relay-lb:9000`）：
@@ -387,7 +433,7 @@ fast-relay expose --endpoint echo@dev --target 127.0.0.1:8080 \
 | `fast-relay serve [--config file.toml]` | 启动 `combined`、`director` 或 `cell` 服务；Ctrl-C 会优雅关闭。 |
 | `fast-relay status` | `GET /v1/admin/status`；输出 JSON（Cell、路由、活跃 lease、吊销计数）。 |
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | 吊销 lease 并实时踢出在途 splice。 |
-| `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | 将 Cell 标记为 draining（先持久化，再尽力推送 Cell）；可选 deadline 关闭剩余 splice。 |
+| `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | 将 Cell 标记为 draining（先持久化，再尽力推送 Cell）；deadline（或配置的默认宽限期，`0` 表示立即）到期后关闭剩余 splice。 |
 | `fast-relay cell undrain <cell-id>` | 将 draining 的 Cell 恢复服务（先持久化，再尽力推送 Cell）。 |
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>] [--signing-key-path <pem>] [--verify-key-path <pem>...]` | 使用共享签名密钥（或 `<data-dir>/signing-key.pem`）签发 ES256 能力令牌，可选发布历史验证密钥。 |
 | `fast-relay expose --endpoint <id> --target <host:port> (--director-url <http-url> \| --cell <ws-url>) --token <host-token> [--max-streams <n>] [--identity-key <path>] [--ca-cert <pem>]` | 运行 `HostAgent`：Control 连接 + E2EE splice host；同时接受 `mux_v1` 与 `raw` 客户端。`--director-url` 启用 HA `/v1/assign` 动态分配与自动 Cell 迁移；`--cell` 使用直连 Cell WebSocket URL。持久化 host Noise 身份（默认 `<data-dir>/host-identity.key`），并在 stdout 打印 64 位 hex 公钥。 |
@@ -484,14 +530,30 @@ FAST_RELAY_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/fast_re
     记录），epoch 2 lease 正常；内部 verify 对落后/超前 epoch 也返回 409。
 21. `jwks_rotation_stale`（`jwks_rotation_stale.rs`）：真实本地 JWKS 服务下的多密钥
     轮换；未知 `kid` fail closed，`max_stale` 内 5xx 使用缓存密钥，超过 `max_stale`
-    返回 `JwksUnavailable`/`is_ready=false`，恢复后移除旧 kid。
+    返回 `JwksUnavailable`/`is_ready=false`，恢复后移除旧 kid；仅调用 `warm_up()`
+    的静默 Cell 超过 `max_stale` 仍保持 ready；刷新失败只产生有界 O(1) 条 WARN，
+    并递增 `fast_relay_jwks_refresh_failures`。
 22. `undrain_readyz`（`undrain_readyz.rs`）：Director 与 Cell 的 `/readyz` 生命周期；
     drain 持久化并返回 `503 cell_draining`，undrain 幂等恢复就绪状态与真实流量。
 23. `postgres_ha`（`postgres_ha.rs`，`FAST_RELAY_TEST_POSTGRES_URL`）：真实
     PostgreSQL 16 测试，两个无状态 Director 共享密钥与数据库；覆盖并发迁移
     （`pg_advisory_lock`）、reaper 互斥（`pg_try_advisory_xact_lock`）、并发
-    resolve/assign/heartbeat 压测、杀死 Director-1 后 LB failover 期间在途流量与心跳
-    持续、Cell 丢失后 HostAgent 迁移，以及通过 LB 的 revoke。
+    resolve/assign/heartbeat 压测、非法连接池大小拒绝、单热点并发
+    `resolve_route` + 条件 `insert_lease` 压测（无锁超时且 lease/epoch 一致）、
+    杀死 Director-1 后 LB failover 期间在途流量与心跳持续、Cell 丢失后 HostAgent
+    迁移，以及通过 LB 的 revoke。
+24. `rate_limit_control_plane`（`rate_limit_control_plane.rs`）：全局与按 IP 令牌桶
+    耗尽时，豁免的健康检查/控制面/JWKS/UI 路径仍可用，而 `/v1/resolve` 返回 `429`；
+    来自非可信对端的伪造 `X-Forwarded-For` 被忽略；配置可信代理后 XFF 客户端按独立
+    桶限流。
+25. `drain_deadline`（`drain_deadline.rs`）：持久化绝对 deadline 与活跃状态增强
+    （`CellView.active_lease_ids`、`LeaseView.active_splices`、`DrainResponse` 的
+    active/stale 计数）；1000 ms drain 约 100 ms 后 undrain 会取消旧计时器，新 splice
+    在旧 deadline 之后仍存活；重复 drain 只有最新 deadline 生效；省略 deadline 时
+    应用配置的默认值。
+26. `relay-core` 单元测试：`/readyz` 正/负 `ping` 结果的共享缓存与 singleflight、
+    可信代理解析与路径豁免、drain deadline 默认/零值/上限辅助函数，以及 PostgreSQL/
+    HA 启动在打开存储或创建 `data_dir` 前因缺少签名密钥返回配置错误。
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` 与 `cli_expose_dial_smoke.rs` 还会执行编译
 生成的 `fast-relay` 二进制，覆盖 `serve`、`token issue`、`status`、`revoke`、
@@ -561,15 +623,20 @@ CI 的 `web` job 也会重新构建控制台并检查签入的 `web/dist/` 与�
   HTTPS + WSS；SDK/CLI 客户端可通过 `--ca-cert` 信任私有 CA。生产环境请始终使用
   `wss`/`https`（或可信 TLS 终止层），否则 bearer 令牌和内部密钥会以明文传输。
 - **密钥**：ES256 签名密钥保存在 `<data_dir>/signing-key.pem`，在 Unix 上仅属主可读，
-  应按 root 凭证同等保护。host Noise 身份密钥保存在 `<data_dir>/host-identity.key`
-  （可用 `--identity-key` 覆盖），同样需要严格保护。`internal_secret` 在分离角色中
-  必填，用于认证 Director 与 Cell 之间的调用；`admin_secret` 可作为管理 JWT 的可选
-  替代。切勿在示例中复用生产密钥，也不要提交密钥。
+  应按 root 凭证同等保护。PostgreSQL/HA 部署必须显式提供共享签名密钥，缺少时在打开
+  存储前以配置错误拒绝启动（PG-only 模式也不会创建 `data_dir`），不会自动生成节点
+  本地密钥；SQLite/combined 保留开发用自动生成行为。host Noise 身份密钥保存在
+  `<data_dir>/host-identity.key`（可用 `--identity-key` 覆盖），同样需要严格保护。
+  `internal_secret` 在分离角色中必填，用于认证 Director 与 Cell 之间的调用；
+  `admin_secret` 可作为管理 JWT 的可选替代。切勿在示例中复用生产密钥，也不要提交密钥。
 - **吊销与 drain 语义**：吊销会更新持久化 lease 状态，并同步向受影响的 Cell 推送
   内存取消信号；可达的 Cell 会立即踢出匹配的活跃 splice（关闭码 4001/4002）。如果某
   Cell 不可达，则无法远程踢出其上的在途 splice，但该 Cell 恢复连接后，针对已吊销
   lease 的新 splice 会被 Director 的 lease 校验拒绝。Drain 会立即停止新 splice，并在
-  可选 deadline 到期后关闭剩余 splice。
+  生效 deadline（`deadline_ms`，或配置的 `--drain-default-deadline-ms`，默认 30 秒，
+  上限 24 小时，`0` 立即关闭）到期后关闭剩余 splice。绝对 deadline 持久化在存储中并
+  通过心跳 ack 重新应用；`undrain` 会取消待执行的 Cell 计时器使后续 splice 存活，
+  重复 drain 会替换旧计时器，只有最新 deadline 生效。
 - **Lease** 是短期能力凭证，并非严格的一次性令牌：有效 lease 在过期或被吊销前，可在
   其绑定的 Cell 上用于多次 splice，但仍受配额/容量限制。可使用
   `/v1/admin/revoke --lease <id>` 或 `--endpoint <id>` 使其失效。
@@ -580,20 +647,32 @@ CI 的 `web` job 也会重新构建控制台并检查签入的 `web/dist/` 与�
   `--max-streams`。认证前请求限流由 `governor` 在认证与请求体解析之前执行，支持
   可配置的全局与按 IP 令牌桶（默认全局 10000/s、突发 20000；按 IP 500/s、突发
   1000），超限返回 HTTP `429` JSON（`error: "rate_limited"`），并计入
-  `fast_relay_rate_limited_total{scope="ip|global"}`。HTTP 请求体默认上限 1 MiB
+  `fast_relay_rate_limited_total{scope="ip|global"}`。`/healthz`、`/readyz`、
+  `/metrics`、`/v1/cells/heartbeat`、`/v1/internal/*`、`/v1/jwks.json`、`/ui`、
+  `/ui/*` 与 `/` 豁免限流，健康探针与控制面流量不会被节流。按 IP 桶默认使用 TCP
+  对端地址，仅当对端匹配 `--trusted-proxy`/`trusted_proxies` 时才采信
+  `X-Forwarded-For`；配置可信代理后，XFF 从右向左跳过可信跳点取第一个有效非可信 IP，
+  畸形 XFF 回退到对端地址。HTTP 请求体默认上限 1 MiB
   （`--max-request-body-bytes`，超限返回 `413`），请求默认 30 秒超时；Control
   WebSocket 帧上限 64 KiB，splice 帧上限 32768+16 字节；空闲 host Control 连接默认
   75 秒后关闭（`--control-idle-timeout-ms`），自动清理失联 host。目前仍不包含分布式
   限流器或按令牌限流。
-- **可观测性**：`/healthz`、`/metrics` 与 `/v1/jwks.json` 无需认证。`/metrics` 由
-  `prometheus-client` 渲染，计数器带 `role` 标签，限流拒绝带 `scope` 标签，并提供
+- **可观测性**：`/healthz`、`/metrics` 与 `/v1/jwks.json` 无需认证。`/readyz` 对
+  `store.ping()` 使用短 TTL 共享缓存与 singleflight（包含负缓存），因此 LB/恶意探针
+  风暴不会耗尽 PostgreSQL 连接；探针失败与 JWKS 刷新失败 WARN 日志均已节流
+  （`fast_relay_jwks_refresh_failures` 统计每次刷新失败）。预期的就绪/健康 `503`
+  由追踪层以 DEBUG 记录，意外 5xx 才记 ERROR。`/metrics` 由 `prometheus-client`
+  渲染，计数器带 `role` 标签，限流拒绝带 `scope` 标签，并提供
   `fast_relay_resolve_duration_seconds` 直方图；只包含计数/延迟，不含负载或令牌。
   请据此限制网络访问。
-- **存储**：SQLite（单机/开发）或 PostgreSQL（HA 权威存储）保存 Cell 记录、心跳
-  状态、endpoint、粘性路由与单调路由 epoch、lease 元数据（ID、endpoint、Cell、
-  subject、时间戳、吊销时间戳）以及吊销原因；不存储负载或私有应用数据。多 Director
-  部署需安全共享 `--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PEM`，并通过
-  `--verify-key-path`/`FAST_RELAY_VERIFY_KEYS_PEM` 完成密钥轮换。
+- **存储**：SQLite（单机/开发）或 PostgreSQL（HA 权威存储）保存 Cell 记录（含持久化
+  `drain_deadline_ms` 与 `active_lease_ids`）、心跳状态、endpoint、粘性路由与单调
+  路由 epoch、lease 元数据（ID、endpoint、Cell、subject、时间戳、吊销时间戳）以及
+  吊销原因；不存储负载或私有应用数据。SQLite 迁移 `0004` 与 PostgreSQL 迁移 `0002`
+  新增 drain deadline 与活跃 lease 状态。多 Director 部署需安全共享
+  `--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PEM`，并通过
+  `--verify-key-path`/`FAST_RELAY_VERIFY_KEYS_PEM` 分两步轮换（新 active 密钥 +
+  旧验证密钥，待 Cell 刷新且旧令牌过期后移除旧验证密钥）。
 
 ## 许可证
 

@@ -114,7 +114,11 @@ fn is_busy_error(err: &StoreError) -> bool {
                 busy_code || error.message().contains("database is locked")
             })
         }
-        StoreError::Migration(_) | StoreError::Io(_) | StoreError::Config(_) => false,
+        StoreError::Migration(_)
+        | StoreError::Io(_)
+        | StoreError::Config(_)
+        | StoreError::StaleRoute
+        | StoreError::Decode(_) => false,
     }
 }
 
@@ -134,7 +138,12 @@ fn as_u32(value: i64) -> u32 {
     u32::try_from(value).unwrap_or(0)
 }
 
+fn decode_active_lease_ids(raw: &str) -> Result<Vec<String>, StoreError> {
+    serde_json::from_str(raw).map_err(|err| StoreError::Decode(err.to_string()))
+}
+
 fn row_to_cell(row: &SqliteRow, endpoints: Vec<String>) -> Result<CellRecord, StoreError> {
+    let active_lease_ids_raw: String = row.try_get("active_lease_ids")?;
     Ok(CellRecord {
         cell_id: row.try_get("cell_id")?,
         advertise_url: row.try_get("advertise_url")?,
@@ -148,6 +157,10 @@ fn row_to_cell(row: &SqliteRow, endpoints: Vec<String>) -> Result<CellRecord, St
         endpoints,
         cell_incarnation: row.try_get("cell_incarnation")?,
         ready: row.try_get::<i64, _>("ready")? != 0,
+        drain_deadline_ms: row
+            .try_get::<Option<i64>, _>("drain_deadline_ms")?
+            .map(to_u64),
+        active_lease_ids: decode_active_lease_ids(&active_lease_ids_raw)?,
     })
 }
 
@@ -330,6 +343,8 @@ impl RelayStore for SqliteStore {
     fn upsert_cell_heartbeat<'a>(&'a self, hb: &'a CellHeartbeat) -> StoreFuture<'a, CellRecord> {
         Box::pin(with_busy_retry(move || async move {
             let now = to_i64(hb.now_unix_ms);
+            let active_lease_ids = serde_json::to_string(&hb.active_lease_ids)
+                .map_err(|err| StoreError::Decode(err.to_string()))?;
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
             let existing = sqlx::query(
@@ -361,8 +376,8 @@ impl RelayStore for SqliteStore {
                 "INSERT INTO cells (
                     cell_id, advertise_url, internal_url, capacity, active_splices,
                     epoch, draining, healthy, last_heartbeat_ms, created_at_ms, updated_at_ms,
-                    cell_incarnation, ready
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                    cell_incarnation, ready, active_lease_ids
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(cell_id) DO UPDATE SET
                     advertise_url = excluded.advertise_url,
                     internal_url = excluded.internal_url,
@@ -374,7 +389,8 @@ impl RelayStore for SqliteStore {
                     last_heartbeat_ms = excluded.last_heartbeat_ms,
                     updated_at_ms = excluded.updated_at_ms,
                     cell_incarnation = excluded.cell_incarnation,
-                    ready = excluded.ready",
+                    ready = excluded.ready,
+                    active_lease_ids = excluded.active_lease_ids",
             )
             .bind(&hb.cell_id)
             .bind(&hb.advertise_url)
@@ -388,6 +404,7 @@ impl RelayStore for SqliteStore {
             .bind(now)
             .bind(&hb.cell_incarnation)
             .bind(i64::from(hb.ready))
+            .bind(&active_lease_ids)
             .execute(&mut *tx)
             .await?;
 
@@ -462,22 +479,39 @@ impl RelayStore for SqliteStore {
         })
     }
 
-    fn set_cell_draining<'a>(
+    fn set_cell_drain_state<'a>(
         &'a self,
         cell_id: &'a str,
         draining: bool,
+        drain_deadline_ms: Option<u64>,
         now_ms: u64,
     ) -> StoreFuture<'a, Option<CellRecord>> {
         Box::pin(with_busy_retry(move || async move {
             let now = to_i64(now_ms);
+            let deadline = if draining {
+                drain_deadline_ms
+                    .map(|value| {
+                        i64::try_from(value).map_err(|_| {
+                            StoreError::Decode(format!(
+                                "drain_deadline_ms {value} cannot be stored"
+                            ))
+                        })
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let result =
-                sqlx::query("UPDATE cells SET draining = ?, updated_at_ms = ? WHERE cell_id = ?")
-                    .bind(i64::from(draining))
-                    .bind(now)
-                    .bind(cell_id)
-                    .execute(&mut *tx)
-                    .await?;
+            let result = sqlx::query(
+                "UPDATE cells SET draining = ?, drain_deadline_ms = ?, updated_at_ms = ?
+                 WHERE cell_id = ?",
+            )
+            .bind(i64::from(draining))
+            .bind(deadline)
+            .bind(now)
+            .bind(cell_id)
+            .execute(&mut *tx)
+            .await?;
             if result.rows_affected() == 0 {
                 tx.commit().await?;
                 return Ok(None);
@@ -565,7 +599,10 @@ impl RelayStore for SqliteStore {
                      WHERE ce.endpoint_id = ?
                        AND c.healthy = 1 AND c.draining = 0 AND c.ready = 1
                        AND c.last_heartbeat_ms >= ?
-                     ORDER BY c.active_splices ASC, c.cell_id ASC
+                       AND (c.capacity = 0 OR c.active_splices < c.capacity)
+                     ORDER BY (CAST(c.active_splices AS REAL)
+                               / CASE WHEN c.capacity > 0 THEN c.capacity ELSE 1 END) ASC,
+                              c.active_splices ASC, c.cell_id ASC
                      LIMIT 1",
                 )
                 .bind(endpoint_id)

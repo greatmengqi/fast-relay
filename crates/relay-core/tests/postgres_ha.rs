@@ -9,6 +9,7 @@
 mod support;
 
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,12 +23,13 @@ use pretty_assertions::assert_eq;
 use relay_core::auth::{INTERNAL_SECRET_HEADER, TokenAuthority};
 use relay_core::{Role, ServerConfig, start_cell, start_director};
 use relay_proto::{
-    AdminStatusResponse, AssignResponse, HeartbeatRequest, JwksView, PROTOCOL_VERSION,
+    AdminStatusResponse, AssignResponse, HeartbeatRequest, JwksView, LeaseGrant, PROTOCOL_VERSION,
     ResolveResponse, TokenScope, now_unix_ms,
 };
 use relay_sdk::{ClientConfig, ClientDialer, HostAgent, HostConfig, HostHandle, SdkError};
-use relay_store::{CellHeartbeat, PostgresStore, RelayStore};
+use relay_store::{CellHeartbeat, PostgresStore, RelayStore, StoreError};
 use serde_json::json;
+use sqlx::postgres::PgConnectOptions;
 use support::{
     ResultExt as _, loopback_ephemeral, post_revoke, roundtrip, spawn_echo_server, temp_dir,
     wait_for,
@@ -76,6 +78,7 @@ async fn exercise_reaper_mutex(database_url: &str, run: &str) {
         draining: false,
         cell_incarnation: "inc-stale".to_owned(),
         ready: true,
+        active_lease_ids: Vec::new(),
         now_unix_ms: 1_000,
     };
     store
@@ -106,6 +109,186 @@ async fn exercise_reaper_mutex(database_url: &str, run: &str) {
     assert!(
         reaped.contains(&stale_cell),
         "reaper should remove stale cell {stale_cell}: {reaped:?}"
+    );
+}
+
+async fn exercise_hotspot_resolve_and_lease(database_url: &str, run: &str) {
+    let options = PgConnectOptions::from_str(database_url).expect("parse postgres url");
+    let rejected =
+        PostgresStore::open_with_options(options.clone(), 3, Duration::from_secs(1)).await;
+    assert!(
+        matches!(&rejected, Err(StoreError::Config(_))),
+        "pool size below 4 must be rejected: {rejected:?}"
+    );
+    let store = Arc::new(
+        PostgresStore::open_with_options(options, 8, Duration::from_secs(5))
+            .await
+            .expect("open postgres store with explicit pool options"),
+    );
+
+    let endpoint = format!("{run}@hotspot");
+    let cell_id = format!("{run}-hotspot-cell");
+    let now = now_unix_ms();
+    let heartbeat = CellHeartbeat {
+        cell_id: cell_id.clone(),
+        advertise_url: "ws://127.0.0.1:1".to_owned(),
+        internal_url: "http://127.0.0.1:1".to_owned(),
+        capacity: 64,
+        active_splices: 0,
+        endpoints: vec![endpoint.clone()],
+        draining: false,
+        cell_incarnation: "inc-hotspot".to_owned(),
+        ready: true,
+        active_lease_ids: Vec::new(),
+        now_unix_ms: now,
+    };
+    store
+        .upsert_cell_heartbeat_with_healthy_after(&heartbeat, 0)
+        .await
+        .expect("seed hotspot cell");
+    let seed = store
+        .resolve_route(&endpoint, now, 0)
+        .await
+        .expect("seed hotspot resolve")
+        .expect("seed hotspot route");
+    assert_eq!(seed.cell.cell_id, cell_id);
+    let seed_epoch = seed.route.epoch;
+
+    let tasks = 24_usize;
+    let iterations = 6_usize;
+    let mut join_set = JoinSet::new();
+    for task in 0..tasks {
+        let store = Arc::clone(&store);
+        let endpoint = endpoint.clone();
+        let cell_id = cell_id.clone();
+        let run = run.to_owned();
+        join_set.spawn(async move {
+            for iteration in 0..iterations {
+                let now = now_unix_ms();
+                let resolution = store
+                    .resolve_route(&endpoint, now, 0)
+                    .await
+                    .map_err(|err| format!("task {task} resolve error: {err}"))?
+                    .ok_or_else(|| format!("task {task} resolve returned no route"))?;
+                if resolution.cell.cell_id != cell_id {
+                    return Err(format!(
+                        "task {task} resolved unexpected cell {}",
+                        resolution.cell.cell_id
+                    ));
+                }
+                if resolution.route.epoch != seed_epoch {
+                    return Err(format!(
+                        "task {task} resolved unexpected epoch {}",
+                        resolution.route.epoch
+                    ));
+                }
+                let lease = LeaseGrant {
+                    lease_id: format!("{run}-hotspot-{task:02}-{iteration:02}"),
+                    endpoint_id: endpoint.clone(),
+                    cell_id: cell_id.clone(),
+                    subject: "hotspot".to_owned(),
+                    epoch: resolution.route.epoch,
+                    issued_at_unix_ms: now,
+                    expires_at_unix_ms: now.saturating_add(60_000),
+                };
+                store
+                    .insert_lease(&lease)
+                    .await
+                    .map_err(|err| format!("task {task} insert_lease error: {err}"))?;
+            }
+            Ok::<(), String>(())
+        });
+    }
+
+    let stress = async {
+        let mut errors = Vec::new();
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(err),
+                Err(err) => errors.push(format!("hotspot task join error: {err}")),
+            }
+        }
+        errors
+    };
+    let errors = tokio::time::timeout(Duration::from_secs(30), stress)
+        .await
+        .expect("hotspot resolve/lease stress timed out (lock timeout?)");
+    assert!(
+        errors.is_empty(),
+        "hotspot resolve/lease errors: {}",
+        errors.join("; ")
+    );
+
+    let route = store
+        .get_route(&endpoint)
+        .await
+        .expect("read hotspot route")
+        .expect("hotspot route exists");
+    assert_eq!(route.cell_id, cell_id);
+    assert_eq!(route.epoch, seed_epoch);
+
+    let active = store
+        .list_active_leases(now_unix_ms())
+        .await
+        .expect("list active leases after hotspot stress");
+    let hotspot_leases: Vec<_> = active
+        .iter()
+        .filter(|lease| lease.endpoint_id == endpoint)
+        .collect();
+    assert_eq!(
+        hotspot_leases.len(),
+        tasks * iterations,
+        "every hotspot lease must be persisted"
+    );
+    for lease in &hotspot_leases {
+        assert_eq!(lease.cell_id, cell_id);
+        assert_eq!(lease.epoch, seed_epoch);
+    }
+
+    let now = now_unix_ms();
+    let bad_epoch = LeaseGrant {
+        lease_id: format!("{run}-hotspot-bad-epoch"),
+        endpoint_id: endpoint.clone(),
+        cell_id: cell_id.clone(),
+        subject: "stale".to_owned(),
+        epoch: seed_epoch.saturating_add(1),
+        issued_at_unix_ms: now,
+        expires_at_unix_ms: now.saturating_add(60_000),
+    };
+    assert!(
+        matches!(
+            store.insert_lease(&bad_epoch).await,
+            Err(StoreError::StaleRoute)
+        ),
+        "lease with ahead epoch must return StaleRoute"
+    );
+
+    let drain_now = now_unix_ms();
+    let updated = store
+        .set_cell_drain_state(
+            &cell_id,
+            true,
+            Some(drain_now.saturating_add(30_000)),
+            drain_now,
+        )
+        .await
+        .expect("drain hotspot cell")
+        .expect("hotspot cell exists");
+    assert!(updated.draining);
+    let stale = LeaseGrant {
+        lease_id: format!("{run}-hotspot-stale-route"),
+        endpoint_id: endpoint.clone(),
+        cell_id: cell_id.clone(),
+        subject: "stale".to_owned(),
+        epoch: seed_epoch,
+        issued_at_unix_ms: drain_now,
+        expires_at_unix_ms: drain_now.saturating_add(60_000),
+    };
+    let stale_result = store.insert_lease(&stale).await;
+    assert!(
+        matches!(&stale_result, Err(StoreError::StaleRoute)),
+        "draining cell must make old route insert_lease return StaleRoute: {stale_result:?}"
     );
 }
 
@@ -323,6 +506,7 @@ async fn exercise_concurrent_burst(
             draining: false,
             cell_incarnation: "inc-scratch".to_owned(),
             ready: true,
+            active_lease_ids: Vec::new(),
         };
         tasks.spawn(async move {
             for _ in 0..6 {
@@ -559,6 +743,7 @@ async fn postgres_multi_director_active_active_ha() {
 
     exercise_concurrent_open(&database_url).await;
     exercise_reaper_mutex(&database_url, &run).await;
+    exercise_hotspot_resolve_and_lease(&database_url, &run).await;
 
     let director1_dir = temp_dir();
     let director2_dir = temp_dir();

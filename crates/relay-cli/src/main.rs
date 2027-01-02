@@ -103,6 +103,12 @@ struct ServeArgs {
     /// Database URL (`postgres://...` or `sqlite://...`).
     #[arg(long, env = "FAST_RELAY_DATABASE_URL")]
     database_url: Option<String>,
+    /// Maximum PostgreSQL connection pool size (4..=256).
+    #[arg(long, env = "FAST_RELAY_DATABASE_MAX_CONNECTIONS")]
+    database_max_connections: Option<u32>,
+    /// PostgreSQL pool acquire timeout in milliseconds.
+    #[arg(long, env = "FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS")]
+    database_acquire_timeout_ms: Option<u64>,
     /// PEM file containing the shared ES256 signing key.
     #[arg(long, env = "FAST_RELAY_SIGNING_KEY_PATH")]
     signing_key_path: Option<PathBuf>,
@@ -178,6 +184,16 @@ struct ServeArgs {
     /// Per-IP burst limit.
     #[arg(long)]
     rate_limit_per_ip_burst: Option<u32>,
+    /// Reverse proxy IP or CIDR trusted to supply X-Forwarded-For (repeatable).
+    #[arg(
+        long = "trusted-proxy",
+        env = "FAST_RELAY_TRUSTED_PROXIES",
+        value_delimiter = ','
+    )]
+    trusted_proxy: Vec<String>,
+    /// Default drain grace deadline in milliseconds when omitted.
+    #[arg(long, env = "FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS")]
+    drain_default_deadline_ms: Option<u64>,
     /// Optional TOML config file (CLI flags override file values).
     #[arg(long)]
     config: Option<PathBuf>,
@@ -192,6 +208,8 @@ struct FileConfig {
     cell_id: Option<String>,
     director_url: Option<String>,
     database_url: Option<String>,
+    database_max_connections: Option<u32>,
+    database_acquire_timeout_ms: Option<u64>,
     signing_key_path: Option<PathBuf>,
     signing_key_pem: Option<String>,
     #[serde(default, alias = "verify_key_paths")]
@@ -219,6 +237,9 @@ struct FileConfig {
     rate_limit_global_burst: Option<u32>,
     rate_limit_per_ip_per_second: Option<u32>,
     rate_limit_per_ip_burst: Option<u32>,
+    #[serde(default, alias = "trusted_proxy")]
+    trusted_proxies: Vec<String>,
+    drain_default_deadline_ms: Option<u64>,
     max_request_body_bytes: Option<usize>,
     request_timeout_ms: Option<u64>,
     control_idle_timeout_ms: Option<u64>,
@@ -459,6 +480,12 @@ fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Res
     if let Some(database_url) = args.database_url {
         config.database_url = Some(database_url);
     }
+    if let Some(value) = args.database_max_connections {
+        config.database_max_connections = value;
+    }
+    if let Some(value) = args.database_acquire_timeout_ms {
+        config.database_acquire_timeout_ms = value;
+    }
     if let Some(signing_key_path) = args.signing_key_path {
         config.signing_key_path = Some(signing_key_path);
     }
@@ -534,6 +561,12 @@ fn build_server_config(args: ServeArgs, global_data_dir: Option<PathBuf>) -> Res
     if let Some(value) = args.rate_limit_per_ip_burst {
         config.rate_limit_per_ip_burst = value;
     }
+    if !args.trusted_proxy.is_empty() {
+        config.trusted_proxies = args.trusted_proxy;
+    }
+    if let Some(value) = args.drain_default_deadline_ms {
+        config.drain_default_deadline_ms = value;
+    }
     Ok(config)
 }
 
@@ -555,6 +588,12 @@ fn apply_file_config(config: &mut ServerConfig, file: FileConfig) -> Result<()> 
     }
     if let Some(database_url) = file.database_url {
         config.database_url = Some(database_url);
+    }
+    if let Some(value) = file.database_max_connections {
+        config.database_max_connections = value;
+    }
+    if let Some(value) = file.database_acquire_timeout_ms {
+        config.database_acquire_timeout_ms = value;
     }
     if let Some(signing_key_path) = file.signing_key_path {
         config.signing_key_path = Some(signing_key_path);
@@ -627,6 +666,12 @@ fn apply_file_config(config: &mut ServerConfig, file: FileConfig) -> Result<()> 
     }
     if let Some(value) = file.rate_limit_per_ip_burst {
         config.rate_limit_per_ip_burst = value;
+    }
+    if !file.trusted_proxies.is_empty() {
+        config.trusted_proxies = file.trusted_proxies;
+    }
+    if let Some(value) = file.drain_default_deadline_ms {
+        config.drain_default_deadline_ms = value;
     }
     if let Some(max_request_body_bytes) = file.max_request_body_bytes {
         config.max_request_body_bytes = max_request_body_bytes;

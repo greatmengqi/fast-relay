@@ -21,6 +21,10 @@ const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x66_72_5f_6d_69_67_72_61;
 const CELL_REAPER_ADVISORY_LOCK_KEY: i64 = 0x66_72_5f_72_65_61_70_31;
 const LEASE_CLEANUP_ADVISORY_LOCK_KEY: i64 = 0x66_72_5f_72_65_61_70_32;
 const ROUTE_ADVISORY_LOCK_SEED: i32 = 0x72_6f_75_74;
+const DEFAULT_MAX_CONNECTIONS: u32 = 32;
+const MIN_MAX_CONNECTIONS: u32 = 4;
+const MAX_MAX_CONNECTIONS: u32 = 256;
+const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// PostgreSQL-backed [`RelayStore`] for multi-Director HA deployments.
 #[derive(Debug, Clone)]
@@ -36,19 +40,48 @@ impl PostgresStore {
     /// Returns [`StoreError`] when the URL is invalid, the connection fails, or
     /// migrations fail.
     pub async fn open(database_url: &str) -> Result<Self, StoreError> {
-        let options = PgConnectOptions::from_str(database_url)
-            .map_err(|err| StoreError::Config(format!("invalid postgres url: {err}")))?;
-        Self::open_with_options(options).await
+        Self::open_configured(
+            database_url,
+            DEFAULT_MAX_CONNECTIONS,
+            DEFAULT_ACQUIRE_TIMEOUT,
+        )
+        .await
     }
 
-    /// Connects using explicit [`PgConnectOptions`] and applies migrations.
+    /// Connects with explicit pool limits and applies migrations.
     ///
     /// # Errors
-    /// Returns [`StoreError`] when connecting or migrating fails.
-    pub async fn open_with_options(options: PgConnectOptions) -> Result<Self, StoreError> {
+    /// Returns [`StoreError`] when the URL or pool configuration is invalid,
+    /// the connection fails, or migrations fail.
+    pub async fn open_configured(
+        database_url: &str,
+        max_connections: u32,
+        acquire_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        let options = PgConnectOptions::from_str(database_url)
+            .map_err(|err| StoreError::Config(format!("invalid postgres url: {err}")))?;
+        Self::open_with_options(options, max_connections, acquire_timeout).await
+    }
+
+    /// Connects using explicit [`PgConnectOptions`], pool limits and migrations.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] when pool limits are invalid, connecting fails,
+    /// or migrations fail.
+    pub async fn open_with_options(
+        options: PgConnectOptions,
+        max_connections: u32,
+        acquire_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        if !(MIN_MAX_CONNECTIONS..=MAX_MAX_CONNECTIONS).contains(&max_connections) {
+            return Err(StoreError::Config(format!(
+                "database_max_connections must be between {MIN_MAX_CONNECTIONS} and \
+                 {MAX_MAX_CONNECTIONS}, got {max_connections}"
+            )));
+        }
         let pool = PgPoolOptions::new()
-            .max_connections(16)
-            .acquire_timeout(Duration::from_secs(10))
+            .max_connections(max_connections)
+            .acquire_timeout(acquire_timeout)
             .connect_with(options)
             .await?;
         Self::migrate_locked(&pool).await?;
@@ -88,36 +121,50 @@ impl PostgresStore {
     }
 }
 
-fn to_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
+fn to_i64(value: u64, field: &str) -> Result<i64, StoreError> {
+    i64::try_from(value)
+        .map_err(|_| StoreError::Decode(format!("{field} value {value} cannot be stored as i64")))
 }
 
-fn to_u64(value: i64) -> u64 {
-    u64::try_from(value).unwrap_or(0)
+fn to_u64(value: i64, field: &str) -> Result<u64, StoreError> {
+    u64::try_from(value)
+        .map_err(|_| StoreError::Decode(format!("{field} value {value} is negative")))
 }
 
-fn opt_to_u64(value: Option<i64>) -> Option<u64> {
-    value.map(to_u64)
+fn opt_to_u64(value: Option<i64>, field: &str) -> Result<Option<u64>, StoreError> {
+    value.map(|inner| to_u64(inner, field)).transpose()
 }
 
-fn as_u32(value: i64) -> u32 {
-    u32::try_from(value).unwrap_or(0)
+fn as_u32(value: i64, field: &str) -> Result<u32, StoreError> {
+    u32::try_from(value)
+        .map_err(|_| StoreError::Decode(format!("{field} value {value} does not fit in u32")))
+}
+
+fn encode_active_lease_ids(ids: &[String]) -> Result<String, StoreError> {
+    serde_json::to_string(ids).map_err(|err| StoreError::Decode(err.to_string()))
+}
+
+fn decode_active_lease_ids(raw: &str) -> Result<Vec<String>, StoreError> {
+    serde_json::from_str(raw).map_err(|err| StoreError::Decode(err.to_string()))
 }
 
 fn row_to_cell(row: &PgRow, endpoints: Vec<String>) -> Result<CellRecord, StoreError> {
+    let active_lease_ids_raw: String = row.try_get("active_lease_ids")?;
     Ok(CellRecord {
         cell_id: row.try_get("cell_id")?,
         advertise_url: row.try_get("advertise_url")?,
         internal_url: row.try_get("internal_url")?,
-        capacity: as_u32(row.try_get("capacity")?),
-        active_splices: as_u32(row.try_get("active_splices")?),
-        epoch: to_u64(row.try_get("epoch")?),
+        capacity: as_u32(row.try_get("capacity")?, "cells.capacity")?,
+        active_splices: as_u32(row.try_get("active_splices")?, "cells.active_splices")?,
+        epoch: to_u64(row.try_get("epoch")?, "cells.epoch")?,
         draining: row.try_get("draining")?,
         healthy: row.try_get("healthy")?,
-        last_heartbeat_unix_ms: to_u64(row.try_get("last_heartbeat_ms")?),
+        last_heartbeat_unix_ms: to_u64(row.try_get("last_heartbeat_ms")?, "last_heartbeat_ms")?,
         endpoints,
         cell_incarnation: row.try_get("cell_incarnation")?,
         ready: row.try_get("ready")?,
+        drain_deadline_ms: opt_to_u64(row.try_get("drain_deadline_ms")?, "drain_deadline_ms")?,
+        active_lease_ids: decode_active_lease_ids(&active_lease_ids_raw)?,
     })
 }
 
@@ -125,8 +172,8 @@ fn row_to_route(row: &PgRow) -> Result<RouteRecord, StoreError> {
     Ok(RouteRecord {
         endpoint_id: row.try_get("endpoint_id")?,
         cell_id: row.try_get("cell_id")?,
-        epoch: to_u64(row.try_get("epoch")?),
-        updated_at_unix_ms: to_u64(row.try_get("updated_at_ms")?),
+        epoch: to_u64(row.try_get("epoch")?, "routes.epoch")?,
+        updated_at_unix_ms: to_u64(row.try_get("updated_at_ms")?, "routes.updated_at_ms")?,
     })
 }
 
@@ -136,10 +183,42 @@ fn row_to_lease(row: &PgRow) -> Result<LeaseRecord, StoreError> {
         endpoint_id: row.try_get("endpoint_id")?,
         cell_id: row.try_get("cell_id")?,
         subject: row.try_get("subject")?,
-        epoch: to_u64(row.try_get("epoch")?),
-        issued_at_unix_ms: to_u64(row.try_get("issued_at_ms")?),
-        expires_at_unix_ms: to_u64(row.try_get("expires_at_ms")?),
-        revoked_at_unix_ms: opt_to_u64(row.try_get("revoked_at_ms")?),
+        epoch: to_u64(row.try_get("epoch")?, "leases.epoch")?,
+        issued_at_unix_ms: to_u64(row.try_get("issued_at_ms")?, "leases.issued_at_ms")?,
+        expires_at_unix_ms: to_u64(row.try_get("expires_at_ms")?, "leases.expires_at_ms")?,
+        revoked_at_unix_ms: opt_to_u64(row.try_get("revoked_at_ms")?, "revoked_at_ms")?,
+    })
+}
+
+fn row_to_joined_route_cell(row: &PgRow) -> Result<RouteResolution, StoreError> {
+    let endpoints: Vec<String> = row.try_get("endpoints")?;
+    let active_lease_ids_raw: String = row.try_get("active_lease_ids")?;
+    Ok(RouteResolution {
+        route: RouteRecord {
+            endpoint_id: row.try_get("route_endpoint_id")?,
+            cell_id: row.try_get("route_cell_id")?,
+            epoch: to_u64(row.try_get("route_epoch")?, "routes.epoch")?,
+            updated_at_unix_ms: to_u64(
+                row.try_get("route_updated_at_ms")?,
+                "routes.updated_at_ms",
+            )?,
+        },
+        cell: CellRecord {
+            cell_id: row.try_get("cell_id")?,
+            advertise_url: row.try_get("advertise_url")?,
+            internal_url: row.try_get("internal_url")?,
+            capacity: as_u32(row.try_get("capacity")?, "cells.capacity")?,
+            active_splices: as_u32(row.try_get("active_splices")?, "cells.active_splices")?,
+            epoch: to_u64(row.try_get("cell_epoch")?, "cells.epoch")?,
+            draining: row.try_get("draining")?,
+            healthy: row.try_get("healthy")?,
+            last_heartbeat_unix_ms: to_u64(row.try_get("last_heartbeat_ms")?, "last_heartbeat_ms")?,
+            endpoints,
+            cell_incarnation: row.try_get("cell_incarnation")?,
+            ready: row.try_get("ready")?,
+            drain_deadline_ms: opt_to_u64(row.try_get("drain_deadline_ms")?, "drain_deadline_ms")?,
+            active_lease_ids: decode_active_lease_ids(&active_lease_ids_raw)?,
+        },
     })
 }
 
@@ -249,11 +328,43 @@ async fn cell_eligible(
     Ok(row.is_some())
 }
 
+async fn load_usable_route(
+    pool: &PgPool,
+    endpoint_id: &str,
+    healthy_after_ms: i64,
+) -> Result<Option<RouteResolution>, StoreError> {
+    let row = sqlx::query(
+        "SELECT r.endpoint_id AS route_endpoint_id, r.cell_id AS route_cell_id,
+                r.epoch AS route_epoch, r.updated_at_ms AS route_updated_at_ms,
+                c.cell_id AS cell_id, c.advertise_url AS advertise_url,
+                c.internal_url AS internal_url, c.capacity AS capacity,
+                c.active_splices AS active_splices, c.epoch AS cell_epoch,
+                c.draining AS draining, c.healthy AS healthy,
+                c.last_heartbeat_ms AS last_heartbeat_ms,
+                c.cell_incarnation AS cell_incarnation, c.ready AS ready,
+                c.drain_deadline_ms AS drain_deadline_ms,
+                c.active_lease_ids AS active_lease_ids,
+                ARRAY(SELECT ce.endpoint_id FROM cell_endpoints ce
+                      WHERE ce.cell_id = c.cell_id ORDER BY ce.endpoint_id) AS endpoints
+         FROM routes r
+         JOIN cells c ON c.cell_id = r.cell_id
+         WHERE r.endpoint_id = $1
+           AND c.healthy = TRUE AND c.draining = FALSE AND c.ready = TRUE
+           AND c.last_heartbeat_ms >= $2",
+    )
+    .bind(endpoint_id)
+    .bind(healthy_after_ms)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(row_to_joined_route_cell).transpose()
+}
+
 async fn sync_cell_routes_pg(
     tx: &mut Transaction<'_, Postgres>,
     cell_id: &str,
     endpoints: &[String],
     now_ms: i64,
+    healthy_after_ms: i64,
 ) -> Result<(), StoreError> {
     let existing_rows = sqlx::query("SELECT endpoint_id FROM cell_endpoints WHERE cell_id = $1")
         .bind(cell_id)
@@ -316,7 +427,7 @@ async fn sync_cell_routes_pg(
                 routes.insert(endpoint.clone(), (cell_id.to_owned(), next_epoch));
             }
             Some((current_cell, epoch)) if current_cell != cell_id => {
-                let eligible = cell_eligible(tx, &current_cell, 0).await?;
+                let eligible = cell_eligible(tx, &current_cell, healthy_after_ms).await?;
                 if !eligible {
                     let next_epoch = next_route_epoch(tx, endpoint, Some(epoch)).await?;
                     sqlx::query(
@@ -341,8 +452,10 @@ async fn sync_cell_routes_pg(
 async fn heartbeat_tx(
     tx: &mut Transaction<'_, Postgres>,
     hb: &CellHeartbeat,
+    now: i64,
+    healthy_after_ms: i64,
 ) -> Result<(), StoreError> {
-    let now = to_i64(hb.now_unix_ms);
+    let active_lease_ids = encode_active_lease_ids(&hb.active_lease_ids)?;
     loop {
         let existing = sqlx::query(
             "SELECT epoch, healthy, draining, cell_incarnation FROM cells
@@ -368,7 +481,7 @@ async fn heartbeat_tx(
                     "UPDATE cells SET advertise_url = $2, internal_url = $3, capacity = $4,
                         active_splices = $5, epoch = $6, draining = $7, healthy = TRUE,
                         last_heartbeat_ms = $8, updated_at_ms = $9,
-                        cell_incarnation = $10, ready = $11
+                        cell_incarnation = $10, ready = $11, active_lease_ids = $12
                      WHERE cell_id = $1",
                 )
                 .bind(&hb.cell_id)
@@ -382,6 +495,7 @@ async fn heartbeat_tx(
                 .bind(now)
                 .bind(&hb.cell_incarnation)
                 .bind(hb.ready)
+                .bind(&active_lease_ids)
                 .execute(&mut **tx)
                 .await?;
                 break;
@@ -391,8 +505,8 @@ async fn heartbeat_tx(
                     "INSERT INTO cells (
                         cell_id, advertise_url, internal_url, capacity, active_splices,
                         epoch, draining, healthy, last_heartbeat_ms, created_at_ms, updated_at_ms,
-                        cell_incarnation, ready
-                     ) VALUES ($1, $2, $3, $4, $5, 1, $6, TRUE, $7, $8, $9, $10, $11)
+                        cell_incarnation, ready, active_lease_ids
+                     ) VALUES ($1, $2, $3, $4, $5, 1, $6, TRUE, $7, $8, $9, $10, $11, $12)
                      ON CONFLICT (cell_id) DO NOTHING",
                 )
                 .bind(&hb.cell_id)
@@ -406,6 +520,7 @@ async fn heartbeat_tx(
                 .bind(now)
                 .bind(&hb.cell_incarnation)
                 .bind(hb.ready)
+                .bind(&active_lease_ids)
                 .execute(&mut **tx)
                 .await?;
                 if inserted.rows_affected() == 1 {
@@ -414,21 +529,37 @@ async fn heartbeat_tx(
             }
         }
     }
-    sync_cell_routes_pg(tx, &hb.cell_id, &hb.endpoints, now).await
+    sync_cell_routes_pg(tx, &hb.cell_id, &hb.endpoints, now, healthy_after_ms).await
+}
+
+async fn upsert_heartbeat_pg(
+    store: &PostgresStore,
+    hb: &CellHeartbeat,
+    healthy_after_ms: u64,
+) -> Result<CellRecord, StoreError> {
+    let mut tx = store.pool.begin().await?;
+    let now = to_i64(hb.now_unix_ms, "heartbeat.now_unix_ms")?;
+    let healthy_after = to_i64(healthy_after_ms, "healthy_after_ms")?;
+    heartbeat_tx(&mut tx, hb, now, healthy_after).await?;
+    let cell = fetch_cell(&mut tx, &hb.cell_id)
+        .await?
+        .ok_or_else(|| StoreError::Config("cell disappeared during upsert".into()))?;
+    tx.commit().await?;
+    Ok(cell)
 }
 
 /// PostgreSQL implementation of [`RelayStore`].
 impl RelayStore for PostgresStore {
     fn upsert_cell_heartbeat<'a>(&'a self, hb: &'a CellHeartbeat) -> StoreFuture<'a, CellRecord> {
-        Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            heartbeat_tx(&mut tx, hb).await?;
-            let cell = fetch_cell(&mut tx, &hb.cell_id)
-                .await?
-                .ok_or_else(|| StoreError::Config("cell disappeared during upsert".into()))?;
-            tx.commit().await?;
-            Ok(cell)
-        })
+        Box::pin(async move { upsert_heartbeat_pg(self, hb, 0).await })
+    }
+
+    fn upsert_cell_heartbeat_with_healthy_after<'a>(
+        &'a self,
+        hb: &'a CellHeartbeat,
+        healthy_after_ms: u64,
+    ) -> StoreFuture<'a, CellRecord> {
+        Box::pin(async move { upsert_heartbeat_pg(self, hb, healthy_after_ms).await })
     }
 
     fn reap_unhealthy_cells<'a>(
@@ -437,8 +568,8 @@ impl RelayStore for PostgresStore {
         now_ms: u64,
     ) -> StoreFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let cutoff = to_i64(cutoff_ms);
-            let now = to_i64(now_ms);
+            let cutoff = to_i64(cutoff_ms, "cutoff_ms")?;
+            let now = to_i64(now_ms, "now_ms")?;
             let mut tx = self.pool.begin().await?;
             let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
                 .bind(CELL_REAPER_ADVISORY_LOCK_KEY)
@@ -504,20 +635,31 @@ impl RelayStore for PostgresStore {
         })
     }
 
-    fn set_cell_draining<'a>(
+    fn set_cell_drain_state<'a>(
         &'a self,
         cell_id: &'a str,
         draining: bool,
+        drain_deadline_ms: Option<u64>,
         now_ms: u64,
     ) -> StoreFuture<'a, Option<CellRecord>> {
         Box::pin(async move {
+            let now = to_i64(now_ms, "now_ms")?;
+            let deadline = if draining {
+                drain_deadline_ms
+                    .map(|value| to_i64(value, "drain_deadline_ms"))
+                    .transpose()?
+            } else {
+                None
+            };
             let mut tx = self.pool.begin().await?;
             let result = sqlx::query(
-                "UPDATE cells SET draining = $2, updated_at_ms = $3 WHERE cell_id = $1",
+                "UPDATE cells SET draining = $2, drain_deadline_ms = $3, updated_at_ms = $4
+                 WHERE cell_id = $1",
             )
             .bind(cell_id)
             .bind(draining)
-            .bind(to_i64(now_ms))
+            .bind(deadline)
+            .bind(now)
             .execute(&mut *tx)
             .await?;
             if result.rows_affected() == 0 {
@@ -556,8 +698,9 @@ impl RelayStore for PostgresStore {
         now_ms: u64,
     ) -> StoreFuture<'a, ()> {
         Box::pin(async move {
+            let now = to_i64(now_ms, "now_ms")?;
             let mut tx = self.pool.begin().await?;
-            sync_cell_routes_pg(&mut tx, cell_id, endpoints, to_i64(now_ms)).await?;
+            sync_cell_routes_pg(&mut tx, cell_id, endpoints, now, 0).await?;
             tx.commit().await?;
             Ok(())
         })
@@ -570,8 +713,13 @@ impl RelayStore for PostgresStore {
         healthy_after_ms: u64,
     ) -> StoreFuture<'a, Option<RouteResolution>> {
         Box::pin(async move {
-            let now = to_i64(now_ms);
-            let healthy_after = to_i64(healthy_after_ms);
+            let healthy_after = to_i64(healthy_after_ms, "healthy_after_ms")?;
+            if let Some(resolution) =
+                load_usable_route(&self.pool, endpoint_id, healthy_after).await?
+            {
+                return Ok(Some(resolution));
+            }
+            let now = to_i64(now_ms, "now_ms")?;
             let mut tx = self.pool.begin().await?;
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), $2)")
                 .bind(endpoint_id)
@@ -591,8 +739,11 @@ impl RelayStore for PostgresStore {
                     let mut route = RouteRecord {
                         endpoint_id: endpoint_id.to_owned(),
                         cell_id: row.try_get("cell_id")?,
-                        epoch: to_u64(row.try_get("epoch")?),
-                        updated_at_unix_ms: to_u64(row.try_get("updated_at_ms")?),
+                        epoch: to_u64(row.try_get("epoch")?, "routes.epoch")?,
+                        updated_at_unix_ms: to_u64(
+                            row.try_get("updated_at_ms")?,
+                            "routes.updated_at_ms",
+                        )?,
                     };
                     if cell_eligible(&mut tx, &route.cell_id, healthy_after).await? {
                         route
@@ -603,7 +754,7 @@ impl RelayStore for PostgresStore {
                             tx.commit().await?;
                             return Ok(None);
                         };
-                        let current_epoch = i64::try_from(route.epoch).unwrap_or(i64::MAX);
+                        let current_epoch = to_i64(route.epoch, "route.epoch")?;
                         let next_epoch =
                             next_route_epoch(&mut tx, endpoint_id, Some(current_epoch)).await?;
                         sqlx::query(
@@ -617,7 +768,7 @@ impl RelayStore for PostgresStore {
                         .execute(&mut *tx)
                         .await?;
                         route.cell_id = candidate;
-                        route.epoch = to_u64(next_epoch);
+                        route.epoch = to_u64(next_epoch, "route.epoch")?;
                         route.updated_at_unix_ms = now_ms;
                         route
                     }
@@ -643,7 +794,7 @@ impl RelayStore for PostgresStore {
                     RouteRecord {
                         endpoint_id: endpoint_id.to_owned(),
                         cell_id: candidate,
-                        epoch: to_u64(epoch),
+                        epoch: to_u64(epoch, "route.epoch")?,
                         updated_at_unix_ms: now_ms,
                     }
                 }
@@ -664,8 +815,13 @@ impl RelayStore for PostgresStore {
         healthy_after_ms: u64,
     ) -> StoreFuture<'a, Option<RouteResolution>> {
         Box::pin(async move {
-            let now = to_i64(now_ms);
-            let healthy_after = to_i64(healthy_after_ms);
+            let healthy_after = to_i64(healthy_after_ms, "healthy_after_ms")?;
+            if let Some(resolution) =
+                load_usable_route(&self.pool, endpoint_id, healthy_after).await?
+            {
+                return Ok(Some(resolution));
+            }
+            let now = to_i64(now_ms, "now_ms")?;
             let mut tx = self.pool.begin().await?;
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), $2)")
                 .bind(endpoint_id)
@@ -684,8 +840,11 @@ impl RelayStore for PostgresStore {
                     let mut route = RouteRecord {
                         endpoint_id: endpoint_id.to_owned(),
                         cell_id: row.try_get("cell_id")?,
-                        epoch: to_u64(row.try_get("epoch")?),
-                        updated_at_unix_ms: to_u64(row.try_get("updated_at_ms")?),
+                        epoch: to_u64(row.try_get("epoch")?, "routes.epoch")?,
+                        updated_at_unix_ms: to_u64(
+                            row.try_get("updated_at_ms")?,
+                            "routes.updated_at_ms",
+                        )?,
                     };
                     if cell_eligible(&mut tx, &route.cell_id, healthy_after).await? {
                         let cell = fetch_cell(&mut tx, &route.cell_id).await?.ok_or_else(|| {
@@ -697,7 +856,7 @@ impl RelayStore for PostgresStore {
                         match candidate {
                             None => None,
                             Some(candidate) => {
-                                let current_epoch = i64::try_from(route.epoch).unwrap_or(i64::MAX);
+                                let current_epoch = to_i64(route.epoch, "route.epoch")?;
                                 let next_epoch =
                                     next_route_epoch(&mut tx, endpoint_id, Some(current_epoch))
                                         .await?;
@@ -712,7 +871,7 @@ impl RelayStore for PostgresStore {
                                 .execute(&mut *tx)
                                 .await?;
                                 route.cell_id = candidate.clone();
-                                route.epoch = to_u64(next_epoch);
+                                route.epoch = to_u64(next_epoch, "route.epoch")?;
                                 route.updated_at_unix_ms = now_ms;
                                 let cell =
                                     fetch_cell(&mut tx, &candidate).await?.ok_or_else(|| {
@@ -742,7 +901,7 @@ impl RelayStore for PostgresStore {
                             let route = RouteRecord {
                                 endpoint_id: endpoint_id.to_owned(),
                                 cell_id: candidate.clone(),
-                                epoch: to_u64(epoch),
+                                epoch: to_u64(epoch, "route.epoch")?,
                                 updated_at_unix_ms: now_ms,
                             };
                             let cell = fetch_cell(&mut tx, &candidate).await?.ok_or_else(|| {
@@ -760,27 +919,36 @@ impl RelayStore for PostgresStore {
 
     fn insert_lease<'a>(&'a self, lease: &'a LeaseGrant) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query("SELECT 1 FROM routes WHERE endpoint_id = $1 FOR SHARE")
-                .bind(&lease.endpoint_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-            sqlx::query(
+            let epoch = to_i64(lease.epoch, "lease.epoch")?;
+            let issued_at = to_i64(lease.issued_at_unix_ms, "lease.issued_at_ms")?;
+            let expires_at = to_i64(lease.expires_at_unix_ms, "lease.expires_at_ms")?;
+            let result = sqlx::query(
                 "INSERT INTO leases (
                     lease_id, endpoint_id, cell_id, subject, epoch,
                     issued_at_ms, expires_at_ms, revoked_at_ms
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)",
+                 )
+                 SELECT $1, $2, $3, $4, $5, $6, $7, NULL
+                 FROM routes r
+                 JOIN cells c ON c.cell_id = r.cell_id
+                 WHERE r.endpoint_id = $2
+                   AND r.cell_id = $3
+                   AND r.epoch = $5
+                   AND c.healthy = TRUE
+                   AND c.draining = FALSE
+                   AND c.ready = TRUE",
             )
             .bind(&lease.lease_id)
             .bind(&lease.endpoint_id)
             .bind(&lease.cell_id)
             .bind(&lease.subject)
-            .bind(to_i64(lease.epoch))
-            .bind(to_i64(lease.issued_at_unix_ms))
-            .bind(to_i64(lease.expires_at_unix_ms))
-            .execute(&mut *tx)
+            .bind(epoch)
+            .bind(issued_at)
+            .bind(expires_at)
+            .execute(&self.pool)
             .await?;
-            tx.commit().await?;
+            if result.rows_affected() == 0 {
+                return Err(StoreError::StaleRoute);
+            }
             Ok(())
         })
     }
@@ -802,7 +970,7 @@ impl RelayStore for PostgresStore {
         now_ms: u64,
     ) -> StoreFuture<'a, bool> {
         Box::pin(async move {
-            let now = to_i64(now_ms);
+            let now = to_i64(now_ms, "now_ms")?;
             let mut tx = self.pool.begin().await?;
             let existing = sqlx::query(
                 "SELECT endpoint_id, revoked_at_ms FROM leases WHERE lease_id = $1 FOR UPDATE",
@@ -849,7 +1017,7 @@ impl RelayStore for PostgresStore {
         now_ms: u64,
     ) -> StoreFuture<'a, u64> {
         Box::pin(async move {
-            let now = to_i64(now_ms);
+            let now = to_i64(now_ms, "now_ms")?;
             let mut tx = self.pool.begin().await?;
             let rows = sqlx::query(
                 "SELECT lease_id FROM leases
@@ -896,11 +1064,11 @@ impl RelayStore for PostgresStore {
                 "SELECT COUNT(*) AS count FROM leases
                  WHERE revoked_at_ms IS NULL AND expires_at_ms > $1",
             )
-            .bind(to_i64(now_ms))
+            .bind(to_i64(now_ms, "now_ms")?)
             .fetch_one(&self.pool)
             .await?;
             let count: i64 = row.try_get("count")?;
-            Ok(to_u64(count))
+            to_u64(count, "lease_count")
         })
     }
 
@@ -910,8 +1078,8 @@ impl RelayStore for PostgresStore {
         retention_ms: u64,
     ) -> StoreFuture<'a, u64> {
         Box::pin(async move {
-            let now = to_i64(now_ms);
-            let revoked_cutoff = to_i64(now_ms.saturating_sub(retention_ms));
+            let now = to_i64(now_ms, "now_ms")?;
+            let revoked_cutoff = to_i64(now_ms.saturating_sub(retention_ms), "revoked_cutoff_ms")?;
             let mut tx = self.pool.begin().await?;
             let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
                 .bind(LEASE_CLEANUP_ADVISORY_LOCK_KEY)
@@ -960,7 +1128,7 @@ impl RelayStore for PostgresStore {
                  WHERE revoked_at_ms IS NULL AND expires_at_ms > $1
                  ORDER BY issued_at_ms ASC",
             )
-            .bind(to_i64(now_ms))
+            .bind(to_i64(now_ms, "now_ms")?)
             .fetch_all(&self.pool)
             .await?;
             rows.iter().map(row_to_lease).collect()
@@ -973,7 +1141,7 @@ impl RelayStore for PostgresStore {
                 .fetch_one(&self.pool)
                 .await?;
             let count: i64 = row.try_get("count")?;
-            Ok(to_u64(count))
+            to_u64(count, "lease_count")
         })
     }
 
@@ -996,7 +1164,10 @@ async fn find_route_candidate(
          WHERE ce.endpoint_id = $1
            AND c.healthy = TRUE AND c.draining = FALSE AND c.ready = TRUE
            AND c.last_heartbeat_ms >= $2
-         ORDER BY c.active_splices ASC, c.cell_id ASC
+           AND (c.capacity = 0 OR c.active_splices < c.capacity)
+         ORDER BY (c.active_splices::DOUBLE PRECISION
+                   / CASE WHEN c.capacity > 0 THEN c.capacity ELSE 1 END) ASC,
+                  c.active_splices ASC, c.cell_id ASC
          LIMIT 1",
     )
     .bind(endpoint_id)

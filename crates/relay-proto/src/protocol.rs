@@ -163,6 +163,9 @@ pub struct HeartbeatRequest {
     /// Whether the Cell is ready to accept new work (JWKS warm and not draining).
     #[serde(default = "default_true")]
     pub ready: bool,
+    /// Lease ids currently held by live or pending splices on this Cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_lease_ids: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -199,6 +202,10 @@ pub struct HeartbeatResponse {
     /// Director wall clock in milliseconds since the Unix epoch.
     #[ts(type = "number")]
     pub server_time_unix_ms: u64,
+    /// Authoritative absolute drain deadline in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub drain_deadline_ms: Option<u64>,
 }
 
 /// Cell view exposed by `/v1/admin/status`.
@@ -232,6 +239,13 @@ pub struct CellView {
     /// Latest readiness reported via heartbeat.
     #[serde(default = "default_true")]
     pub ready: bool,
+    /// Persisted absolute drain deadline in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub drain_deadline_ms: Option<u64>,
+    /// Lease ids currently active on the Cell, as last reported by heartbeat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_lease_ids: Vec<String>,
 }
 
 /// Endpoint → Cell route exposed by `/v1/admin/status`.
@@ -266,6 +280,10 @@ pub struct LeaseView {
     /// Expiry time in milliseconds since the Unix epoch.
     #[ts(type = "number")]
     pub expires_at_unix_ms: u64,
+    /// Number of active splices currently holding this lease on its Cell, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub active_splices: Option<u32>,
 }
 
 /// Response body of `GET /v1/admin/status`.
@@ -365,6 +383,17 @@ pub struct DrainResponse {
     pub draining: bool,
     /// Whether the Cell accepted the internal drain push.
     pub notified_cell: bool,
+    /// Active splices on the Cell when drain was requested.
+    #[serde(default)]
+    pub active_splices: u32,
+    /// Active leases known to the Director for this Cell.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub active_leases: u64,
+    /// Active leases without a matching in-flight splice on the Cell.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub stale_leases: u64,
 }
 
 /// Director-internal lease verification request (`POST /v1/internal/leases/verify`).

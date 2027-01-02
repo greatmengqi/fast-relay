@@ -2,7 +2,7 @@
 //! drain and real-time revocation.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ use crate::auth::{
     AuthError, INTERNAL_SECRET_HEADER, TokenVerifier, constant_time_eq, require_cell,
     require_endpoint, require_scope,
 };
-use crate::director::metrics_response;
+use crate::director::{effective_drain_deadline_ms, metrics_response};
 use crate::error::{ApiError, bearer_token, parse_optional_json};
 use crate::metrics::{Metrics, TrafficObserver, TrafficSnapshot};
 
@@ -62,6 +62,8 @@ pub struct CellConfig {
     pub director_url: String,
     /// Idle timeout for host Control WebSocket sessions in milliseconds.
     pub control_idle_timeout_ms: u64,
+    /// Default drain grace deadline in milliseconds when a push omits one.
+    pub drain_default_deadline_ms: u64,
 }
 
 /// Reason a splice task is being torn down.
@@ -203,6 +205,12 @@ impl DirectorClient {
     }
 }
 
+struct DrainTimer {
+    generation: u64,
+    director_deadline_ms: Option<u64>,
+    cancel: CancellationToken,
+}
+
 /// Shared Cell state.
 pub struct CellState {
     pub(crate) config: CellConfig,
@@ -216,6 +224,8 @@ pub struct CellState {
     pending: Mutex<HashMap<String, PendingSplice>>,
     active: Mutex<HashMap<String, ActiveSplice>>,
     draining: AtomicBool,
+    drain_generation: AtomicU64,
+    drain_timer: Mutex<Option<DrainTimer>>,
     pub(crate) cell_incarnation: String,
     /// Serializes endpoint snapshots with route syncs so a stale heartbeat can
     /// never remove a route that was just registered.
@@ -258,9 +268,100 @@ impl CellState {
     }
 
     fn end_drain(&self) {
-        if self.draining.swap(false, Ordering::Relaxed) {
+        let was_draining = self.draining.swap(false, Ordering::Relaxed);
+        self.drain_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(timer) = lock(&self.drain_timer).take() {
+            timer.cancel.cancel();
+        }
+        if was_draining {
             tracing::info!(cell_id = %self.config.cell_id, "cell left draining state");
         }
+    }
+
+    fn schedule_drain(self: &Arc<Self>, deadline_ms: u64, director_deadline_ms: Option<u64>) {
+        let generation = self
+            .drain_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let cancel = {
+            let mut guard = lock(&self.drain_timer);
+            if let Some(previous) = guard.take() {
+                previous.cancel.cancel();
+            }
+            let cancel = CancellationToken::new();
+            *guard = Some(DrainTimer {
+                generation,
+                director_deadline_ms,
+                cancel: cancel.clone(),
+            });
+            cancel
+        };
+        if !self.is_draining() {
+            return;
+        }
+        let now = now_unix_ms();
+        if deadline_ms <= now {
+            let (kicked, _) = self.cancel_matching(None, None, SpliceCancel::Drained);
+            tracing::info!(kicked_splices = kicked, "drain deadline elapsed");
+            return;
+        }
+        let delay = Duration::from_millis(deadline_ms.saturating_sub(now));
+        let state = Arc::clone(self);
+        self.tracker.spawn(async move {
+            tokio::select! {
+                () = state.cancel.cancelled() => {}
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(delay) => {
+                    let should_kick = {
+                        let guard = lock(&state.drain_timer);
+                        state.is_draining()
+                            && state.drain_generation.load(Ordering::SeqCst) == generation
+                            && guard
+                                .as_ref()
+                                .is_some_and(|timer| timer.generation == generation)
+                    };
+                    if should_kick {
+                        let (kicked, _) =
+                            state.cancel_matching(None, None, SpliceCancel::Drained);
+                        tracing::info!(kicked_splices = kicked, "drain deadline elapsed");
+                    }
+                }
+            }
+        });
+    }
+
+    fn apply_authoritative_drain(
+        self: &Arc<Self>,
+        draining: bool,
+        drain_deadline_ms: Option<u64>,
+        server_time_unix_ms: u64,
+    ) {
+        if !draining {
+            self.end_drain();
+            return;
+        }
+        self.begin_drain();
+        let Some(deadline_abs) = drain_deadline_ms else {
+            if lock(&self.drain_timer).is_none() {
+                let effective =
+                    effective_drain_deadline_ms(None, self.config.drain_default_deadline_ms);
+                let deadline = now_unix_ms().saturating_add(effective);
+                self.schedule_drain(deadline, None);
+            }
+            return;
+        };
+        let already_scheduled = {
+            let guard = lock(&self.drain_timer);
+            guard
+                .as_ref()
+                .is_some_and(|timer| timer.director_deadline_ms == Some(deadline_abs))
+        };
+        if already_scheduled {
+            return;
+        }
+        let relative_ms = deadline_abs.saturating_sub(server_time_unix_ms);
+        let local_deadline = now_unix_ms().saturating_add(relative_ms);
+        self.schedule_drain(local_deadline, Some(deadline_abs));
     }
 
     /// Current active (including pending) splice count.
@@ -268,6 +369,19 @@ impl CellState {
     pub fn active_splices(&self) -> u32 {
         let active = lock(&self.active);
         u32::try_from(active.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Lease ids currently held by active or pending splices, sorted and deduped.
+    #[must_use]
+    pub fn active_lease_ids(&self) -> Vec<String> {
+        let active = lock(&self.active);
+        let mut ids: Vec<String> = active
+            .values()
+            .map(|entry| entry.lease_id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// Sorted list of currently registered endpoints.
@@ -1163,22 +1277,10 @@ async fn internal_drain(
     state.require_internal(&headers)?;
     let request: CellDrainRequest = parse_optional_json(&body)?;
     state.begin_drain();
-    if let Some(deadline_ms) = request.deadline_ms {
-        let state_for_deadline = state.clone();
-        state.tracker.spawn(async move {
-            tokio::select! {
-                () = state_for_deadline.cancel.cancelled() => {}
-                () = tokio::time::sleep(Duration::from_millis(deadline_ms)) => {
-                    let (kicked, _) = state_for_deadline.cancel_matching(
-                        None,
-                        None,
-                        SpliceCancel::Drained,
-                    );
-                    tracing::info!(kicked_splices = kicked, "drain deadline elapsed");
-                }
-            }
-        });
-    }
+    let effective =
+        effective_drain_deadline_ms(request.deadline_ms, state.config.drain_default_deadline_ms);
+    let deadline = now_unix_ms().saturating_add(effective);
+    state.schedule_drain(deadline, None);
     tracing::info!(cell_id = %state.config.cell_id, "cell entered draining state");
     Ok(Json(CellDrainResponse { draining: true }))
 }
@@ -1191,7 +1293,6 @@ async fn internal_undrain(
     state.require_internal(&headers)?;
     let _: CellDrainRequest = parse_optional_json(&body)?;
     state.end_drain();
-    tracing::info!(cell_id = %state.config.cell_id, "cell left draining state");
     Ok(Json(CellDrainResponse { draining: false }))
 }
 
@@ -1202,9 +1303,7 @@ pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: Ca
         if shutdown.is_cancelled() {
             break;
         }
-        if !state.verifier.is_ready().await {
-            state.verifier.warm_up().await;
-        }
+        state.verifier.warm_up().await;
         let heartbeat = HeartbeatRequest {
             protocol_version: PROTOCOL_VERSION,
             cell_id: state.config.cell_id.clone(),
@@ -1216,6 +1315,7 @@ pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: Ca
             draining: state.is_draining(),
             cell_incarnation: state.cell_incarnation.clone(),
             ready: !state.is_draining() && state.verifier.is_ready().await,
+            active_lease_ids: state.active_lease_ids(),
         };
         let url = format!(
             "{}/v1/cells/heartbeat",
@@ -1233,8 +1333,11 @@ pub(crate) async fn cell_http_heartbeat_loop(state: Arc<CellState>, shutdown: Ca
         match response {
             Ok(response) if response.status().is_success() => {
                 match response.json::<HeartbeatResponse>().await {
-                    Ok(ack) if ack.draining => state.begin_drain(),
-                    Ok(_) => state.end_drain(),
+                    Ok(ack) => state.apply_authoritative_drain(
+                        ack.draining,
+                        ack.drain_deadline_ms,
+                        ack.server_time_unix_ms,
+                    ),
                     Err(err) => tracing::warn!(error = %err, "invalid heartbeat ack"),
                 }
             }
@@ -1262,6 +1365,7 @@ pub(crate) async fn combined_heartbeat_loop(
             break;
         }
         let guard = state.route_sync.lock().await;
+        let now = now_unix_ms();
         let heartbeat = CellHeartbeat {
             cell_id: state.config.cell_id.clone(),
             advertise_url: state.config.advertise_url.clone(),
@@ -1272,12 +1376,19 @@ pub(crate) async fn combined_heartbeat_loop(
             draining: state.is_draining(),
             cell_incarnation: state.cell_incarnation.clone(),
             ready: !state.is_draining(),
-            now_unix_ms: now_unix_ms(),
+            active_lease_ids: state.active_lease_ids(),
+            now_unix_ms: now,
         };
-        if let Err(err) = store.upsert_cell_heartbeat(&heartbeat).await {
-            tracing::warn!(error = %err, "local heartbeat failed");
-        }
+        let heartbeat_result = store.upsert_cell_heartbeat(&heartbeat).await;
         drop(guard);
+        match heartbeat_result {
+            Ok(record) => state.apply_authoritative_drain(
+                record.draining,
+                record.drain_deadline_ms,
+                record.last_heartbeat_unix_ms,
+            ),
+            Err(err) => tracing::warn!(error = %err, "local heartbeat failed"),
+        }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
             () = shutdown.cancelled() => break,
@@ -1314,6 +1425,8 @@ pub(crate) fn build_cell_state(
         pending: Mutex::new(HashMap::new()),
         active: Mutex::new(HashMap::new()),
         draining: AtomicBool::new(false),
+        drain_generation: AtomicU64::new(0),
+        drain_timer: Mutex::new(None),
         cell_incarnation: random_id("cellinc"),
         route_sync: AsyncMutex::new(()),
         cancel,

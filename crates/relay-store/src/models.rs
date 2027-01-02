@@ -27,6 +27,10 @@ pub struct CellRecord {
     pub cell_incarnation: String,
     /// Latest Cell readiness flag.
     pub ready: bool,
+    /// Absolute drain deadline in milliseconds since the Unix epoch, if draining.
+    pub drain_deadline_ms: Option<u64>,
+    /// Lease ids currently backed by an active or pending splice on this Cell.
+    pub active_lease_ids: Vec<String>,
 }
 
 /// Heartbeat update pushed by a Cell (or by the in-process Cell in combined mode).
@@ -50,6 +54,8 @@ pub struct CellHeartbeat {
     pub cell_incarnation: String,
     /// Whether the Cell is ready to serve new work.
     pub ready: bool,
+    /// Lease ids currently backed by an active or pending splice on this Cell.
+    pub active_lease_ids: Vec<String>,
     /// Current wall clock in milliseconds since the Unix epoch.
     pub now_unix_ms: u64,
 }

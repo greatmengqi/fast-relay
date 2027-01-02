@@ -237,13 +237,15 @@ Useful server flags (all have TOML-file equivalents):
 | `--role combined\|director\|cell` | `combined` | Process role. |
 | `--listen <addr>` | `127.0.0.1:9000` | HTTP/WebSocket listen address (`:0` picks an ephemeral port). |
 | `--data-dir <dir>` | `.fast-relay` | Local SQLite database (when `--database-url` is unset), host identity, and optional dev signing key (`signing-key.pem`). |
-| `--database-url <url>` | - | `postgres://`/`postgresql://` selects `PostgresStore`; `sqlite://<path>` or unset selects SQLite. Env: `FAST_RELAY_DATABASE_URL`. |
+| `--database-url <url>` | - | `postgres://`/`postgresql://` selects `PostgresStore`; `sqlite://<path>` or unset selects SQLite. PostgreSQL deployments require an explicit signing key before the store is opened. Env: `FAST_RELAY_DATABASE_URL`. |
+| `--database-max-connections <n>` | `32` | PostgreSQL connection-pool size (`4..=256`). Env: `FAST_RELAY_DATABASE_MAX_CONNECTIONS`; TOML: `database_max_connections`. |
+| `--database-acquire-timeout-ms <ms>` | `10000` | PostgreSQL pool acquire timeout. Env: `FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`; TOML: `database_acquire_timeout_ms`. |
 | `--signing-key-path <pem>` | `<data-dir>/signing-key.pem` | Shared PKCS#8 PEM ES256 signing key. Env: `FAST_RELAY_SIGNING_KEY_PATH`. |
 | `--signing-key-pem <pem>` | - | Inline PKCS#8 PEM signing key (prefer env). Env: `FAST_RELAY_SIGNING_KEY_PEM`. |
 | `--verify-key-path <pem>` | - | Additional historical verification key PEM path for rotation (repeatable); Env: `FAST_RELAY_VERIFY_KEYS_PEM` for inline PEMs. |
 | `--jwks-max-stale-ms <ms>` | `1800000` | Bounded stale-if-error window for cached remote JWKS keys on Cells. |
 | `--jwks-fetch-retry-after-ms <ms>` | `30000` | Cooldown between failed remote JWKS refresh attempts. |
-| `--jwks-refresh-interval-ms <ms>` | `60000` | Periodic remote JWKS refresh interval. |
+| `--jwks-refresh-interval-ms <ms>` | `60000` | Periodic remote JWKS refresh interval; effective refresh threshold is `min(interval, max_stale / 2)`. |
 | `--cell-id <id>` | `cell-local` | Cell identifier (cell and combined roles). |
 | `--director-url <url>` | - | Required for the cell role; the Director/LB base URL that Cells heartbeat, fetch JWKS, and verify leases against. |
 | `--advertise-url <ws-url>` | derived from bound address | Dialer-facing Cell WebSocket URL. |
@@ -264,6 +266,8 @@ Useful server flags (all have TOML-file equivalents):
 | `--rate-limit-global-burst <n>` | `20000` | Global token bucket burst capacity. |
 | `--rate-limit-per-ip-per-second <n>` | `500` | Per-client-IP pre-auth request rate. |
 | `--rate-limit-per-ip-burst <n>` | `1000` | Per-client-IP token bucket burst capacity. |
+| `--trusted-proxy <ip\|cidr>` | - | Repeatable/comma-separated proxy hops trusted for `X-Forwarded-For` client-IP resolution (IPv4/IPv6/CIDR). Env: `FAST_RELAY_TRUSTED_PROXIES`; TOML: `trusted_proxies` (`trusted_proxy` alias). |
+| `--drain-default-deadline-ms <ms>` | `30000` | Default grace period before a drain force-closes remaining splices when `deadline_ms` is omitted; `0` forces immediately and values are capped at 24 hours. Env: `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`; TOML: `drain_default_deadline_ms`. |
 | `--config <file.toml>` | - | Load defaults from TOML; explicit CLI flags override file values. |
 
 Example TOML config:
@@ -279,15 +283,19 @@ heartbeat_interval_ms = 500
 max_splices_per_endpoint = 4
 cell_capacity = 1024
 host_timeout_ms = 5000
+drain_default_deadline_ms = 30000
 rate_limit_enabled = true
 rate_limit_global_per_second = 10000
 rate_limit_global_burst = 20000
 rate_limit_per_ip_per_second = 500
 rate_limit_per_ip_burst = 1000
+# trusted_proxies = ["10.0.0.0/8", "192.168.0.0/16"]
 max_request_body_bytes = 1048576
 request_timeout_ms = 30000
 control_idle_timeout_ms = 75000
 # database_url = "postgres://relay:change-me@db:5432/fast_relay"
+# database_max_connections = 32
+# database_acquire_timeout_ms = 10000
 # signing_key_path = "/etc/fast-relay/signing-key.pem"
 # verify_key_path = ["/etc/fast-relay/previous-signing-key.pem"]
 # jwks_max_stale_ms = 1800000
@@ -303,6 +311,8 @@ Environment variables: `FAST_RELAY_DIRECTOR`, `FAST_RELAY_ADMIN_TOKEN`,
 `FAST_RELAY_TLS_CERT`, `FAST_RELAY_TLS_KEY`, `FAST_RELAY_IDENTITY_KEY`,
 `FAST_RELAY_CA_CERT`, `FAST_RELAY_HOST_PUBKEY`,
 `FAST_RELAY_HOST_TOKEN`, `FAST_RELAY_CLIENT_TOKEN`, `FAST_RELAY_DATABASE_URL`,
+`FAST_RELAY_DATABASE_MAX_CONNECTIONS`, `FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`,
+`FAST_RELAY_TRUSTED_PROXIES`, `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`,
 `FAST_RELAY_SIGNING_KEY_PATH`, `FAST_RELAY_SIGNING_KEY_PEM`,
 `FAST_RELAY_VERIFY_KEYS_PEM`, `RUST_LOG`.
 
@@ -334,45 +344,96 @@ Key behaviors:
 
 - **Store selection**: `--database-url` (or `FAST_RELAY_DATABASE_URL`) starting
   with `postgres://`/`postgresql://` opens `PostgresStore`; `sqlite://<path>` or
-  unset keeps the local SQLite file. PostgreSQL migrations run at startup under
-  `pg_advisory_lock`, so concurrent Director startup is safe. Hot-path writes
-  follow deterministic lock ordering (Cell row, endpoint advisory lock, route
-  row) with `FOR UPDATE`/`FOR UPDATE SKIP LOCKED`; reapers and lease cleanup use
-  `pg_try_advisory_xact_lock`.
+  unset keeps the local SQLite file. PostgreSQL deployments **must** provide an
+  explicit signing key (`--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PATH` or
+  `--signing-key-pem`/`FAST_RELAY_SIGNING_KEY_PEM`) and fail startup with a
+  configuration error before opening the store instead of generating a local
+  per-node key; SQLite/combined keeps the dev auto-generation behavior.
+  PostgreSQL migrations run at startup under `pg_advisory_lock`, so concurrent
+  Director startup is safe. Tune the pool with
+  `--database-max-connections`/`database_max_connections` (default `32`,
+  `4..=256`) and
+  `--database-acquire-timeout-ms`/`database_acquire_timeout_ms` (default
+  `10000` ms; env names `FAST_RELAY_DATABASE_MAX_CONNECTIONS` /
+  `FAST_RELAY_DATABASE_ACQUIRE_TIMEOUT_MS`). Eligible sticky resolves/assigns
+  use a lock-free read-only `routes JOIN cells` fast path; missing or stale
+  routes enter a transaction with deterministic lock ordering (Cell row,
+  endpoint advisory lock, route row) using `FOR UPDATE`/`FOR UPDATE SKIP
+  LOCKED`. Lease creation is a single conditional `INSERT ... SELECT` that
+  verifies the current route/cell/epoch and healthy/ready/non-draining state;
+  concurrent route movement returns `StaleRoute`, is retried once, then reports
+  `409 epoch_stale`. Candidate selection excludes full Cells and orders by
+  `active_splices / capacity` ascending, then `active_splices` and `cell_id`.
 - **Shared signing key**: every Director gets the same PKCS#8 key via
   `--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PATH` or
   `FAST_RELAY_SIGNING_KEY_PEM`. All Directors therefore publish identical
-  `/v1/jwks.json` documents with the same active `kid`. During rotation, add the
-  previous key with repeatable `--verify-key-path` or `FAST_RELAY_VERIFY_KEYS_PEM`;
-  Cells cache the full multi-key map, fail closed immediately when a successful
-  JWKS refresh omits a requested `kid`, and only fall back to cached keys for
-  network/5xx fetch errors inside `--jwks-max-stale-ms` (default 30 minutes) with
-  a `--jwks-fetch-retry-after-ms` cooldown (default 30 seconds).
+  `/v1/jwks.json` documents with the same active `kid`. Rotate in two steps:
+  1) deploy the new active key to every Director while keeping the previous
+  active key in the verification set via repeatable `--verify-key-path` or
+  `FAST_RELAY_VERIFY_KEYS_PEM`; 2) wait until Cells have refreshed JWKS and all
+  tokens/leases signed by the old key have expired, then remove the old verify
+  key. Cells cache the full multi-key map and refresh in the background on
+  every heartbeat (`warm_up`) even when currently ready; the refresh threshold
+  is `min(jwks_refresh_interval_ms, jwks_max_stale_ms / 2)`. Successful fetches
+  without a requested `kid` fail closed immediately for that token (and
+  unknown-`kid` refresh storms are throttled by
+  `--jwks-fetch-retry-after-ms`); empty or invalid JWKS payloads are treated as
+  failed refreshes, never as an empty successful key set. Only fetch failures
+  (network/5xx/invalid payload) fall back to cached keys inside
+  `--jwks-max-stale-ms` (default 30 minutes); beyond that the verifier is not
+  ready (`503 jwks_unavailable`). Refresh-failure warnings are throttled to at
+  most one WARN per `--jwks-fetch-retry-after-ms` window (others log at DEBUG)
+  and counted in `fast_relay_jwks_refresh_failures`.
 - **Dynamic Host assignment**: `POST /v1/assign` (host-authenticated) picks the
-  healthy, ready, non-draining Cell with the lowest load ratio, transactionally
-  updates the sticky route, bumps `route_epoch` when the Cell changes, and
-  returns `{cell_id, cell_ws_url, route_epoch, expires_at_unix_ms, token}` where
-  `token` is a short-lived `HostControl` ticket bound to Cell, endpoint, and
-  epoch. `fast-relay expose --director-url <lb-url>` (or global `--director`)
-  enables HA mode: `HostAgent` calls `/v1/assign` on startup and reconnects, and
-  automatically migrates when its Cell drains or fails. `expose --cell <ws-url>`
-  remains available as the direct compatibility mode.
+  healthy, ready, non-draining, non-full Cell with the lowest load ratio
+  (`active_splices / capacity`), transactionally updates the sticky route, bumps
+  `route_epoch` when the Cell changes, and returns `{cell_id, cell_ws_url,
+  route_epoch, expires_at_unix_ms, token}` where `token` is a short-lived
+  `HostControl` ticket bound to Cell, endpoint, and epoch. `fast-relay expose
+  --director-url <lb-url>` (or global `--director`) enables HA mode:
+  `HostAgent` calls `/v1/assign` on startup and reconnects, and automatically
+  migrates when its Cell drains or fails. `expose --cell <ws-url>` remains
+  available as the direct compatibility mode.
 - **Strict epoch fencing**: `HostControl` and `LeaseSplice` claims carry
   `route_epoch`. Cells validate host assignments and leases against the Director,
   and `POST /v1/internal/leases/verify` requires the presented epoch to equal
   both the current route epoch and the lease epoch. Behind or ahead epochs return
   `409` with `error: "epoch_stale"` and increment
   `fast_relay_epoch_fencing_rejections_total{role=...}`.
-- **Persist-first drain/undrain**: `drain` and `undrain` update PostgreSQL first,
-  then push the Cell with retries; a failed push never loses the authoritative
-  state. Cell heartbeats report `cell_incarnation`, `ready`, and load, and apply
-  the Director's authoritative `draining` flag idempotently. `POST
-  /v1/admin/cells/{cell_id}/undrain` (CLI `fast-relay cell undrain <cell-id>`)
-  returns a drained Cell to service.
-- **Readiness**: `GET /readyz` is public like `/healthz`. Director/Combined probes
-  `store.ping()` and return `503 dependency_unavailable` on store failure; Cell
-  returns `503 cell_draining` while draining and `503 jwks_unavailable` until a
-  usable JWKS cache exists.
+- **Persist-first drain/undrain**: `drain` persists the draining flag and an
+  absolute `drain_deadline_ms` in PostgreSQL first, then pushes the Cell with
+  retries; a failed push never loses the authoritative state. When
+  `deadline_ms` is omitted, `--drain-default-deadline-ms`/
+  `drain_default_deadline_ms` (default `30000`, env
+  `FAST_RELAY_DRAIN_DEFAULT_DEADLINE_MS`) applies; values are capped at 24 hours
+  and `0` forces an immediate close. Heartbeats report `cell_incarnation`,
+  `ready`, load, and `active_lease_ids`; the ack returns the authoritative
+  `draining` and `drain_deadline_ms`, which Cells apply idempotently and use to
+  self-heal a persisted deadline after restart or missed push (administrator
+  status and drain responses expose the active-splice view).
+  Drain timers carry a generation/cancellation token, so `undrain` immediately
+  cancels the old timer and a later drain replaces the previous deadline
+  (only the latest deadline fires). `POST /v1/admin/cells/{cell_id}/undrain`
+  (CLI `fast-relay cell undrain <cell-id>`) returns a drained Cell to service.
+  Active status now includes `CellView.drain_deadline_ms`,
+  `CellView.active_lease_ids`, `LeaseView.active_splices`, and
+  `DrainResponse.active_splices`/`active_leases`/`stale_leases` (with
+  `active_lease_ids` in heartbeat requests).
+- **Readiness**: `GET /readyz` is public like `/healthz`. Director/Combined
+  probes `store.ping()` through a short shared TTL cache (~500 ms) with
+  singleflight so positive and negative results are shared and hostile probes
+  cannot amplify DB pool usage; failures return `503 dependency_unavailable`.
+  Probe-failure warnings are throttled. Cell returns `503 cell_draining` while
+  draining and `503 jwks_unavailable` until a usable JWKS cache exists.
+- **Client IPs, limiter exemptions, and proxies**: global and per-IP rate
+  limiting exempts `/healthz`, `/readyz`, `/metrics`, `/v1/cells/heartbeat`,
+  `/v1/internal/*`, `/v1/jwks.json`, `/ui`, `/ui/*`, and `/`. Per-IP buckets use
+  the real TCP peer by default and ignore `X-Forwarded-For` from untrusted
+  peers. Configure repeatable/comma-separated `--trusted-proxy` (IP or CIDR;
+  `FAST_RELAY_TRUSTED_PROXIES`, TOML `trusted_proxies` with `trusted_proxy`
+  alias) to trust proxy hops: XFF is walked right-to-left skipping trusted
+  proxies, taking the first valid non-trusted address; malformed XFF falls back
+  to the peer address.
 
 Minimal HA topology (using an external TCP/HTTP load balancer in front of both
 Directors on the same logical URL `RELAY_URL`, for example `http://relay-lb:9000`):
@@ -410,7 +471,7 @@ fast-relay expose --endpoint echo@dev --target 127.0.0.1:8080 \
 | `fast-relay serve [--config file.toml]` | Start a `combined`, `director` or `cell` server; Ctrl-C shuts down gracefully. |
 | `fast-relay status` | `GET /v1/admin/status`; prints JSON (cells, routes, active leases, revocation counters). |
 | `fast-relay revoke (--endpoint <id> \| --lease <id>) [--reason <text>]` | Revoke leases and kick in-flight splices in real time. |
-| `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | Mark a Cell draining (persisted first, then best-effort Cell push); optional deadline closes remaining splices. |
+| `fast-relay cell drain <cell-id> [--deadline-ms <ms>]` | Mark a Cell draining (persisted first, then best-effort Cell push); the deadline (or configured default grace, `0` for immediate) closes remaining splices. |
 | `fast-relay cell undrain <cell-id>` | Return a draining Cell to service (persisted first, then best-effort Cell push). |
 | `fast-relay token issue --scope client\|host\|admin [--endpoint <id>] [--subject <s>] [--ttl <secs>] [--signing-key-path <pem>] [--verify-key-path <pem>...]` | Mint an ES256 capability token from the shared signing key (or `<data-dir>/signing-key.pem`), optionally publishing historical verify keys. |
 | `fast-relay expose --endpoint <id> --target <host:port> (--director-url <http-url> \| --cell <ws-url>) --token <host-token> [--max-streams <n>] [--identity-key <path>] [--ca-cert <pem>]` | Run a `HostAgent`: Control connection + E2EE splice host; serves both `mux_v1` and `raw` clients. `--director-url` enables HA assignment via `POST /v1/assign` with automatic Cell migration; `--cell` uses a direct Cell WebSocket URL. Persists the host Noise identity (default `<data-dir>/host-identity.key`) and prints its 64-character hex public key on stdout. |
@@ -526,7 +587,10 @@ The integration suite runs real loopback TCP and WebSocket servers with no mocks
 21. `jwks_rotation_stale` (`jwks_rotation_stale.rs`): multi-key JWKS rotation with
     a real local JWKS server; unknown `kid` fails closed, 5xx within
     `max_stale` uses cached keys, beyond `max_stale` fails with
-    `JwksUnavailable`/`is_ready=false`, and recovery removes old kids.
+    `JwksUnavailable`/`is_ready=false`, and recovery removes old kids; a
+    silent Cell calling only `warm_up()` stays ready beyond `max_stale`, and
+    refresh failures emit bounded O(1) WARNs while incrementing
+    `fast_relay_jwks_refresh_failures`.
 22. `undrain_readyz` (`undrain_readyz.rs`): `/readyz` lifecycle for Director and
     Cell, drain persists and returns `503 cell_draining`, undrain restores
     readiness and real traffic idempotently.
@@ -534,8 +598,26 @@ The integration suite runs real loopback TCP and WebSocket servers with no mocks
     PostgreSQL 16 test with two stateless Directors sharing one key and DB,
     concurrent migrations (`pg_advisory_lock`), reaper mutex
     (`pg_try_advisory_xact_lock`), concurrent resolve/assign/heartbeat burst,
-    LB failover after killing Director-1 with in-flight traffic and continued
-    heartbeats, HostAgent migration after Cell loss, and revoke through the LB.
+    invalid pool-size rejection, single-hotspot concurrent `resolve_route` +
+    conditional `insert_lease` stress without lock timeout, LB failover after
+    killing Director-1 with in-flight traffic and continued heartbeats,
+    HostAgent migration after Cell loss, and revoke through the LB.
+24. `rate_limit_control_plane` (`rate_limit_control_plane.rs`): exhausted global
+    and per-IP buckets keep exempt control-plane/health/JWKS/UI paths available
+    while `/v1/resolve` returns `429`; spoofed `X-Forwarded-For` from an
+    untrusted peer is ignored; configured trusted-proxy XFF limits clients
+    independently.
+25. `drain_deadline` (`drain_deadline.rs`): persisted absolute deadline and
+    active-state enrichment (`CellView.active_lease_ids`,
+    `LeaseView.active_splices`, `DrainResponse` active/stale counts); undrain
+    after ~100 ms cancels a 1000 ms timer so new splices survive past the old
+    deadline; repeated drain fires only the latest deadline; configured default
+    deadline applies when omitted.
+26. `relay-core` unit tests: `/readyz` shared cache/singleflight for positive
+    and negative ping results, trusted-proxy parsing and exemptions, drain
+    deadline default/zero/clamp helpers, and PostgreSQL/HA startup rejecting a
+    missing signing key with a configuration error before opening the store or
+    creating `data_dir`.
 
 `crates/relay-cli/tests/cli_admin_smoke.rs` and `cli_expose_dial_smoke.rs`
 additionally execute the compiled `fast-relay` binary for `serve`,
@@ -623,18 +705,27 @@ Read this before exposing anything sensitive.
 - **Secrets**: the ES256 signing key is stored at `<data_dir>/signing-key.pem`
   (or an explicit shared `--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PEM`)
   with owner-only permissions on Unix and should be protected like a root
-  credential. The host Noise identity key is stored at
-  `<data_dir>/host-identity.key` (override with `--identity-key`) with the same
-  protection. `internal_secret` is required in separated roles to authenticate
-  Director <-> Cell calls; `admin_secret` is optional alternative to admin JWTs.
-  Never reuse production secrets in examples or commit them.
+  credential. PostgreSQL/HA deployments must provide an explicit shared signing
+  key; startup fails with a configuration error before opening the store (and
+  without creating `data_dir` for PG-only mode) rather than auto-generating a
+  per-node key. SQLite/combined keeps dev auto-generation. The host Noise
+  identity key is stored at `<data_dir>/host-identity.key` (override with
+  `--identity-key`) with the same protection. `internal_secret` is required in
+  separated roles to authenticate Director <-> Cell calls; `admin_secret` is
+  an optional alternative to admin JWTs. Never reuse production secrets in
+  examples or commit them.
 - **Revocation and drain semantics**: revocation updates durable lease state and
   pushes an in-memory cancellation to affected Cells synchronously; reachable
   Cells kick matching active splices immediately (close codes 4001/4002). If a
   Cell is unreachable, its in-flight splices cannot be kicked remotely, but any
   new splice on that Cell fails the Director lease check for revoked leases once
-  connectivity returns. Drain stops new splices immediately and closes remaining
-  splices after the optional deadline.
+  connectivity returns. Drain stops new splices immediately; remaining splices
+  are closed after the effective deadline (`deadline_ms`, or the configured
+  `--drain-default-deadline-ms`, default 30 s, capped at 24 h, `0` immediate).
+  The absolute deadline is persisted in the store and re-applied from
+  heartbeat acks; `undrain` cancels the pending Cell timer so later splices
+  survive, and a repeated drain replaces the old timer so only the latest
+  deadline fires.
 - **Leases** are short-lived capabilities, not strictly single-use tokens: a valid
   lease can be used for more than one splice on its bound Cell until expiry or
   revocation, subject to quota/capacity. Use `/v1/admin/revoke --lease <id>` or
@@ -649,25 +740,42 @@ Read this before exposing anything sensitive.
   by `governor` with configurable global and per-IP token buckets (defaults:
   global 10000/s burst 20000, per-IP 500/s burst 1000) and returns HTTP `429`
   JSON with `error: "rate_limited"`; rejected requests are counted in
-  `fast_relay_rate_limited_total{scope="ip|global"}`. HTTP bodies are capped at
-  1 MiB by default (`--max-request-body-bytes`, `413` on overflow), requests
-  time out after 30 s by default, Control WebSocket frames are limited to 64 KiB
-  and splice frames to 32768+16 bytes, and idle host Control connections are
-  closed after 75 s by default (`--control-idle-timeout-ms`) so lost hosts are
-  cleaned up automatically. There is no distributed rate limiter or per-token
-  rate limiting yet.
+  `fast_relay_rate_limited_total{scope="ip|global"}`. `/healthz`, `/readyz`,
+  `/metrics`, `/v1/cells/heartbeat`, `/v1/internal/*`, `/v1/jwks.json`, `/ui`,
+  `/ui/*`, and `/` are exempt so health probes and control-plane traffic are
+  never throttled. Per-IP buckets use the TCP peer address and ignore
+  `X-Forwarded-For` unless the peer matches `--trusted-proxy`/`trusted_proxies`;
+  with trusted proxies configured, XFF is walked right-to-left skipping trusted
+  hops, taking the first valid non-trusted IP, with malformed XFF falling back to
+  the peer. HTTP bodies are capped at 1 MiB by default
+  (`--max-request-body-bytes`, `413` on overflow), requests time out after 30 s
+  by default, Control WebSocket frames are limited to 64 KiB and splice frames
+  to 32768+16 bytes, and idle host Control connections are closed after 75 s by
+  default (`--control-idle-timeout-ms`) so lost hosts are cleaned up
+  automatically. There is no distributed rate limiter or per-token rate
+  limiting yet.
 - **Observability**: `/healthz`, `/metrics` and `/v1/jwks.json` are unauthenticated.
-  `/metrics` is rendered by `prometheus-client` with role labels (`role`) on
-  counters, `scope` labels on rate-limit rejections, and a
-  `fast_relay_resolve_duration_seconds` histogram; it contains counts/latencies
-  only, no payloads or tokens. Restrict network access accordingly.
+  `/readyz` reuses a short shared TTL cache with singleflight around
+  `store.ping()` (including negative results), so LB/hostile probe storms cannot
+  exhaust PostgreSQL connections; probe-failure and JWKS refresh-failure WARN
+  logs are throttled (`fast_relay_jwks_refresh_failures` counts every refresh
+  failure). Expected readiness/health `503` responses are logged at DEBUG by the
+  trace layer, while unexpected 5xx responses log ERROR. `/metrics` is rendered
+  by `prometheus-client` with role labels (`role`) on counters, `scope` labels
+  on rate-limit rejections, and a `fast_relay_resolve_duration_seconds`
+  histogram; it contains counts/latencies only, no payloads or tokens. Restrict
+  network access accordingly.
 - **Storage**: SQLite (single-node/dev) or PostgreSQL (authoritative HA store)
-  stores Cell records, heartbeat state, endpoints, sticky routes and monotonic
+  stores Cell records (including persisted `drain_deadline_ms` and
+  `active_lease_ids`), heartbeat state, endpoints, sticky routes and monotonic
   route epochs, lease metadata (ids, endpoint, Cell, subject, timestamps,
   revocation timestamps) and revocation reasons; it does not store payloads or
-  private application data. In multi-Director deployments, share
-  `--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PEM` securely across Directors and
-  rotate via `--verify-key-path`/`FAST_RELAY_VERIFY_KEYS_PEM`.
+  private application data. SQLite migration `0004` and PostgreSQL migration
+  `0002` add drain deadline and active lease state. In multi-Director
+  deployments, share `--signing-key-path`/`FAST_RELAY_SIGNING_KEY_PEM` securely
+  across Directors and rotate in two steps (new active key plus old verify key,
+  then remove old verify key after Cell refresh and token expiry) using
+  `--verify-key-path`/`FAST_RELAY_VERIFY_KEYS_PEM`.
 
 ## License
 

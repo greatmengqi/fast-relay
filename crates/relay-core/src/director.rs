@@ -18,7 +18,7 @@ use relay_proto::{
     RevokeRequest, RevokeResponse, RouteView, TOKEN_ISSUER, TokenScope, ids::random_id,
     now_unix_ms, validate_cell_id,
 };
-use relay_store::{CellHeartbeat, CellRecord, RelayStore, WalCheckpointMode};
+use relay_store::{CellHeartbeat, CellRecord, RelayStore, StoreError, WalCheckpointMode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -42,6 +42,29 @@ pub struct DirectorConfig {
     pub cell_timeout_ms: u64,
     /// Lease TTL in seconds.
     pub lease_ttl_secs: u64,
+    /// Default drain grace deadline in milliseconds when a request omits one.
+    pub drain_default_deadline_ms: u64,
+}
+
+/// Upper bound for any drain grace deadline (24 hours).
+pub(crate) const MAX_DRAIN_DEADLINE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Resolves an optional requested drain deadline against the configured default
+/// and clamps the result to [`MAX_DRAIN_DEADLINE_MS`].
+#[must_use]
+pub(crate) fn effective_drain_deadline_ms(requested: Option<u64>, default_ms: u64) -> u64 {
+    requested.unwrap_or(default_ms).min(MAX_DRAIN_DEADLINE_MS)
+}
+
+const READY_CACHE_TTL: Duration = Duration::from_millis(500);
+const READY_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(crate) struct ReadyState {
+    checked_at: Option<Instant>,
+    ready: bool,
+    last_error: Option<String>,
+    last_warn: Option<Instant>,
 }
 
 /// Shared Director state.
@@ -56,6 +79,7 @@ pub struct DirectorState {
     pub metrics: Arc<Metrics>,
     /// HTTP client used for internal pushes to Cells.
     pub http: reqwest::Client,
+    pub(crate) ready_cache: tokio::sync::Mutex<ReadyState>,
 }
 
 impl DirectorState {
@@ -63,6 +87,51 @@ impl DirectorState {
     #[must_use]
     pub fn healthy_after(&self, now_ms: u64) -> u64 {
         now_ms.saturating_sub(self.config.cell_timeout_ms)
+    }
+
+    /// Probes the state store for `/readyz` with a short shared TTL cache and
+    /// singleflight semantics so hostile or frequent probes cannot amplify load.
+    ///
+    /// # Errors
+    /// Returns the cached store error message when the store is unreachable.
+    pub async fn check_ready(&self) -> Result<(), String> {
+        let mut guard = self.ready_cache.lock().await;
+        let now = Instant::now();
+        if let Some(checked_at) = guard.checked_at
+            && now.duration_since(checked_at) < READY_CACHE_TTL
+        {
+            return if guard.ready {
+                Ok(())
+            } else {
+                Err(guard
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "state store is unavailable".to_owned()))
+            };
+        }
+        let result = self.store.ping().await.map_err(|err| err.to_string());
+        guard.checked_at = Some(now);
+        match result {
+            Ok(()) => {
+                guard.ready = true;
+                guard.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                guard.ready = false;
+                guard.last_error = Some(err.clone());
+                let should_warn = guard
+                    .last_warn
+                    .is_none_or(|last| now.duration_since(last) >= READY_WARN_INTERVAL);
+                if should_warn {
+                    guard.last_warn = Some(now);
+                    tracing::warn!(error = %err, "readiness probe failed");
+                } else {
+                    tracing::debug!(error = %err, "readiness probe failed (throttled)");
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Authenticates an internal Director ↔ Cell request.
@@ -235,15 +304,14 @@ pub async fn director_health(State(state): State<Arc<DirectorState>>) -> Json<He
 
 /// `GET /readyz` for Director/Combined roles: requires the shared store to answer.
 pub async fn director_ready(State(state): State<Arc<DirectorState>>) -> Response {
-    match state.store.ping().await {
+    match state.check_ready().await {
         Ok(()) => Json(HealthResponse {
             status: "ready".to_owned(),
             role: state.config.role_label.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .into_response(),
-        Err(err) => {
-            tracing::warn!(error = %err, "readiness probe failed");
+        Err(_) => {
             ApiError::service_unavailable("dependency_unavailable", "state store is unavailable")
                 .into_response()
         }
@@ -273,26 +341,32 @@ async fn cell_heartbeat(
         ));
     }
     let now = now_unix_ms();
+    let healthy_after = state.healthy_after(now);
     let record = state
         .store
-        .upsert_cell_heartbeat(&CellHeartbeat {
-            cell_id: heartbeat.cell_id,
-            advertise_url: heartbeat.advertise_url,
-            internal_url: heartbeat.internal_url,
-            capacity: heartbeat.capacity,
-            active_splices: heartbeat.active_splices,
-            endpoints: heartbeat.endpoints,
-            draining: heartbeat.draining,
-            cell_incarnation: heartbeat.cell_incarnation,
-            ready: heartbeat.ready,
-            now_unix_ms: now,
-        })
+        .upsert_cell_heartbeat_with_healthy_after(
+            &CellHeartbeat {
+                cell_id: heartbeat.cell_id,
+                advertise_url: heartbeat.advertise_url,
+                internal_url: heartbeat.internal_url,
+                capacity: heartbeat.capacity,
+                active_splices: heartbeat.active_splices,
+                endpoints: heartbeat.endpoints,
+                draining: heartbeat.draining,
+                cell_incarnation: heartbeat.cell_incarnation,
+                ready: heartbeat.ready,
+                active_lease_ids: heartbeat.active_lease_ids,
+                now_unix_ms: now,
+            },
+            healthy_after,
+        )
         .await?;
     state.metrics.record_heartbeat(&state.config.role_label);
     Ok(Json(HeartbeatResponse {
         ok: true,
         draining: record.draining,
         server_time_unix_ms: now,
+        drain_deadline_ms: record.drain_deadline_ms,
     }))
 }
 
@@ -310,34 +384,54 @@ async fn resolve(
 
     let now = now_unix_ms();
     let healthy_after = state.healthy_after(now);
-    let Some(resolution) = state
-        .store
-        .resolve_route(&request.endpoint_id, now, healthy_after)
-        .await?
-    else {
-        return Err(ApiError::not_found(
-            "endpoint_offline",
-            format!(
-                "no healthy, non-draining cell currently hosts endpoint {}",
-                request.endpoint_id
-            ),
-        ));
-    };
-
     let lease_id = random_id("lease");
     let now_secs = now / 1000;
     let exp_secs = now_secs.saturating_add(state.config.lease_ttl_secs);
     let expires_at_unix_ms = exp_secs.saturating_mul(1000);
-    let lease = LeaseGrant {
-        lease_id: lease_id.clone(),
-        endpoint_id: request.endpoint_id.clone(),
-        cell_id: resolution.cell.cell_id.clone(),
-        subject: claims.sub.clone(),
-        epoch: resolution.route.epoch,
-        issued_at_unix_ms: now,
-        expires_at_unix_ms,
+    let resolution = {
+        let mut retried = false;
+        loop {
+            let Some(resolution) = state
+                .store
+                .resolve_route(&request.endpoint_id, now, healthy_after)
+                .await?
+            else {
+                return Err(ApiError::not_found(
+                    "endpoint_offline",
+                    format!(
+                        "no healthy, non-draining cell currently hosts endpoint {}",
+                        request.endpoint_id
+                    ),
+                ));
+            };
+            let lease = LeaseGrant {
+                lease_id: lease_id.clone(),
+                endpoint_id: request.endpoint_id.clone(),
+                cell_id: resolution.cell.cell_id.clone(),
+                subject: claims.sub.clone(),
+                epoch: resolution.route.epoch,
+                issued_at_unix_ms: now,
+                expires_at_unix_ms,
+            };
+            match state.store.insert_lease(&lease).await {
+                Ok(()) => break resolution,
+                Err(StoreError::StaleRoute) if !retried => {
+                    retried = true;
+                }
+                Err(StoreError::StaleRoute) => {
+                    state
+                        .metrics
+                        .record_epoch_fencing_rejection(&state.config.role_label);
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "epoch_stale",
+                        "route epoch changed while issuing lease",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     };
-    state.store.insert_lease(&lease).await?;
 
     let lease_claims = CapabilityClaims {
         iss: TOKEN_ISSUER.to_owned(),
@@ -389,33 +483,54 @@ async fn assign(
 
     let now = now_unix_ms();
     let healthy_after = state.healthy_after(now);
-    let Some(resolution) = state
-        .store
-        .assign_route(&request.endpoint_id, now, healthy_after)
-        .await?
-    else {
-        return Err(ApiError::service_unavailable(
-            "no_available_cell",
-            format!(
-                "no healthy, non-draining cell has capacity for endpoint {}",
-                request.endpoint_id
-            ),
-        ));
-    };
     let lease_id = random_id("lease");
     let now_secs = now / 1000;
     let exp_secs = now_secs.saturating_add(HOST_ASSIGN_TOKEN_TTL_SECS);
     let expires_at_unix_ms = exp_secs.saturating_mul(1000);
-    let lease = LeaseGrant {
-        lease_id: lease_id.clone(),
-        endpoint_id: request.endpoint_id.clone(),
-        cell_id: resolution.cell.cell_id.clone(),
-        subject: claims.sub.clone(),
-        epoch: resolution.route.epoch,
-        issued_at_unix_ms: now,
-        expires_at_unix_ms,
+    let resolution = {
+        let mut retried = false;
+        loop {
+            let Some(resolution) = state
+                .store
+                .assign_route(&request.endpoint_id, now, healthy_after)
+                .await?
+            else {
+                return Err(ApiError::service_unavailable(
+                    "no_available_cell",
+                    format!(
+                        "no healthy, non-draining cell has capacity for endpoint {}",
+                        request.endpoint_id
+                    ),
+                ));
+            };
+            let lease = LeaseGrant {
+                lease_id: lease_id.clone(),
+                endpoint_id: request.endpoint_id.clone(),
+                cell_id: resolution.cell.cell_id.clone(),
+                subject: claims.sub.clone(),
+                epoch: resolution.route.epoch,
+                issued_at_unix_ms: now,
+                expires_at_unix_ms,
+            };
+            match state.store.insert_lease(&lease).await {
+                Ok(()) => break resolution,
+                Err(StoreError::StaleRoute) if !retried => {
+                    retried = true;
+                }
+                Err(StoreError::StaleRoute) => {
+                    state
+                        .metrics
+                        .record_epoch_fencing_rejection(&state.config.role_label);
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "epoch_stale",
+                        "route epoch changed while issuing lease",
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     };
-    state.store.insert_lease(&lease).await?;
     let host_claims = CapabilityClaims {
         iss: TOKEN_ISSUER.to_owned(),
         sub: claims.sub,
@@ -459,19 +574,30 @@ async fn admin_status(
     let routes = state.store.list_routes().await?;
     let active_leases = state.store.count_active_leases(now).await?;
     let revocations_total = state.store.count_revocations().await?;
+    let cell_active_leases: BTreeMap<String, Vec<String>> = cells
+        .iter()
+        .map(|cell| (cell.cell_id.clone(), cell.active_lease_ids.clone()))
+        .collect();
     let lease_views = state
         .store
         .list_active_leases(now)
         .await?
         .into_iter()
-        .map(|lease| LeaseView {
-            lease_id: lease.lease_id,
-            endpoint_id: lease.endpoint_id,
-            cell_id: lease.cell_id,
-            subject: lease.subject,
-            epoch: lease.epoch,
-            issued_at_unix_ms: lease.issued_at_unix_ms,
-            expires_at_unix_ms: lease.expires_at_unix_ms,
+        .map(|lease| {
+            let active_splices = cell_active_leases.get(&lease.cell_id).map(|ids| {
+                let count = ids.iter().filter(|id| *id == &lease.lease_id).count();
+                u32::try_from(count).unwrap_or(u32::MAX)
+            });
+            LeaseView {
+                lease_id: lease.lease_id,
+                endpoint_id: lease.endpoint_id,
+                cell_id: lease.cell_id,
+                subject: lease.subject,
+                epoch: lease.epoch,
+                issued_at_unix_ms: lease.issued_at_unix_ms,
+                expires_at_unix_ms: lease.expires_at_unix_ms,
+                active_splices,
+            }
         })
         .collect();
 
@@ -490,6 +616,8 @@ async fn admin_status(
             endpoints: cell.endpoints,
             cell_incarnation: cell.cell_incarnation,
             ready: cell.ready,
+            drain_deadline_ms: cell.drain_deadline_ms,
+            active_lease_ids: cell.active_lease_ids,
         })
         .collect();
     let route_views = routes
@@ -631,6 +759,26 @@ async fn admin_cell_metrics(
         .into_response())
 }
 
+async fn cell_drain_counts(
+    state: &DirectorState,
+    cell: &CellRecord,
+    now: u64,
+) -> Result<(u64, u64), ApiError> {
+    let active = state.store.list_active_leases(now).await?;
+    let mut active_leases = 0_u64;
+    let mut stale_leases = 0_u64;
+    for lease in active {
+        if lease.cell_id != cell.cell_id {
+            continue;
+        }
+        active_leases = active_leases.saturating_add(1);
+        if !cell.active_lease_ids.iter().any(|id| id == &lease.lease_id) {
+            stale_leases = stale_leases.saturating_add(1);
+        }
+    }
+    Ok((active_leases, stale_leases))
+}
+
 async fn admin_drain(
     State(state): State<Arc<DirectorState>>,
     Path(cell_id): Path<String>,
@@ -647,14 +795,22 @@ async fn admin_drain(
             format!("cell {cell_id} is unknown"),
         ));
     }
-    let Some(cell) = state.store.set_cell_draining(&cell_id, true, now).await? else {
+    let effective =
+        effective_drain_deadline_ms(request.deadline_ms, state.config.drain_default_deadline_ms);
+    let deadline_at = now.saturating_add(effective);
+    let Some(cell) = state
+        .store
+        .set_cell_drain_state(&cell_id, true, Some(deadline_at), now)
+        .await?
+    else {
         return Err(ApiError::not_found(
             "cell_not_found",
             format!("cell {cell_id} is unknown"),
         ));
     };
+    let (active_leases, stale_leases) = cell_drain_counts(&state, &cell, now).await?;
     let push = CellDrainRequest {
-        deadline_ms: request.deadline_ms,
+        deadline_ms: Some(effective),
     };
     let notified_cell = match state.push_cell_drain(&cell, &push).await {
         Ok(()) => true,
@@ -668,6 +824,9 @@ async fn admin_drain(
         cell_id,
         draining: true,
         notified_cell,
+        active_splices: cell.active_splices,
+        active_leases,
+        stale_leases,
     }))
 }
 
@@ -685,12 +844,17 @@ async fn admin_undrain(
             format!("cell {cell_id} is unknown"),
         ));
     }
-    let Some(cell) = state.store.set_cell_draining(&cell_id, false, now).await? else {
+    let Some(cell) = state
+        .store
+        .set_cell_drain_state(&cell_id, false, None, now)
+        .await?
+    else {
         return Err(ApiError::not_found(
             "cell_not_found",
             format!("cell {cell_id} is unknown"),
         ));
     };
+    let (active_leases, stale_leases) = cell_drain_counts(&state, &cell, now).await?;
     let notified_cell = match state.push_cell_undrain(&cell).await {
         Ok(()) => true,
         Err(err) => {
@@ -702,6 +866,9 @@ async fn admin_undrain(
         cell_id,
         draining: false,
         notified_cell,
+        active_splices: cell.active_splices,
+        active_leases,
+        stale_leases,
     }))
 }
 
@@ -805,3 +972,7 @@ pub async fn director_reaper_loop(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "test/director.rs"]
+mod tests;

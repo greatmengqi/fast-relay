@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::CoreError;
+use crate::metrics::Metrics;
 
 /// Header carrying the shared Director ↔ Cell internal secret.
 pub const INTERNAL_SECRET_HEADER: &str = "x-fast-relay-internal";
@@ -566,6 +567,17 @@ struct CachedJwks {
     first_kid: Option<String>,
     last_success: Option<Instant>,
     retry_after_until: Option<Instant>,
+    unknown_kid_refresh_at: Option<Instant>,
+}
+
+fn select_cached_key(cache: &CachedJwks, kid: Option<&str>) -> Option<Arc<DecodingKey>> {
+    match kid {
+        Some(kid) => cache.keys.get(kid).cloned(),
+        None => cache
+            .first_kid
+            .as_ref()
+            .and_then(|first| cache.keys.get(first).cloned()),
+    }
 }
 
 /// Fetches and caches the Director's public JWK set for offline token verification.
@@ -580,6 +592,9 @@ pub struct JwksVerifier {
     max_stale: Duration,
     fetch_retry_after: Duration,
     cache: AsyncMutex<CachedJwks>,
+    fetch_lock: AsyncMutex<()>,
+    last_warn: std::sync::Mutex<Option<Instant>>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl JwksVerifier {
@@ -594,7 +609,17 @@ impl JwksVerifier {
             max_stale: DEFAULT_JWKS_MAX_STALE,
             fetch_retry_after: DEFAULT_JWKS_FETCH_RETRY_AFTER,
             cache: AsyncMutex::new(CachedJwks::default()),
+            fetch_lock: AsyncMutex::new(()),
+            last_warn: std::sync::Mutex::new(None),
+            metrics: None,
         }
+    }
+
+    /// Attaches a metrics registry for refresh failure counters.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Sets how long cached keys remain usable while refreshes fail.
@@ -618,27 +643,47 @@ impl JwksVerifier {
         self
     }
 
-    /// Fetches the JWKS once if the cache is empty and no failure cooldown is active.
+    fn refresh_due_threshold(&self) -> Duration {
+        self.refresh_interval.min(self.max_stale / 2)
+    }
+
+    fn refresh_due(&self, now: Instant, last_success: Option<Instant>) -> bool {
+        last_success
+            .is_none_or(|instant| now.duration_since(instant) >= self.refresh_due_threshold())
+    }
+
+    /// Refreshes JWKS when the cache is empty or a periodic/rotation refresh is due.
     pub async fn warm_up(&self) {
         let now = Instant::now();
-        let (cached, in_cooldown) = {
-            let guard = self.cache.lock().await;
-            (
-                !guard.keys.is_empty(),
-                guard.retry_after_until.is_some_and(|until| until > now),
-            )
-        };
-        if cached || in_cooldown {
+        if !self.should_refresh(now).await {
             return;
         }
+        let _fetch_guard = self.fetch_lock.lock().await;
+        let now = Instant::now();
+        if !self.should_refresh(now).await {
+            return;
+        }
+        self.refresh_locked(now).await;
+    }
+
+    async fn should_refresh(&self, now: Instant) -> bool {
+        let guard = self.cache.lock().await;
+        if guard.retry_after_until.is_some_and(|until| until > now) {
+            return false;
+        }
+        guard.keys.is_empty() || self.refresh_due(now, guard.last_success)
+    }
+
+    async fn refresh_locked(&self, now: Instant) {
         match self.fetch_keyset().await {
             Ok(cache) => {
                 self.store_success(cache, now).await;
             }
             Err(err) => {
-                tracing::warn!(error = %err, "jwks warm-up failed");
                 let mut guard = self.cache.lock().await;
                 guard.retry_after_until = Some(now + self.fetch_retry_after);
+                drop(guard);
+                self.report_failure(now, &err, false);
             }
         }
     }
@@ -666,82 +711,137 @@ impl JwksVerifier {
         decode_and_validate(token, &key)
     }
 
+    async fn early_decision(
+        &self,
+        kid: Option<&str>,
+        now: Instant,
+    ) -> Option<Result<Arc<DecodingKey>, AuthError>> {
+        let guard = self.cache.lock().await;
+        let key = select_cached_key(&guard, kid);
+        if guard.retry_after_until.is_some_and(|until| until > now) {
+            return Some(self.stale_or_unavailable(
+                key,
+                guard.last_success,
+                now,
+                "jwks refresh cooldown active".to_owned(),
+            ));
+        }
+        if let Some(key) = key {
+            if !self.refresh_due(now, guard.last_success) {
+                return Some(Ok(key));
+            }
+            return None;
+        }
+        if !guard.keys.is_empty()
+            && guard
+                .unknown_kid_refresh_at
+                .is_some_and(|at| now.duration_since(at) < self.fetch_retry_after)
+        {
+            let target = kid.unwrap_or("<default>");
+            return Some(Err(AuthError::InvalidToken(format!(
+                "unknown kid {target}"
+            ))));
+        }
+        None
+    }
+
     async fn resolve_key(&self, kid: Option<&str>) -> Result<Arc<DecodingKey>, AuthError> {
         let now = Instant::now();
-        let (cached_key, last_success, retry_after_until) = {
-            let guard = self.cache.lock().await;
-            let key = match kid {
-                Some(kid) => guard.keys.get(kid).cloned(),
-                None => guard
-                    .first_kid
-                    .as_ref()
-                    .and_then(|first| guard.keys.get(first).cloned()),
-            };
-            (key, guard.last_success, guard.retry_after_until)
-        };
-        let refresh_due =
-            last_success.is_none_or(|instant| now.duration_since(instant) >= self.refresh_interval);
-        if let Some(key) = cached_key.as_ref()
-            && !refresh_due
-        {
-            return Ok(Arc::clone(key));
+        if let Some(result) = self.early_decision(kid, now).await {
+            return result;
         }
-        let in_cooldown = retry_after_until.is_some_and(|until| until > now);
-        if !in_cooldown {
-            match self.fetch_keyset().await {
-                Ok(cache) => {
-                    let (selected, first_kid) = self.store_success(cache, now).await;
-                    return match kid {
-                        Some(target) => selected.get(target).cloned().ok_or_else(|| {
-                            AuthError::InvalidToken(format!("unknown kid {target}"))
-                        }),
-                        None => first_kid
-                            .as_deref()
-                            .and_then(|first| selected.get(first).cloned())
-                            .ok_or_else(|| AuthError::InvalidToken("empty JWK set".into())),
-                    };
-                }
-                Err(err) => {
-                    let mut guard = self.cache.lock().await;
-                    guard.retry_after_until = Some(now + self.fetch_retry_after);
-                    return Self::stale_or_unavailable(
-                        cached_key,
-                        last_success,
-                        now,
-                        self.max_stale,
-                        err,
-                    );
+        let _fetch_guard = self.fetch_lock.lock().await;
+        let now = Instant::now();
+        if let Some(result) = self.early_decision(kid, now).await {
+            return result;
+        }
+        let (cached_key, last_success, unknown_kid) = {
+            let mut guard = self.cache.lock().await;
+            let cached_key = select_cached_key(&guard, kid);
+            let unknown_kid = cached_key.is_none() && !guard.keys.is_empty();
+            if unknown_kid {
+                guard.unknown_kid_refresh_at = Some(now);
+            }
+            (cached_key, guard.last_success, unknown_kid)
+        };
+        let _ = unknown_kid;
+        match self.fetch_keyset().await {
+            Ok(cache) => {
+                let (selected, first_kid) = self.store_success(cache, now).await;
+                match kid {
+                    Some(target) => selected
+                        .get(target)
+                        .cloned()
+                        .ok_or_else(|| AuthError::InvalidToken(format!("unknown kid {target}"))),
+                    None => first_kid
+                        .as_deref()
+                        .and_then(|first| selected.get(first).cloned())
+                        .ok_or_else(|| AuthError::InvalidToken("empty JWK set".into())),
                 }
             }
+            Err(err) => {
+                let mut guard = self.cache.lock().await;
+                guard.retry_after_until = Some(now + self.fetch_retry_after);
+                drop(guard);
+                self.stale_or_unavailable(cached_key, last_success, now, err)
+            }
         }
-        Self::stale_or_unavailable(
-            cached_key,
-            last_success,
-            now,
-            self.max_stale,
-            "jwks refresh cooldown active".to_owned(),
-        )
     }
 
     fn stale_or_unavailable(
+        &self,
         cached_key: Option<Arc<DecodingKey>>,
         last_success: Option<Instant>,
         now: Instant,
-        max_stale: Duration,
         error: String,
     ) -> Result<Arc<DecodingKey>, AuthError> {
         if let Some(key) = cached_key {
             let within_window =
-                last_success.is_some_and(|instant| now.duration_since(instant) <= max_stale);
+                last_success.is_some_and(|instant| now.duration_since(instant) <= self.max_stale);
             if within_window {
-                tracing::warn!(error = %error, "using stale cached JWKS after fetch failure");
+                self.report_failure(now, &error, true);
                 return Ok(key);
             }
+            self.report_failure(now, &error, false);
             return Err(AuthError::JwksUnavailable(format!(
                 "cached JWKS exceeded max stale window: {error}"
             )));
         }
+        self.report_failure(now, &error, false);
         Err(AuthError::JwksUnavailable(error))
+    }
+
+    fn report_failure(&self, now: Instant, error: &str, stale: bool) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_jwks_refresh_failure();
+        }
+        let should_warn = {
+            let mut guard = match self.last_warn.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match *guard {
+                Some(last) if now.duration_since(last) < self.fetch_retry_after => false,
+                _ => {
+                    *guard = Some(now);
+                    true
+                }
+            }
+        };
+        match (should_warn, stale) {
+            (true, true) => {
+                tracing::warn!(error = %error, "using stale cached JWKS after fetch failure");
+            }
+            (true, false) => {
+                tracing::warn!(error = %error, "jwks refresh failed");
+            }
+            (false, true) => {
+                tracing::debug!(error = %error, "using stale cached JWKS after fetch failure");
+            }
+            (false, false) => {
+                tracing::debug!(error = %error, "jwks refresh failed");
+            }
+        }
     }
 
     async fn store_success(
@@ -752,9 +852,11 @@ impl JwksVerifier {
         let selected = cache.keys.clone();
         let first_kid = cache.first_kid.clone();
         let mut guard = self.cache.lock().await;
+        let previous_unknown_refresh = guard.unknown_kid_refresh_at;
         *guard = cache;
         guard.last_success = Some(now);
         guard.retry_after_until = None;
+        guard.unknown_kid_refresh_at = previous_unknown_refresh;
         (selected, first_kid)
     }
 
