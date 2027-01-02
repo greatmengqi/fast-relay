@@ -1,7 +1,7 @@
 import type { CellView, LeaseView, RouteView } from "../generated";
 import { formatBytesRate, formatClock, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type I18nContextValue, type MessageKey } from "../i18n";
-import { leaseLinkInfo } from "../linkState";
+import { leaseKindLabelKey, leaseLinkInfo } from "../linkState";
 import type { CellMetricView, Selection, TablePanel } from "../types";
 import { DockTools } from "./BottomDock";
 
@@ -260,7 +260,12 @@ export function DetailTables({
                   onClick={() => onSelect({ kind: "lease", id: lease.lease_id })}
                 >
                   <div className="row-stack">
-                    <span className="row-title mono">{tailId(lease.lease_id, 12)}</span>
+                    <span className="lease-title-line">
+                      <span className="row-title mono">{tailId(lease.lease_id, 12)}</span>
+                      <span className={`lease-kind-badge ${lease.kind}`}>
+                        {t(leaseKindLabelKey(lease.kind))}
+                      </span>
+                    </span>
                     <span className="row-sub">
                       {lease.endpoint_id} → {lease.cell_id}
                     </span>

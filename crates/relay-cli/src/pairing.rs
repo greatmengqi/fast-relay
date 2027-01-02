@@ -83,6 +83,7 @@ pub(crate) async fn create_invite(
         endpoint_id: args.endpoint.clone(),
         pinned_host_pubkey: args.host_pubkey.clone(),
         label: args.label.clone(),
+        ttl_secs: None,
     };
     request.validate()?;
     let answer: PairInviteCreatedResponse = Director::new(client)?

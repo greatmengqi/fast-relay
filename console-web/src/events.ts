@@ -30,6 +30,8 @@ export type EventCode =
   | "API_DRAIN"
   | "API_UNDRAIN"
   | "API_REVOKE"
+  | "API_REVOKE_DEVICE"
+  | "API_PAIR_INVITE"
   | "API_ERROR";
 
 export interface LiveEvent {

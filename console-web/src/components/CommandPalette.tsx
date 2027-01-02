@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Command } from "cmdk";
-import { Activity, Boxes, CornerDownLeft, Gauge, KeyRound, Search, Zap } from "lucide-react";
+import { Activity, Boxes, CornerDownLeft, Gauge, KeyRound, Search, ShieldCheck, Zap } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { LanguageToggle } from "./LanguageToggle";
 import { cn } from "../lib/utils";
@@ -8,7 +8,7 @@ import { useI18n, type MessageKey } from "../i18n";
 
 export interface PaletteEntry {
   id: string;
-  kind: "cell" | "endpoint" | "lease" | "action";
+  kind: "cell" | "endpoint" | "lease" | "device" | "action";
   label: string;
   meta: string;
   keywords?: string;
@@ -26,6 +26,7 @@ const GROUPS: Array<{ kind: PaletteEntry["kind"]; headingKey: MessageKey }> = [
   { kind: "cell", headingKey: "palette.groupCells" },
   { kind: "endpoint", headingKey: "palette.groupEndpoints" },
   { kind: "lease", headingKey: "palette.groupLeases" },
+  { kind: "device", headingKey: "palette.groupDevices" },
 ];
 
 function KindIcon({ kind }: { kind: PaletteEntry["kind"] }) {
@@ -37,6 +38,9 @@ function KindIcon({ kind }: { kind: PaletteEntry["kind"] }) {
   }
   if (kind === "lease") {
     return <KeyRound className="h-3.5 w-3.5" />;
+  }
+  if (kind === "device") {
+    return <ShieldCheck className="h-3.5 w-3.5" />;
   }
   return <Zap className="h-3.5 w-3.5" />;
 }
@@ -69,6 +73,9 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
     }
     if (kind === "endpoint") {
       return t("common.endpoint");
+    }
+    if (kind === "device") {
+      return t("common.device");
     }
     return t("common.lease");
   };
@@ -140,6 +147,7 @@ export function CommandPalette({ open, entries, onClose }: CommandPaletteProps) 
                         "flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#22364f] bg-[#0a1320] text-[#7dd3fc] group-data-[selected=true]:border-[#38bdf8]/50 group-data-[selected=true]:text-[#bae6fd]",
                         entry.kind === "cell" && "text-emerald-300",
                         entry.kind === "lease" && "text-rose-300",
+                        entry.kind === "device" && "text-indigo-300",
                         entry.kind === "action" && "text-amber-300",
                       )}
                     >

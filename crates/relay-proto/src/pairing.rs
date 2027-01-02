@@ -193,10 +193,19 @@ pub struct AdminCreatePairInviteRequest {
     /// Optional operator-supplied label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Optional invite lifetime in seconds. Absent: the Director's configured default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub ttl_secs: Option<u64>,
 }
 
+/// Bounds of an operator-supplied pairing invite lifetime.
+pub const MIN_PAIR_INVITE_TTL_SECS: u64 = 1;
+/// Upper bound of an operator-supplied pairing invite lifetime (24 hours).
+pub const MAX_PAIR_INVITE_TTL_SECS: u64 = 86_400;
+
 impl AdminCreatePairInviteRequest {
-    /// Validates identifiers, role-specific pin rules and the label.
+    /// Validates identifiers, role-specific pin rules, the label and the TTL.
     ///
     /// # Errors
     /// Returns a [`ProtoError`] describing the first invalid field.
@@ -204,6 +213,13 @@ impl AdminCreatePairInviteRequest {
         validate_endpoint_id(&self.endpoint_id)?;
         validate_optional_pubkey(&self.pinned_host_pubkey)?;
         validate_label(&self.label)?;
+        if let Some(ttl_secs) = self.ttl_secs
+            && !(MIN_PAIR_INVITE_TTL_SECS..=MAX_PAIR_INVITE_TTL_SECS).contains(&ttl_secs)
+        {
+            return Err(ProtoError::InvalidRequest(format!(
+                "ttl_secs must be between {MIN_PAIR_INVITE_TTL_SECS} and {MAX_PAIR_INVITE_TTL_SECS}"
+            )));
+        }
         if self.role == DeviceRole::Host && self.pinned_host_pubkey.is_some() {
             return Err(ProtoError::InvalidRequest(
                 "a host invite pins the key supplied at redemption".into(),

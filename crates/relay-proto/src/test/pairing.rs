@@ -94,6 +94,7 @@ fn admin_invite_validation_enforces_host_pin_rules() {
         endpoint_id: "ep-1".into(),
         pinned_host_pubkey: Some(pubkey()),
         label: Some("laptop".into()),
+        ttl_secs: None,
     };
     client.validate().unwrap();
     let host_with_pin = AdminCreatePairInviteRequest {
@@ -104,9 +105,25 @@ fn admin_invite_validation_enforces_host_pin_rules() {
     assert!(host_with_pin.validate().is_err());
     let bad_label = AdminCreatePairInviteRequest {
         label: Some("bad\nlabel".into()),
+        ttl_secs: None,
         ..client
     };
     assert!(bad_label.validate().is_err());
+    let with_ttl = AdminCreatePairInviteRequest {
+        role: DeviceRole::Host,
+        endpoint_id: "ep-1".into(),
+        pinned_host_pubkey: None,
+        label: None,
+        ttl_secs: Some(60),
+    };
+    with_ttl.validate().unwrap();
+    for ttl_secs in [0, 86_401] {
+        let bad_ttl = AdminCreatePairInviteRequest {
+            ttl_secs: Some(ttl_secs),
+            ..with_ttl.clone()
+        };
+        assert!(bad_ttl.validate().is_err());
+    }
     assert!(
         HostCreatePairInviteRequest {
             endpoint_id: "ep-1".into(),

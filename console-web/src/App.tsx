@@ -21,16 +21,27 @@ import {
   TerminalSquare,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { AdminStatusResponse, DrainRequest, DrainResponse, RevokeResponse } from "./generated";
+import type {
+  AdminCreatePairInviteRequest,
+  AdminStatusResponse,
+  DeviceRevokeResponse,
+  DeviceView,
+  DrainRequest,
+  DrainResponse,
+  RevokeResponse,
+} from "./generated";
 import type { ApiCall, AuthCredential, AuthKind } from "./api";
 import { ApiError, DirectorClient } from "./api";
 import { BottomDock, type DockTabSpec } from "./components/BottomDock";
 import { CommandPalette, type PaletteEntry } from "./components/CommandPalette";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DetailTables } from "./components/DetailTables";
+import { DevicesPanel } from "./components/DevicesPanel";
 import { Inspector } from "./components/Inspector";
 import { InspectorDock } from "./components/InspectorDock";
 import { LanguageToggle } from "./components/LanguageToggle";
+import { PairInviteDialog } from "./components/PairInviteDialog";
+import { RevokeDeviceDialog } from "./components/RevokeDeviceDialog";
 import { Topology } from "./components/Topology";
 import { Workbench } from "./components/Workbench";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
@@ -63,6 +74,7 @@ import {
 import { DEFAULT_DRAIN_GRACE_MS, formatGraceSeconds } from "./drainForm";
 import { formatBytesRate, formatClock, formatCompact, formatCount } from "./format";
 import { cellLeaseSummary } from "./linkState";
+import { isDeviceRevoked, knownEndpoints } from "./pairing";
 import { matchesFilter } from "./fuzzy";
 import {
   appendMetricSample,
@@ -73,7 +85,7 @@ import {
   type MetricSample,
   type PrometheusRow,
 } from "./metrics";
-import type { CellMetricView, Selection, TablePanel } from "./types";
+import type { CellMetricView, LowerTab, Selection, TablePanel } from "./types";
 
 const API_LOG_LIMIT = 120;
 const EVENT_LIMIT = 240;
@@ -145,6 +157,8 @@ export default function App() {
   const [lastSync, setLastSync] = useState<number | null>(null);
   const [pollSeconds, setPollSeconds] = useState<number>(2);
   const [selected, setSelected] = useState<Selection | null>(null);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<DeviceView | null>(null);
 
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [apiCalls, setApiCalls] = useState<ApiCall[]>([]);
@@ -213,6 +227,32 @@ export default function App() {
     },
   });
 
+  const devicesQuery = useQuery({
+    queryKey: ["director", baseUrl, "devices"],
+    enabled: client !== null,
+    retry: false,
+    refetchInterval: pollInterval,
+    queryFn: async () => {
+      if (!client) {
+        throw new Error(t("error.clientNotConnected"));
+      }
+      return client.listDevices();
+    },
+  });
+
+  const invitesQuery = useQuery({
+    queryKey: ["director", baseUrl, "pairInvites"],
+    enabled: client !== null,
+    retry: false,
+    refetchInterval: pollInterval,
+    queryFn: async () => {
+      if (!client) {
+        throw new Error(t("error.clientNotConnected"));
+      }
+      return client.listPairInvites();
+    },
+  });
+
   const healthQuery = useQuery({
     queryKey: ["director", baseUrl, "health"],
     enabled: client !== null,
@@ -227,6 +267,14 @@ export default function App() {
   });
 
   const statusData = statusQuery.data;
+  const devices = useMemo(
+    () => devicesQuery.data?.devices ?? [],
+    [devicesQuery.data],
+  );
+  const pairInvites = useMemo(
+    () => invitesQuery.data?.invites ?? [],
+    [invitesQuery.data],
+  );
   const cellIdKey = useMemo(
     () =>
       (statusData?.cells ?? [])
@@ -376,6 +424,8 @@ export default function App() {
     setFilters({ cells: "", routes: "", leases: "" });
     setPollSeconds(2);
     setPaletteOpen(false);
+    setInviteOpen(false);
+    setRevokeTarget(null);
     setHealth(null);
   }, []);
 
@@ -608,6 +658,100 @@ export default function App() {
     },
   });
 
+  const revokeDeviceMutation = useMutation({
+    mutationFn: async (deviceId: string): Promise<DeviceRevokeResponse> => {
+      if (!client) {
+        throw new Error(t("error.clientNotConnected"));
+      }
+      return client.revokeDevice(deviceId);
+    },
+    onSuccess: (response, deviceId) => {
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: response.revoked ? "danger" : "info",
+        code: "API_REVOKE_DEVICE",
+        target: deviceId,
+        detailKey: "event.detail.actionRevokeDevice",
+        detailParams: {
+          id: deviceId,
+          revoked: String(response.revoked),
+        },
+      });
+      if (response.revoked) {
+        toast.success(t("toast.revokeDeviceSuccess", { device: deviceId }));
+      } else {
+        toast.info(t("toast.revokeDeviceAlready", { device: deviceId }));
+      }
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+    },
+    onError: (error, deviceId) => {
+      const message = errorText(error, locale);
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "danger",
+        code: "API_ERROR",
+        target: deviceId,
+        detailKey: "event.detail.actionRevokeDeviceFailed",
+        detailParams: { id: deviceId, message },
+      });
+      toast.error(t("toast.revokeDeviceFailed", { device: deviceId, message }));
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+    },
+  });
+
+  const createInviteMutation = useMutation({
+    mutationFn: async (
+      request: AdminCreatePairInviteRequest,
+    ) => {
+      if (!client) {
+        throw new Error(t("error.clientNotConnected"));
+      }
+      return client.createPairInvite(request);
+    },
+    onSuccess: (response) => {
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "ok",
+        code: "API_PAIR_INVITE",
+        target: response.invite_id,
+        detailKey: "event.detail.actionPairInvite",
+        detailParams: {
+          role: response.role,
+          endpoint: response.endpoint_id,
+          invite: response.invite_id,
+          expires: formatClock(response.expires_at_unix_ms),
+        },
+      });
+      toast.success(
+        t("toast.inviteCreated", {
+          role:
+            response.role === "host"
+              ? t("pairing.roleHost")
+              : t("pairing.roleClient"),
+          endpoint: response.endpoint_id,
+          clock: formatClock(response.expires_at_unix_ms),
+        }),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+    },
+    onError: (error, request) => {
+      const message = errorText(error, locale);
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "danger",
+        code: "API_ERROR",
+        target: request.endpoint_id,
+        detailKey: "event.detail.actionPairInviteFailed",
+        detailParams: { message },
+      });
+      toast.error(t("toast.inviteCreateFailed", { message }));
+    },
+  });
+
   const handleDrain = useCallback(
     async (cellId: string, request: DrainRequest): Promise<DrainResponse> =>
       drainMutation.mutateAsync({ cellId, request }),
@@ -627,6 +771,18 @@ export default function App() {
       reason: string;
     }): Promise<RevokeResponse> => revokeMutation.mutateAsync(target),
     [revokeMutation],
+  );
+
+  const handleRevokeDevice = useCallback(
+    async (deviceId: string): Promise<DeviceRevokeResponse> =>
+      revokeDeviceMutation.mutateAsync(deviceId),
+    [revokeDeviceMutation],
+  );
+
+  const handleCreateInvite = useCallback(
+    async (request: AdminCreatePairInviteRequest) =>
+      createInviteMutation.mutateAsync(request),
+    [createInviteMutation],
   );
 
   const quickDrain = useCallback(
@@ -680,6 +836,20 @@ export default function App() {
 
   const status = statusData ?? null;
   const fetchError = statusQuery.error ?? metricsQuery.error ?? healthQuery.error;
+  const devicesError = devicesQuery.error
+    ? errorText(devicesQuery.error, locale)
+    : null;
+  const invitesError = invitesQuery.error
+    ? errorText(invitesQuery.error, locale)
+    : null;
+  const inviteEndpoints = useMemo(
+    () => knownEndpoints(status?.routes ?? [], status?.cells ?? [], devices),
+    [status, devices],
+  );
+  const selectedDevice =
+    selected?.kind === "device"
+      ? devices.find((device) => device.device_id === selected.id)
+      : undefined;
 
   const cells = useMemo(
     () =>
@@ -734,6 +904,23 @@ export default function App() {
         action: togglePause,
       },
       {
+        id: "cmd-open-devices",
+        kind: "action",
+        label: t("palette.openDevicesLabel"),
+        meta: t("palette.openDevicesMeta"),
+        keywords: t("palette.openDevicesKeywords"),
+        action: () =>
+          setDockLayout((current) => selectDockTab(current, "devices")),
+      },
+      {
+        id: "cmd-pair-invite",
+        kind: "action",
+        label: t("palette.pairInviteLabel"),
+        meta: t("palette.pairInviteMeta"),
+        keywords: t("palette.pairInviteKeywords"),
+        action: () => setInviteOpen(true),
+      },
+      {
         id: "cmd-environments",
         kind: "action",
         label: t("palette.environmentLabel"),
@@ -753,6 +940,44 @@ export default function App() {
         action: toggleLocale,
       },
     ];
+    for (const device of devices) {
+      const revoked = isDeviceRevoked(device);
+      entries.push({
+        id: `device-${device.device_id}`,
+        kind: "device",
+        label: t("palette.deviceLabel", { id: device.device_id }),
+        meta: t("palette.deviceMeta", {
+          role:
+            device.role === "host"
+              ? t("pairing.roleHost")
+              : t("pairing.roleClient"),
+          endpoint: device.endpoint_id,
+          status: revoked
+            ? t("pairing.statusRevoked")
+            : t("pairing.statusActive"),
+          ver: device.current_ver,
+        }),
+        keywords: t("palette.deviceKeywords", {
+          id: device.device_id,
+          endpoint: device.endpoint_id,
+          label: device.label ?? "",
+        }),
+        action: () => {
+          setDockLayout((current) => selectDockTab(current, "devices"));
+          setSelected({ kind: "device", id: device.device_id });
+        },
+      });
+      if (!revoked) {
+        entries.push({
+          id: `revoke-device-${device.device_id}`,
+          kind: "action",
+          label: t("palette.revokeDeviceLabel", { id: device.device_id }),
+          meta: t("palette.revokeDeviceMeta", { id: device.device_id }),
+          keywords: t("palette.revokeDeviceKeywords", { id: device.device_id }),
+          action: () => setRevokeTarget(device),
+        });
+      }
+    }
     if (!status) {
       return entries;
     }
@@ -848,6 +1073,7 @@ export default function App() {
     quickDrain,
     quickRevokeEndpoint,
     quickRevokeLease,
+    devices,
     baseUrl,
     locale,
     t,
@@ -859,6 +1085,9 @@ export default function App() {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (inviteOpen || revokeTarget) {
+        return;
+      }
       const target = event.target as HTMLElement | null;
       const typing =
         target !== null &&
@@ -900,11 +1129,18 @@ export default function App() {
         event.preventDefault();
         // A tab without a filter gives way to the last table shown, and a closed dock opens.
         const tab =
-          dockLayout.tab === "events" || isTablePanel(dockLayout.tab)
+          dockLayout.tab === "events" ||
+          dockLayout.tab === "devices" ||
+          isTablePanel(dockLayout.tab)
             ? dockLayout.tab
             : activePanel;
         setDockLayout((current) => selectDockTab(current, tab));
-        const filterId = tab === "events" ? "event-filter" : `filter-${tab}`;
+        const filterId =
+          tab === "events"
+            ? "event-filter"
+            : tab === "devices"
+              ? "filter-devices"
+              : `filter-${tab}`;
         // The filter of a tab that was not on show exists only once that tab has rendered.
         requestAnimationFrame(() => document.getElementById(filterId)?.focus());
         return;
@@ -912,11 +1148,19 @@ export default function App() {
       if (event.key === "j" || event.key === "k") {
         event.preventDefault();
         const items: Selection[] =
-          activePanel === "cells"
-            ? cells.map((cell) => ({ kind: "cell", id: cell.cell_id }))
-            : activePanel === "routes"
-              ? routes.map((route) => ({ kind: "endpoint", id: route.endpoint_id }))
-              : leases.map((lease) => ({ kind: "lease", id: lease.lease_id }));
+          dockLayout.tab === "devices"
+            ? devices.map((device) => ({ kind: "device", id: device.device_id }))
+            : activePanel === "cells"
+              ? cells.map((cell) => ({ kind: "cell", id: cell.cell_id }))
+              : activePanel === "routes"
+                ? routes.map((route) => ({
+                    kind: "endpoint",
+                    id: route.endpoint_id,
+                  }))
+                : leases.map((lease) => ({
+                    kind: "lease",
+                    id: lease.lease_id,
+                  }));
         if (items.length === 0) {
           return;
         }
@@ -946,6 +1190,13 @@ export default function App() {
       }
       if (event.key === "r") {
         event.preventDefault();
+        if (selected?.kind === "device") {
+          const device = devices.find((item) => item.device_id === selected.id);
+          if (device && !isDeviceRevoked(device)) {
+            setRevokeTarget(device);
+          }
+          return;
+        }
         if (activePanel === "leases" || selected?.kind === "lease") {
           const leaseId = selected?.kind === "lease" ? selected.id : leases[0]?.lease_id;
           if (leaseId) {
@@ -971,6 +1222,9 @@ export default function App() {
     cells,
     routes,
     leases,
+    devices,
+    inviteOpen,
+    revokeTarget,
     quickDrain,
     quickRevokeLease,
     quickRevokeEndpoint,
@@ -1233,6 +1487,12 @@ export default function App() {
       count: tableCount(leases.length, status?.leases?.length ?? 0),
     },
     {
+      id: "devices",
+      label: t("dock.tabDevices"),
+      icon: <ShieldCheck className="h-3 w-3" />,
+      count: formatCount(devices.length),
+    },
+    {
       id: "events",
       label: t("dock.tabEvents"),
       icon: <Activity className="h-3 w-3" />,
@@ -1252,6 +1512,10 @@ export default function App() {
     },
   ];
   const dockPanel = dockLayout.mode === "collapsed" ? null : dockLayout.tab;
+  const lowerTab: LowerTab | null =
+    dockPanel === "events" || dockPanel === "metrics" || dockPanel === "api"
+      ? dockPanel
+      : null;
 
   return (
     <div className="app-shell">
@@ -1297,6 +1561,14 @@ export default function App() {
           </span>
         </div>
         <div className="topbar-actions">
+          <button
+            className="pair-trigger"
+            onClick={() => setInviteOpen(true)}
+            aria-label={t("topbar.pairDeviceAria")}
+          >
+            <KeyRound className="h-3 w-3" />
+            <span>{t("topbar.pairDevice")}</span>
+          </button>
           <button
             className="palette-trigger"
             onClick={() => setPaletteOpen(true)}
@@ -1496,8 +1768,26 @@ export default function App() {
                   onRevokeEndpoint={quickRevokeEndpoint}
                 />
               )}
+              {dockPanel === "devices" && (
+                <DevicesPanel
+                  devices={devices}
+                  invites={pairInvites}
+                  devicesLoading={devicesQuery.isPending}
+                  invitesLoading={invitesQuery.isPending}
+                  devicesError={devicesError}
+                  invitesError={invitesError}
+                  selected={selected}
+                  onSelectDevice={(id) => setSelected({ kind: "device", id })}
+                  onRequestRevoke={(device) => setRevokeTarget(device)}
+                  onGenerateInvite={() => setInviteOpen(true)}
+                  onRefresh={refreshNow}
+                  onRetryDevices={() => void devicesQuery.refetch()}
+                  onRetryInvites={() => void invitesQuery.refetch()}
+                  onCopy={(label) => toast.success(t("toast.copied", { label }))}
+                />
+              )}
               <Workbench
-                tab={dockPanel !== null && !isTablePanel(dockPanel) ? dockPanel : null}
+                tab={lowerTab}
                 events={events}
                 onClearEvents={() => setEvents([])}
                 history={history}
@@ -1523,11 +1813,13 @@ export default function App() {
             <Inspector
               status={status}
               selection={selected}
+              device={selectedDevice}
               cellMetrics={cellMetrics}
               onClose={() => setSelected(null)}
               onDrain={handleDrain}
               onUndrain={handleUndrain}
               onRevoke={handleRevoke}
+              onRequestRevokeDevice={(device) => setRevokeTarget(device)}
             />
           </InspectorDock>
         )}
@@ -1569,6 +1861,26 @@ export default function App() {
         onConnect={handleConnectEnvironment}
         onSaveEnvironment={handleSaveEnvironment}
         onDeleteEnvironment={handleDeleteEnvironment}
+      />
+
+      <PairInviteDialog
+        open={inviteOpen}
+        onOpenChange={setInviteOpen}
+        directorUrl={baseUrl}
+        endpoints={inviteEndpoints}
+        onCreate={handleCreateInvite}
+        onCopy={(label) => toast.success(t("toast.copied", { label }))}
+      />
+
+      <RevokeDeviceDialog
+        device={revokeTarget}
+        open={revokeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRevokeTarget(null);
+          }
+        }}
+        onConfirm={handleRevokeDevice}
       />
     </div>
   );

@@ -6,6 +6,7 @@ import type {
   LeaseView,
   RouteView,
 } from "./generated";
+import type { MessageKey } from "./i18n";
 
 /** Which end of a splice holds a lease. */
 export type LeaseHolder = "dialer" | "host";
@@ -21,6 +22,25 @@ export function leaseHolder(kind: LeaseKind): LeaseHolder {
       return "dialer";
     case "host_assign":
       return "host";
+  }
+}
+
+/** Operator-facing label distinguishing dialer splice leases from host tickets. */
+export function leaseKindLabelKey(kind: LeaseKind): MessageKey {
+  switch (kind) {
+    case "splice":
+      return "detail.leaseKindSplice";
+    case "host_assign":
+      return "detail.leaseKindHostAssign";
+  }
+}
+
+export function leaseKindSearchWords(kind: LeaseKind): string {
+  switch (kind) {
+    case "splice":
+      return "splice dialer 拨号方";
+    case "host_assign":
+      return "host_assign host-assignment ticket 宿主分配票据 control";
   }
 }
 

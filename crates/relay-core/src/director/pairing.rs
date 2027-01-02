@@ -74,9 +74,11 @@ async fn issue_invite(
     endpoint_id: String,
     pinned_pubkey: Option<String>,
     label: Option<String>,
+    ttl_secs: Option<u64>,
     now_ms: u64,
 ) -> Result<PairInviteCreatedResponse, ApiError> {
     let code = new_code();
+    let ttl_secs = ttl_secs.unwrap_or(state.settings.pair_invite_ttl_secs);
     let record = state
         .store
         .create_pairing_invite(&PairingInviteInput {
@@ -87,7 +89,7 @@ async fn issue_invite(
             pinned_pubkey,
             label,
             now_ms,
-            ttl_ms: state.settings.pair_invite_ttl_secs.saturating_mul(1_000),
+            ttl_ms: ttl_secs.saturating_mul(1_000),
         })
         .await?;
     Ok(created_response(record, code))
@@ -222,6 +224,7 @@ async fn host_invite(
         request.endpoint_id,
         Some(pinned),
         request.label,
+        None,
         now_unix_ms(),
     )
     .await?;
@@ -245,6 +248,7 @@ async fn admin_create_invite(
         request.endpoint_id,
         pinned,
         request.label,
+        request.ttl_secs,
         now_unix_ms(),
     )
     .await?;

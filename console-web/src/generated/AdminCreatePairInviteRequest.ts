@@ -21,4 +21,8 @@ pinned_host_pubkey?: string | null,
 /**
  * Optional operator-supplied label.
  */
-label?: string | null, };
+label?: string | null, 
+/**
+ * Optional invite lifetime in seconds. Absent: the Director's configured default.
+ */
+ttl_secs?: number | null, };

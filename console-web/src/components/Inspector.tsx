@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
-import { PanelRightClose } from "lucide-react";
+import { Check, Copy, PanelRightClose } from "lucide-react";
 import type {
   AdminStatusResponse,
   CellView,
+  DeviceView,
   DrainRequest,
   DrainResponse,
   LeaseView,
   RevokeResponse,
 } from "../generated";
 import { ApiError } from "../api";
+import { writeClipboardText } from "../clipboard";
 import {
   DEFAULT_DRAIN_GRACE_MS,
   drainConfirmKey,
@@ -17,6 +19,7 @@ import {
 import { formatAge, formatBytesRate, formatClock, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
 import { cellLeaseSummary, leaseLinkInfo } from "../linkState";
+import { formatTimestamp, isDeviceRevoked, truncatePubkey } from "../pairing";
 import type { CellMetricView, Selection } from "../types";
 
 type ActionFeedback =
@@ -39,11 +42,13 @@ interface RevokeTargetRequest {
 interface InspectorProps {
   status: AdminStatusResponse;
   selection: Selection;
+  device?: DeviceView;
   cellMetrics?: Record<string, CellMetricView>;
   onClose: () => void;
   onDrain: (cellId: string, request: DrainRequest) => Promise<DrainResponse>;
   onUndrain: (cellId: string) => Promise<DrainResponse>;
   onRevoke: (target: RevokeTargetRequest) => Promise<RevokeResponse>;
+  onRequestRevokeDevice?: (device: DeviceView) => void;
 }
 
 const DEFAULT_REASON = "operator_requested";
@@ -51,11 +56,13 @@ const DEFAULT_REASON = "operator_requested";
 export function Inspector({
   status,
   selection,
+  device,
   cellMetrics,
   onClose,
   onDrain,
   onUndrain,
   onRevoke,
+  onRequestRevokeDevice,
 }: InspectorProps) {
   const { locale, t } = useI18n();
   const [busy, setBusy] = useState(false);
@@ -64,6 +71,7 @@ export function Inspector({
   const [drainArmed, setDrainArmed] = useState(false);
   const [revokeArmed, setRevokeArmed] = useState(false);
   const [reason, setReason] = useState(DEFAULT_REASON);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
 
   useEffect(() => {
     setFeedback(null);
@@ -71,9 +79,12 @@ export function Inspector({
     setRevokeArmed(false);
     setGraceMs(String(DEFAULT_DRAIN_GRACE_MS));
     setReason(DEFAULT_REASON);
+    setCopiedField(null);
   }, [selection.id, selection.kind]);
 
   const leases = status.leases ?? [];
+  const selectedDevice: DeviceView | undefined =
+    selection.kind === "device" && device?.device_id === selection.id ? device : undefined;
   const selectedLease: LeaseView | undefined =
     selection.kind === "lease"
       ? leases.find((lease) => lease.lease_id === selection.id)
@@ -129,25 +140,37 @@ export function Inspector({
       ? directorHealthy
         ? "healthy"
         : "unhealthy"
-      : selection.kind === "lease"
-        ? selectedLease
-          ? cellStateClass
+      : selection.kind === "device"
+        ? selectedDevice
+          ? isDeviceRevoked(selectedDevice)
+            ? "unhealthy"
+            : "healthy"
           : "unhealthy"
-        : cellStateClass;
+        : selection.kind === "lease"
+          ? selectedLease
+            ? cellStateClass
+            : "unhealthy"
+          : cellStateClass;
   const statusLabel =
     selection.kind === "director"
       ? directorHealthy
         ? t("inspector.directorOnline")
         : t("inspector.directorOffline")
-      : selection.kind === "lease"
-        ? selectedLease
-          ? selectedCell?.draining
-            ? t("common.draining")
-            : selectedCell && !selectedCell.healthy
-              ? t("common.unhealthy")
-              : t("common.active")
-          : t("common.revoked")
-        : cellStateLabel;
+      : selection.kind === "device"
+        ? selectedDevice
+          ? isDeviceRevoked(selectedDevice)
+            ? t("pairing.statusRevoked")
+            : t("pairing.statusActive")
+          : t("common.unknown")
+        : selection.kind === "lease"
+          ? selectedLease
+            ? selectedCell?.draining
+              ? t("common.draining")
+              : selectedCell && !selectedCell.healthy
+                ? t("common.unhealthy")
+                : t("common.active")
+            : t("common.revoked")
+          : cellStateLabel;
 
   async function executeDrain(cellIdToDrain: string): Promise<void> {
     const parsed = parseDrainGraceDraft(graceMs);
@@ -222,7 +245,24 @@ export function Inspector({
         ? t("inspector.titleCell")
         : selection.kind === "endpoint"
           ? t("inspector.titleEndpoint")
-          : t("inspector.titleLease");
+          : selection.kind === "device"
+            ? t("inspector.titleDevice")
+            : t("inspector.titleLease");
+
+  const roleLabel = (role: DeviceView["role"]): string =>
+    role === "host" ? t("pairing.roleHost") : t("pairing.roleClient");
+
+  async function copyField(field: string, value: string): Promise<void> {
+    const ok = await writeClipboardText(value);
+    if (!ok) {
+      return;
+    }
+    setCopiedField(field);
+    window.setTimeout(
+      () => setCopiedField((current) => (current === field ? null : current)),
+      1400,
+    );
+  }
 
   const revokeFeedbackTarget =
     feedback?.kind === "revoke"
@@ -257,7 +297,9 @@ export function Inspector({
                   ? t("common.cell")
                   : selection.kind === "endpoint"
                     ? t("common.endpoint")
-                    : t("common.lease")}
+                    : selection.kind === "device"
+                      ? t("common.device")
+                      : t("common.lease")}
             </span>
             <div className="identity-row-actions">
               <span className={`status-chip ${statusClass}`}>
@@ -312,6 +354,16 @@ export function Inspector({
                     subject: selectedLease.subject,
                   })
                 : t("inspector.leaseMissingSub")}
+            </div>
+          )}
+          {selection.kind === "device" && (
+            <div className="identity-sub">
+              {selectedDevice
+                ? t("inspector.identityDeviceSub", {
+                    role: roleLabel(selectedDevice.role),
+                    endpoint: selectedDevice.endpoint_id,
+                  })
+                : t("inspector.deviceMissing")}
             </div>
           )}
         </div>
@@ -864,6 +916,195 @@ export function Inspector({
                 </div>
               </div>
             )}
+          </section>
+        )}
+
+
+        {selection.kind === "device" && selectedDevice && (
+          <>
+            <section className="inspector-section">
+              <div className="section-heading">
+                <span>{t("inspector.deviceDetails")}</span>
+                <span className="section-meta">
+                  {t("pairing.resumeVersion", { ver: selectedDevice.current_ver })} ·{" "}
+                  {roleLabel(selectedDevice.role)}
+                </span>
+              </div>
+              <div className="detail-grid">
+                <div className="detail-cell span-2">
+                  <span className="detail-label">{t("inspector.deviceDeviceId")}</span>
+                  <span className="detail-value small device-copy-value">
+                    <span className="device-copy-text">{selectedDevice.device_id}</span>
+                    <button
+                      type="button"
+                      className="copy-chip-button"
+                      aria-label={t("pairing.copyDeviceIdAria", {
+                        id: selectedDevice.device_id,
+                      })}
+                      onClick={() =>
+                        void copyField("device-id", selectedDevice.device_id)
+                      }
+                    >
+                      {copiedField === "device-id" ? (
+                        <Check className="h-2.5 w-2.5" />
+                      ) : (
+                        <Copy className="h-2.5 w-2.5" />
+                      )}
+                      {copiedField === "device-id"
+                        ? t("common.copied")
+                        : t("common.copy")}
+                    </button>
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceRole")}</span>
+                  <span className="detail-value small">
+                    {roleLabel(selectedDevice.role)}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceEndpoint")}</span>
+                  <span className="detail-value small device-copy-value">
+                    <span className="device-copy-text">{selectedDevice.endpoint_id}</span>
+                    <button
+                      type="button"
+                      className="copy-chip-button"
+                      aria-label={t("pairing.copyEndpointAria", {
+                        endpoint: selectedDevice.endpoint_id,
+                      })}
+                      onClick={() =>
+                        void copyField("endpoint", selectedDevice.endpoint_id)
+                      }
+                    >
+                      {copiedField === "endpoint" ? (
+                        <Check className="h-2.5 w-2.5" />
+                      ) : (
+                        <Copy className="h-2.5 w-2.5" />
+                      )}
+                    </button>
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceLabel")}</span>
+                  <span className="detail-value small">{selectedDevice.label ?? "—"}</span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceStatus")}</span>
+                  <span className="detail-value small">
+                    {isDeviceRevoked(selectedDevice)
+                      ? t("pairing.statusRevoked")
+                      : t("pairing.statusActive")}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceResumeVersion")}</span>
+                  <span className="detail-value">
+                    {t("pairing.resumeVersion", { ver: selectedDevice.current_ver })}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceCurrentExpiry")}</span>
+                  <span className="detail-value small">
+                    {formatTimestamp(selectedDevice.current_exp_unix_ms)}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceGrace")}</span>
+                  <span className="detail-value small">
+                    {selectedDevice.grace_ver > 0
+                      ? t("pairing.metaGrace", {
+                          ver: selectedDevice.grace_ver,
+                          time: formatTimestamp(selectedDevice.grace_exp_unix_ms),
+                        })
+                      : t("inspector.deviceGraceNone")}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceLastRotated")}</span>
+                  <span className="detail-value small">
+                    {formatTimestamp(selectedDevice.last_rotated_at_unix_ms)}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceCreated")}</span>
+                  <span className="detail-value small">
+                    {formatTimestamp(selectedDevice.created_at_unix_ms)}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceLastSeen")}</span>
+                  <span className="detail-value small">
+                    {formatTimestamp(selectedDevice.last_seen_at_unix_ms)}
+                  </span>
+                </div>
+                <div className="detail-cell">
+                  <span className="detail-label">{t("inspector.deviceRevokedAt")}</span>
+                  <span className="detail-value small">
+                    {formatTimestamp(selectedDevice.revoked_at_unix_ms)}
+                  </span>
+                </div>
+                <div className="detail-cell span-2">
+                  <span className="detail-label">{t("inspector.devicePinnedKey")}</span>
+                  <span className="detail-value small device-copy-value">
+                    <span
+                      className="device-copy-text"
+                      title={selectedDevice.pinned_host_pubkey ?? undefined}
+                    >
+                      {truncatePubkey(selectedDevice.pinned_host_pubkey)}
+                    </span>
+                    {selectedDevice.pinned_host_pubkey && (
+                      <button
+                        type="button"
+                        className="copy-chip-button"
+                        aria-label={t("pairing.copyPubkeyAria", {
+                          id: selectedDevice.device_id,
+                        })}
+                        onClick={() =>
+                          void copyField(
+                            "pubkey",
+                            selectedDevice.pinned_host_pubkey ?? "",
+                          )
+                        }
+                      >
+                        {copiedField === "pubkey" ? (
+                          <Check className="h-2.5 w-2.5" />
+                        ) : (
+                          <Copy className="h-2.5 w-2.5" />
+                        )}
+                        {copiedField === "pubkey"
+                          ? t("common.copied")
+                          : t("common.copy")}
+                      </button>
+                    )}
+                  </span>
+                </div>
+              </div>
+            </section>
+            {!isDeviceRevoked(selectedDevice) && (
+              <section className="inspector-section danger-section">
+                <div className="section-heading">
+                  <span>{t("inspector.deviceRevoke")}</span>
+                  <span className="section-meta">
+                    POST /v1/admin/devices/{tailId(selectedDevice.device_id, 10)}/revoke
+                  </span>
+                </div>
+                <p className="section-copy">{t("inspector.deviceRevokeCopy")}</p>
+                <button
+                  type="button"
+                  className="button rose-outline"
+                  disabled={!onRequestRevokeDevice}
+                  onClick={() => onRequestRevokeDevice?.(selectedDevice)}
+                >
+                  {t("inspector.deviceRevokeButton")}
+                </button>
+              </section>
+            )}
+          </>
+        )}
+
+        {selection.kind === "device" && !selectedDevice && (
+          <section className="inspector-section">
+            <div className="muted-text">{t("inspector.deviceMissing")}</div>
           </section>
         )}
 
