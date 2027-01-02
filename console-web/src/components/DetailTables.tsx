@@ -22,6 +22,7 @@ interface DetailTablesProps {
   onActivatePanel: (panel: TablePanel) => void;
   onSelect: (selection: Selection) => void;
   onDrain: (cellId: string) => void;
+  onUndrain: (cellId: string) => void;
   onRevokeLease: (leaseId: string) => void;
   onRevokeEndpoint: (endpointId: string) => void;
 }
@@ -62,10 +63,14 @@ export function DetailTables({
   onActivatePanel,
   onSelect,
   onDrain,
+  onUndrain,
   onRevokeLease,
   onRevokeEndpoint,
 }: DetailTablesProps) {
   const { locale, t } = useI18n();
+  const hasEstimatedLease = leases.some(
+    (lease) => leaseLinkInfo(lease, allCells, allRoutes).estimated,
+  );
   return (
     <section className="dense-grid" aria-label={t("detail.aria")}>
       <div className={`dense-panel ${activePanel === "cells" ? "active-panel" : ""}`}>
@@ -122,14 +127,26 @@ export function DetailTables({
                   </div>
                 </div>
                 {cell.draining ? (
-                  <span
-                    className="drain-badge draining"
-                    role="status"
-                    aria-label={t("detail.drainAria", { id: cell.cell_id })}
-                  >
-                    <i className="status-dot draining" />
-                    {t("detail.drainingBadge")}
-                  </span>
+                  <div className="drain-cell-actions">
+                    <span
+                      className="drain-badge draining"
+                      role="status"
+                      aria-label={t("detail.drainAria", { id: cell.cell_id })}
+                    >
+                      <i className="status-dot draining" />
+                      {t("detail.drainingBadge")}
+                    </span>
+                    <button
+                      className="inline-action cyan undrain"
+                      aria-label={t("detail.undrainAria", { id: cell.cell_id })}
+                      onClick={(event) => {
+                        onActivatePanel("cells");
+                        stopAndRun(event, () => onUndrain(cell.cell_id));
+                      }}
+                    >
+                      {t("detail.undrain")}
+                    </button>
+                  </div>
                 ) : (
                   <button
                     className="inline-action amber"
@@ -276,6 +293,9 @@ export function DetailTables({
           <span>{t("detail.colSubjectExpiry")}</span>
           <span />
         </div>
+        {hasEstimatedLease && (
+          <div className="lease-estimate-banner">{t("detail.leaseEstimateNote")}</div>
+        )}
         <div className="dense-body">
           {leases.length === 0 && <div className="dense-empty">{t("detail.emptyLeases")}</div>}
           {leases.map((lease) => {
@@ -326,7 +346,10 @@ export function DetailTables({
                 >
                   {t("detail.revoke")}
                 </button>
-                <span className={`lease-row-state ${linkClass}`}>
+                <span
+                  className={`lease-row-state ${linkClass}`}
+                  title={link.estimated ? t("detail.leaseEstimateNote") : linkLabel}
+                >
                   <i className={`status-dot ${link.active ? "healthy" : "inactive"}`} />
                   {linkLabel}
                 </span>

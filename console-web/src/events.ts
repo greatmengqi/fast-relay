@@ -28,6 +28,7 @@ export type EventCode =
   | "SNAPSHOT"
   | "TELEMETRY"
   | "API_DRAIN"
+  | "API_UNDRAIN"
   | "API_REVOKE"
   | "API_ERROR";
 

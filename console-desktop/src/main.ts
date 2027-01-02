@@ -2,9 +2,17 @@ import { app, BrowserWindow, Menu, dialog, protocol } from "electron";
 import type { MenuItemConstructorOptions } from "electron";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  allowedNavigationFor,
+  CONSOLE_SCHEME,
+  isAllowedNavigationTarget,
+  resolveConsoleDevUrl,
+} from "./security";
 
-const CONSOLE_SCHEME = "fast-relay-console";
-
+// The Director address is operator-configurable (it may be another host/port),
+// so connect-src intentionally permits http(s)/ws(s) origins. Navigation and
+// window.open are restricted to the configured console origin/custom scheme
+// below, which bounds the residual risk of this wider connect-src.
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self'",
@@ -257,7 +265,7 @@ async function injectCaptureSession(win: BrowserWindow): Promise<boolean> {
   }
 }
 
-function createWindow(): BrowserWindow {
+function createWindow(devUrl: string | null): BrowserWindow {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -279,6 +287,17 @@ function createWindow(): BrowserWindow {
   });
 
   win.once("ready-to-show", () => win.show());
+  const allowedNavigation = allowedNavigationFor(devUrl);
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!isAllowedNavigationTarget(url, allowedNavigation)) {
+      console.warn(`[security] blocked navigation to ${url}`);
+      event.preventDefault();
+    }
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    console.warn(`[security] denied new window for ${url}`);
+    return { action: "deny" };
+  });
   win.webContents.on("console-message", (_event, level, message, line, sourceId) => {
     if (level >= 2) {
       console.error(`[renderer:${level}] ${message} (${sourceId}:${line})`);
@@ -303,7 +322,6 @@ function createWindow(): BrowserWindow {
     scheduleCapture(win);
   });
 
-  const devUrl = process.env.FAST_RELAY_CONSOLE_URL?.trim();
   if (devUrl) {
     void win.loadURL(devUrl);
   } else {
@@ -322,12 +340,22 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  let devUrl: string | null;
+  try {
+    devUrl = resolveConsoleDevUrl(process.env.FAST_RELAY_CONSOLE_URL);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[security] ${message}`);
+    dialog.showErrorBox("Fast Relay Console", message);
+    app.quit();
+    return;
+  }
   registerConsoleProtocol();
-  const win = createWindow();
+  const win = createWindow(devUrl);
   Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(win)));
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      const next = createWindow();
+      const next = createWindow(devUrl);
       Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(next)));
     }
   });

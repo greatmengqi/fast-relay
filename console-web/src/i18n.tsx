@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import type { EventCode, EventKind, LiveEvent } from "./events";
+import { DRAIN_CONFIRM_COPY } from "./drainForm";
 
 export type Locale = "zh-CN" | "en";
 
@@ -231,8 +232,10 @@ const en = {
   "detail.selectRouteAria": "Select route {id}",
   "detail.selectLeaseAria": "Select lease {id}",
   "detail.drainAria": "Drain {id}",
+  "detail.undrainAria": "Undrain {id}",
   "detail.draining": "DRAINING",
   "detail.drain": "DRAIN",
+  "detail.undrain": "UNDRAIN",
   "detail.revokeEndpointAria": "Revoke endpoint {id}",
   "detail.revokeLeaseAria": "Revoke lease {id}",
   "detail.revoke": "REVOKE",
@@ -240,6 +243,8 @@ const en = {
   "detail.expiry": "exp {clock} · ttl {ttl}",
   "detail.leaseLinkActive": "LIVE SPLICE",
   "detail.leaseLinkInactive": "NO SPLICE / ROUTE REMOVED",
+  "detail.leaseEstimateNote":
+    "Cell-level estimate (for mixed traffic on one Cell, trust the active Splice count)",
   "detail.drainingBadge": "DRAINING",
 
   "inspector.nodeInspector": "Node inspector",
@@ -281,21 +286,29 @@ const en = {
   "inspector.drainingBadge": "DRAINING",
   "inspector.drainingCopy":
     "This Cell is draining and rejects new splices; existing splices close at the deadline.",
-  "inspector.deadlineMs": "DEADLINE_MS",
+  "inspector.deadlineMs": "DEADLINE_MS / GRACE (ms)",
+  "inspector.deadlineHint":
+    "Grace (ms; 0 = disconnect existing Splices immediately; blank uses the Director default grace period)",
   "inspector.working": "WORKING…",
   "inspector.drainCellButton": "DRAIN CELL",
   "inspector.secondConfirm": "SECOND CONFIRMATION REQUIRED",
   "inspector.drainConfirmBefore": "Mark ",
   "inspector.drainConfirmAfter": " draining",
-  "inspector.drainConfirmGrace": " with {ms}ms grace?",
-  "inspector.drainConfirmImmediate": " immediately?",
+  "inspector.drainConfirmGrace": DRAIN_CONFIRM_COPY.en.grace,
+  "inspector.drainConfirmImmediate": DRAIN_CONFIRM_COPY.en.immediate,
+  "inspector.drainConfirmServerDefault": DRAIN_CONFIRM_COPY.en.serverDefault,
+  "inspector.drainConfirmInvalid": " (fix the grace value first)?",
   "inspector.draining": "DRAINING…",
   "inspector.confirmDrain": "CONFIRM DRAIN",
+  "inspector.undrainButton": "UNDRAIN",
+  "inspector.undraining": "UNDRAINING…",
   "inspector.routeState": "ROUTE STATE",
   "inspector.activeLeaseCount": "{count} active leases",
   "inspector.primaryCell": "PRIMARY CELL",
   "inspector.routingEpoch": "ROUTING EPOCH",
   "inspector.linkState": "LINK STATE",
+  "inspector.leaseEstimateNote":
+    "Cell-level estimate (for mixed traffic on one Cell, trust the active Splice count)",
   "inspector.leaseDetails": "LEASE DETAILS",
   "inspector.expiryMeta": "exp {clock} · ttl {ttl}",
   "inspector.subject": "SUBJECT",
@@ -326,9 +339,13 @@ const en = {
   "inspector.revokeLeaseConfirmAfter": " and kick its active splice?",
   "inspector.feedbackFailed": "OPERATION FAILED",
   "inspector.feedbackDrainAck": "DRAIN ACKNOWLEDGED",
+  "inspector.feedbackUndrainAck": "UNDRAIN ACKNOWLEDGED",
   "inspector.feedbackCell": "CELL",
   "inspector.feedbackDraining": "DRAINING",
   "inspector.feedbackNotifiedCell": "NOTIFIED_CELL",
+  "inspector.feedbackActiveSplices": "ACTIVE SPLICES",
+  "inspector.feedbackLeaseCount": "STORED LEASES",
+  "inspector.feedbackStaleLeases": "STALE LEASES",
   "inspector.feedbackRevokeTitle": "REVOKE COMPLETE · {target}",
   "inspector.feedbackRevoked": "REVOKED",
   "inspector.feedbackLeases": "LEASES",
@@ -440,10 +457,18 @@ const en = {
   "shortcut.close": "close",
   "shortcut.counts": "{events} events · {apiCalls} API calls",
 
-  "toast.drainSuccess": "Drain {cell} · notified={notified}",
-  "toast.drainRequested": "Drain requested for {cell} (existing splices force-closed in {seconds}s)",
+  "toast.drainSuccess":
+    "Drain {cell} accepted · Director default grace · notified={notified} · active Splices={activeSplices} · stored Leases={leaseCount} · stale Leases={staleLeases}",
+  "toast.drainRequested":
+    "Drain requested for {cell} ({seconds}s grace, then disconnect existing Splices) · active Splices={activeSplices} · stored Leases={leaseCount} · stale Leases={staleLeases}",
+  "toast.drainRequestedImmediate":
+    "Drain requested for {cell} (disconnect existing Splices immediately) · active Splices={activeSplices} · stored Leases={leaseCount} · stale Leases={staleLeases}",
   "toast.drainAlready": "{cell} is already draining",
   "toast.drainFailed": "Drain {cell} failed: {message}",
+  "toast.undrainSuccess": "Undrain {cell} · notified={notified}",
+  "toast.undrainAlready": "{cell} is not draining",
+  "toast.undrainUnsupported": "This Director version does not support Undrain",
+  "toast.undrainFailed": "Undrain {cell} failed: {message}",
   "toast.revokeSuccess": "Revoke {target} · leases={leases} kicked={kicked}",
   "toast.revokeFailed": "Revoke failed: {message}",
 
@@ -474,6 +499,7 @@ const en = {
   "event.code.SNAPSHOT": "SNAPSHOT",
   "event.code.TELEMETRY": "TELEMETRY",
   "event.code.API_DRAIN": "API DRAIN",
+  "event.code.API_UNDRAIN": "API UNDRAIN",
   "event.code.API_REVOKE": "API REVOKE",
   "event.code.API_ERROR": "API ERROR",
   "event.detail.cellOnline":
@@ -510,6 +536,9 @@ const en = {
   "event.detail.actionDrain":
     "POST /v1/admin/cells/{cell}/drain → draining={draining} · notified_cell={notified}{suffix}",
   "event.detail.actionDrainFailed": "drain failed · {message}",
+  "event.detail.actionUndrain":
+    "POST /v1/admin/cells/{cell}/undrain → draining={draining} · notified_cell={notified}",
+  "event.detail.actionUndrainFailed": "undrain failed · {message}",
   "event.detail.actionRevoke":
     "POST /v1/admin/revoke {field} → revoked={revoked} · leases={leases} · notified_cells={notified} · kicked_splices={kicked}",
   "event.detail.actionRevokeFailed": "revoke failed · {message}",
@@ -731,8 +760,10 @@ const zhCN: Record<MessageKey, string> = {
   "detail.selectRouteAria": "选择 Route {id}",
   "detail.selectLeaseAria": "选择 Lease {id}",
   "detail.drainAria": "Drain 排空 {id}",
+  "detail.undrainAria": "恢复接流 Undrain {id}",
   "detail.draining": "排空中",
   "detail.drain": "Drain 排空",
+  "detail.undrain": "恢复接流",
   "detail.revokeEndpointAria": "Revoke 吊销 Endpoint {id}",
   "detail.revokeLeaseAria": "Revoke 吊销 Lease {id}",
   "detail.revoke": "Revoke 吊销",
@@ -740,6 +771,7 @@ const zhCN: Record<MessageKey, string> = {
   "detail.expiry": "到期 {clock} · 剩余 {ttl}",
   "detail.leaseLinkActive": "运行中 Splice",
   "detail.leaseLinkInactive": "未建连 / Route 已摘除",
+  "detail.leaseEstimateNote": "Cell 级估算（单 Cell 混合流量时以活跃 Splice 数为准）",
   "detail.drainingBadge": "排空中 · Draining",
 
   "inspector.nodeInspector": "节点检查器",
@@ -778,21 +810,27 @@ const zhCN: Record<MessageKey, string> = {
   "inspector.drainCopy": "新的 Route 解析请求将不再指向此 Cell。活跃 Splice 会在可选宽限期结束后关闭。",
   "inspector.drainingBadge": "排空中 / Draining",
   "inspector.drainingCopy": "该 Cell 已进入 Drain 排空状态，不再接受新的 Splice；存量 Splice 将在截止时间后断开。",
-  "inspector.deadlineMs": "DEADLINE_MS（毫秒）",
+  "inspector.deadlineMs": "DEADLINE_MS / 宽限期（ms）",
+  "inspector.deadlineHint": "宽限期（ms，0 = 立即断开存量 Splice；留空使用服务端默认宽限期）",
   "inspector.working": "处理中…",
   "inspector.drainCellButton": "Drain 排空",
   "inspector.secondConfirm": "需要二次确认",
   "inspector.drainConfirmBefore": "确认将 ",
   "inspector.drainConfirmAfter": " 标记为 Drain 排空",
-  "inspector.drainConfirmGrace": "（宽限期 {ms} ms）？",
-  "inspector.drainConfirmImmediate": "（立即生效）？",
+  "inspector.drainConfirmGrace": DRAIN_CONFIRM_COPY["zh-CN"].grace,
+  "inspector.drainConfirmImmediate": DRAIN_CONFIRM_COPY["zh-CN"].immediate,
+  "inspector.drainConfirmServerDefault": DRAIN_CONFIRM_COPY["zh-CN"].serverDefault,
+  "inspector.drainConfirmInvalid": "（请先修正宽限期输入）？",
   "inspector.draining": "正在 Drain 排空…",
   "inspector.confirmDrain": "确认 Drain 排空",
+  "inspector.undrainButton": "恢复接流 / Undrain",
+  "inspector.undraining": "正在恢复接流…",
   "inspector.routeState": "Route 状态",
   "inspector.activeLeaseCount": "{count} 个活跃 Lease",
   "inspector.primaryCell": "主 Cell",
   "inspector.routingEpoch": "Route Epoch",
   "inspector.linkState": "链路状态",
+  "inspector.leaseEstimateNote": "Cell 级估算（单 Cell 混合流量时以活跃 Splice 数为准）",
   "inspector.leaseDetails": "Lease 详情",
   "inspector.expiryMeta": "到期 {clock} · 剩余 {ttl}",
   "inspector.subject": "主体",
@@ -820,9 +858,13 @@ const zhCN: Record<MessageKey, string> = {
   "inspector.revokeLeaseConfirmAfter": " 并踢除其活跃 Splice？",
   "inspector.feedbackFailed": "操作失败",
   "inspector.feedbackDrainAck": "Drain 已确认",
+  "inspector.feedbackUndrainAck": "已恢复接流（Undrain）",
   "inspector.feedbackCell": "CELL",
   "inspector.feedbackDraining": "排空中",
   "inspector.feedbackNotifiedCell": "已通知 CELL",
+  "inspector.feedbackActiveSplices": "活跃 Splice",
+  "inspector.feedbackLeaseCount": "存量 Lease",
+  "inspector.feedbackStaleLeases": "断连 / 陈旧 Lease",
   "inspector.feedbackRevokeTitle": "Revoke 完成 · {target}",
   "inspector.feedbackRevoked": "已 Revoke",
   "inspector.feedbackLeases": "Lease 数",
@@ -933,10 +975,18 @@ const zhCN: Record<MessageKey, string> = {
   "shortcut.close": "关闭",
   "shortcut.counts": "{events} 条事件 · {apiCalls} 次 API 调用",
 
-  "toast.drainSuccess": "Drain 已受理 {cell} · 已通知={notified}",
-  "toast.drainRequested": "已对 {cell} 发起排空（{seconds}s 后强制断开存量连接）",
+  "toast.drainSuccess":
+    "Drain 已受理 {cell} · 使用服务端默认宽限期 · 已通知={notified} · 活跃 Splice={activeSplices} · 存量 Lease={leaseCount} · 断连 Lease={staleLeases}",
+  "toast.drainRequested":
+    "已对 {cell} 发起排空（{seconds} 秒宽限后断开存量 Splice）· 活跃 Splice={activeSplices} · 存量 Lease={leaseCount} · 断连 Lease={staleLeases}",
+  "toast.drainRequestedImmediate":
+    "已对 {cell} 发起排空（立即断开存量 Splice）· 活跃 Splice={activeSplices} · 存量 Lease={leaseCount} · 断连 Lease={staleLeases}",
   "toast.drainAlready": "{cell} 已在排空中，无需重复操作",
   "toast.drainFailed": "Drain {cell} 失败：{message}",
+  "toast.undrainSuccess": "已对 {cell} 恢复接流（Undrain） · 已通知={notified}",
+  "toast.undrainAlready": "{cell} 当前未处于排空状态",
+  "toast.undrainUnsupported": "当前 Director 版本不支持 Undrain",
+  "toast.undrainFailed": "恢复接流 {cell} 失败：{message}",
   "toast.revokeSuccess": "Revoke 完成 {target} · Lease={leases} 踢除 Splice={kicked}",
   "toast.revokeFailed": "Revoke 失败：{message}",
 
@@ -967,6 +1017,7 @@ const zhCN: Record<MessageKey, string> = {
   "event.code.SNAPSHOT": "状态快照",
   "event.code.TELEMETRY": "遥测",
   "event.code.API_DRAIN": "API Drain",
+  "event.code.API_UNDRAIN": "API Undrain",
   "event.code.API_REVOKE": "API Revoke",
   "event.code.API_ERROR": "API 错误",
   "event.detail.cellOnline": "{url} · 容量 {capacity} · Epoch {epoch} · {controls} 条控制链路",
@@ -993,6 +1044,9 @@ const zhCN: Record<MessageKey, string> = {
   "event.detail.actionDrain":
     "POST /v1/admin/cells/{cell}/drain → draining={draining} · notified_cell={notified}{suffix}",
   "event.detail.actionDrainFailed": "Drain 失败 · {message}",
+  "event.detail.actionUndrain":
+    "POST /v1/admin/cells/{cell}/undrain → draining={draining} · notified_cell={notified}",
+  "event.detail.actionUndrainFailed": "Undrain 失败 · {message}",
   "event.detail.actionRevoke":
     "POST /v1/admin/revoke {field} → revoked={revoked} · leases={leases} · notified_cells={notified} · kicked_splices={kicked}",
   "event.detail.actionRevokeFailed": "Revoke 失败 · {message}",
@@ -1131,6 +1185,7 @@ const EVENT_CODE_KEYS: Record<EventCode, MessageKey> = {
   SNAPSHOT: "event.code.SNAPSHOT",
   TELEMETRY: "event.code.TELEMETRY",
   API_DRAIN: "event.code.API_DRAIN",
+  API_UNDRAIN: "event.code.API_UNDRAIN",
   API_REVOKE: "event.code.API_REVOKE",
   API_ERROR: "event.code.API_ERROR",
 };

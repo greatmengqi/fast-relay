@@ -6,6 +6,7 @@
   "main": "dist/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
     "start": "npm run build && electron .",
     "dev": "npm run build && node scripts/dev.mjs",
     "dist": "npm run build && electron-builder --mac"

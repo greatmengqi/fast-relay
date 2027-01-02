@@ -14,6 +14,11 @@ use axum::routing::get;
 
 use crate::error::CoreError;
 
+// The Director address is operator-configurable (browsers may connect to
+// another host/port), so connect-src permits http(s)/ws(s) origins. The
+// standalone HTML shell also forbids framing and referrer leakage.
+const UI_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:";
+
 #[derive(Clone)]
 struct UiRoot {
     dir: Arc<PathBuf>,
@@ -187,5 +192,20 @@ async fn serve_file(path: &Path) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+    {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(UI_CONTENT_SECURITY_POLICY),
+        );
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
     response
 }

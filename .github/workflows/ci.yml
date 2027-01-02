@@ -54,7 +54,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
           cache-dependency-path: |
             console-web/package-lock.json
@@ -66,8 +66,14 @@ jobs:
       - name: Build console-web
         run: npm --prefix console-web run build
 
+      - name: Test console-web
+        run: npm --prefix console-web test
+
       - name: Install console-desktop dependencies
         run: npm ci --prefix console-desktop --registry=https://registry.npmjs.org/
 
       - name: Type-check and compile console-desktop main/preload
         run: npm --prefix console-desktop run build
+
+      - name: Test console-desktop security helpers
+        run: npm --prefix console-desktop test

@@ -37,6 +37,23 @@ fn header_value(response: &reqwest::Response, name: reqwest::header::HeaderName)
         .and_then(|value| value.to_str().ok())
 }
 
+fn assert_html_security_headers(response: &reqwest::Response) {
+    let csp = header_value(response, reqwest::header::CONTENT_SECURITY_POLICY)
+        .expect("HTML response must include Content-Security-Policy");
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+    assert!(csp.contains("connect-src 'self' http: https: ws: wss:"));
+    assert_eq!(
+        header_value(response, reqwest::header::X_FRAME_OPTIONS),
+        Some("DENY")
+    );
+    assert_eq!(
+        header_value(response, reqwest::header::REFERRER_POLICY),
+        Some("no-referrer")
+    );
+}
+
 #[tokio::test]
 async fn ui_dir_serves_console_and_root_redirect_without_embedding() {
     let data_dir = temp_dir();
@@ -78,6 +95,7 @@ async fn ui_dir_serves_console_and_root_redirect_without_embedding() {
             .await
             .expect("GET ui index");
         assert_eq!(index.status(), reqwest::StatusCode::OK, "{path}");
+        assert_html_security_headers(&index);
         assert!(
             header_value(&index, reqwest::header::CONTENT_TYPE)
                 .is_some_and(|value| value.starts_with("text/html"))
@@ -124,6 +142,7 @@ async fn ui_dir_serves_console_and_root_redirect_without_embedding() {
         .await
         .expect("GET SPA route");
     assert_eq!(spa_route.status(), reqwest::StatusCode::OK);
+    assert_html_security_headers(&spa_route);
     let fallback = spa_route.text().await.expect("fallback body");
     assert!(fallback.contains("/ui/assets/app.js"));
 

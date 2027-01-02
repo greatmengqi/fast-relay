@@ -199,6 +199,14 @@ export class DirectorClient {
     ) as Promise<DrainResponse>;
   }
 
+  undrain(cellId: string): Promise<DrainResponse> {
+    return this.send(
+      "POST",
+      `/v1/admin/cells/${encodeURIComponent(cellId)}/undrain`,
+      undefined,
+    ) as Promise<DrainResponse>;
+  }
+
   revoke(request: RevokeRequest): Promise<RevokeResponse> {
     return this.send("POST", "/v1/admin/revoke", request) as Promise<RevokeResponse>;
   }

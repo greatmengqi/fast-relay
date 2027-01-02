@@ -3,17 +3,25 @@ import { X } from "lucide-react";
 import type {
   AdminStatusResponse,
   CellView,
+  DrainRequest,
   DrainResponse,
   LeaseView,
   RevokeResponse,
 } from "../generated";
+import { ApiError } from "../api";
+import {
+  DEFAULT_DRAIN_DEADLINE_MS,
+  drainConfirmKey,
+  parseDrainDeadlineDraft,
+} from "../drainForm";
 import { formatAge, formatBytesRate, formatClock, formatCompact, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
-import { leaseLinkInfo } from "../linkState";
+import { cellLeaseSummary, leaseLinkInfo } from "../linkState";
 import type { CellMetricView, Selection } from "../types";
 
 type ActionFeedback =
   | { kind: "drain"; cellId: string; response: DrainResponse }
+  | { kind: "undrain"; cellId: string; response: DrainResponse }
   | {
       kind: "revoke";
       targetKind: "lease" | "endpoint";
@@ -33,7 +41,8 @@ interface InspectorProps {
   selection: Selection;
   cellMetrics?: Record<string, CellMetricView>;
   onClose: () => void;
-  onDrain: (cellId: string, deadlineMs?: number) => Promise<DrainResponse>;
+  onDrain: (cellId: string, request: DrainRequest) => Promise<DrainResponse>;
+  onUndrain: (cellId: string) => Promise<DrainResponse>;
   onRevoke: (target: RevokeTargetRequest) => Promise<RevokeResponse>;
 }
 
@@ -45,12 +54,13 @@ export function Inspector({
   cellMetrics,
   onClose,
   onDrain,
+  onUndrain,
   onRevoke,
 }: InspectorProps) {
   const { locale, t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
-  const [deadlineMs, setDeadlineMs] = useState("");
+  const [deadlineMs, setDeadlineMs] = useState(String(DEFAULT_DRAIN_DEADLINE_MS));
   const [drainArmed, setDrainArmed] = useState(false);
   const [revokeArmed, setRevokeArmed] = useState(false);
   const [reason, setReason] = useState(DEFAULT_REASON);
@@ -59,7 +69,7 @@ export function Inspector({
     setFeedback(null);
     setDrainArmed(false);
     setRevokeArmed(false);
-    setDeadlineMs("");
+    setDeadlineMs(String(DEFAULT_DRAIN_DEADLINE_MS));
     setReason(DEFAULT_REASON);
   }, [selection.id, selection.kind]);
 
@@ -91,6 +101,11 @@ export function Inspector({
   const selectedLeaseLink = selectedLease
     ? leaseLinkInfo(selectedLease, status.cells, status.routes)
     : undefined;
+  const feedbackCellSummary =
+    feedback && (feedback.kind === "drain" || feedback.kind === "undrain")
+      ? cellLeaseSummary(status, feedback.cellId, feedback.response)
+      : null;
+  const drainDraft = parseDrainDeadlineDraft(deadlineMs);
 
   const cellStateClass = selectedCell
     ? !selectedCell.healthy
@@ -135,23 +150,18 @@ export function Inspector({
         : cellStateLabel;
 
   async function executeDrain(cellIdToDrain: string): Promise<void> {
-    const trimmed = deadlineMs.trim();
-    let parsedDeadline: number | undefined;
-    if (trimmed.length > 0) {
-      const parsed = Number(trimmed);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setFeedback({
-          kind: "error",
-          message: "",
-          messageKey: "inspector.deadlineError",
-        });
-        return;
-      }
-      parsedDeadline = Math.round(parsed);
+    const parsed = parseDrainDeadlineDraft(deadlineMs);
+    if (!parsed.ok) {
+      setFeedback({
+        kind: "error",
+        message: "",
+        messageKey: parsed.messageKey,
+      });
+      return;
     }
     setBusy(true);
     try {
-      const response = await onDrain(cellIdToDrain, parsedDeadline);
+      const response = await onDrain(cellIdToDrain, parsed.requestBody);
       setFeedback({ kind: "drain", cellId: cellIdToDrain, response });
       setDrainArmed(false);
     } catch (error) {
@@ -159,6 +169,29 @@ export function Inspector({
         kind: "error",
         message: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function executeUndrain(cellIdToUndrain: string): Promise<void> {
+    setBusy(true);
+    try {
+      const response = await onUndrain(cellIdToUndrain);
+      setFeedback({ kind: "undrain", cellId: cellIdToUndrain, response });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        setFeedback({
+          kind: "error",
+          message: "",
+          messageKey: "toast.undrainUnsupported",
+        });
+      } else {
+        setFeedback({
+          kind: "error",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -226,10 +259,22 @@ export function Inspector({
                     ? t("common.endpoint")
                     : t("common.lease")}
             </span>
-            <span className={`status-chip ${statusClass}`}>
-              <i className="status-dot" />
-              {statusLabel}
-            </span>
+            <div className="identity-row-actions">
+              <span className={`status-chip ${statusClass}`}>
+                <i className="status-dot" />
+                {statusLabel}
+              </span>
+              {selection.kind === "cell" && selectedCell?.draining && (
+                <button
+                  className="inline-action cyan undrain"
+                  disabled={busy}
+                  aria-label={t("detail.undrainAria", { id: selectedCell.cell_id })}
+                  onClick={() => void executeUndrain(selectedCell.cell_id)}
+                >
+                  {busy ? t("inspector.undraining") : t("inspector.undrainButton")}
+                </button>
+              )}
+            </div>
           </div>
           <div className="identity-name">
             {selection.kind === "director" ? "DIRECTOR" : selection.id}
@@ -432,10 +477,19 @@ export function Inspector({
               </div>
               {selectedCell.draining ? (
                 <div className="drain-in-progress-panel" role="status">
-                  <span className="drain-badge draining large">
-                    <i className="status-dot draining" />
-                    {t("inspector.drainingBadge")}
-                  </span>
+                  <div className="drain-in-progress-head">
+                    <span className="drain-badge draining large">
+                      <i className="status-dot draining" />
+                      {t("inspector.drainingBadge")}
+                    </span>
+                    <button
+                      className="button cyan-outline undrain-button"
+                      disabled={busy}
+                      onClick={() => void executeUndrain(selectedCell.cell_id)}
+                    >
+                      {busy ? t("inspector.undraining") : t("inspector.undrainButton")}
+                    </button>
+                  </div>
                   <p className="section-copy">{t("inspector.drainingCopy")}</p>
                 </div>
               ) : (
@@ -449,15 +503,21 @@ export function Inspector({
                     id="drain-deadline"
                     className="text-input"
                     inputMode="numeric"
-                    placeholder="5000"
+                    placeholder={String(DEFAULT_DRAIN_DEADLINE_MS)}
                     value={deadlineMs}
                     onChange={(event) => setDeadlineMs(event.target.value)}
                     disabled={busy}
                   />
+                  <p className="field-hint">{t("inspector.deadlineHint")}</p>
+                  {!drainDraft.ok && (
+                    <p className="field-error" role="alert">
+                      {t(drainDraft.messageKey)}
+                    </p>
+                  )}
                   {!drainArmed ? (
                     <button
                       className="button amber-outline"
-                      disabled={busy}
+                      disabled={busy || !drainDraft.ok}
                       onClick={() => setDrainArmed(true)}
                     >
                       {busy ? t("inspector.working") : t("inspector.drainCellButton")}
@@ -469,14 +529,19 @@ export function Inspector({
                         {t("inspector.drainConfirmBefore")}
                         <strong>{selectedCell.cell_id}</strong>
                         {t("inspector.drainConfirmAfter")}
-                        {deadlineMs.trim()
-                          ? t("inspector.drainConfirmGrace", { ms: deadlineMs.trim() })
-                          : t("inspector.drainConfirmImmediate")}
+                        {drainDraft.ok
+                          ? t(
+                              drainConfirmKey(drainDraft.kind),
+                              drainDraft.kind === "grace"
+                                ? { seconds: drainDraft.seconds ?? "" }
+                                : undefined,
+                            )
+                          : t("inspector.drainConfirmInvalid")}
                       </div>
                       <div className="confirm-actions">
                         <button
                           className="button amber-solid"
-                          disabled={busy}
+                          disabled={busy || !drainDraft.ok}
                           onClick={() => void executeDrain(selectedCell.cell_id)}
                         >
                           {busy ? t("inspector.draining") : t("inspector.confirmDrain")}
@@ -594,6 +659,11 @@ export function Inspector({
                     ? t("detail.leaseLinkActive")
                     : t("detail.leaseLinkInactive")}
                 </span>
+                {selectedLeaseLink?.estimated && (
+                  <span className="lease-estimate-note">
+                    {t("inspector.leaseEstimateNote")}
+                  </span>
+                )}
               </div>
             </div>
           </section>
@@ -773,23 +843,61 @@ export function Inspector({
                 </div>
               </>
             )}
-            {feedback.kind === "drain" && (
+            {(feedback.kind === "drain" || feedback.kind === "undrain") && (
               <>
-                <div className="feedback-title">{t("inspector.feedbackDrainAck")}</div>
-                <div className="feedback-stats">
-                  <div>
-                    <span className="feedback-label">{t("inspector.feedbackCell")}</span>
-                    <span className="feedback-value small">{feedback.cellId}</span>
-                  </div>
-                  <div>
-                    <span className="feedback-label">{t("inspector.feedbackDraining")}</span>
-                    <span className="feedback-value">{String(feedback.response.draining)}</span>
-                  </div>
-                  <div>
-                    <span className="feedback-label">{t("inspector.feedbackNotifiedCell")}</span>
-                    <span className="feedback-value">{String(feedback.response.notified_cell)}</span>
-                  </div>
+                <div className="feedback-title">
+                  {feedback.kind === "drain"
+                    ? t("inspector.feedbackDrainAck")
+                    : t("inspector.feedbackUndrainAck")}
                 </div>
+                {feedbackCellSummary && (
+                  <>
+                    <div className="feedback-stats">
+                      <div>
+                        <span className="feedback-label">
+                          {t("inspector.feedbackActiveSplices")}
+                        </span>
+                        <span className="feedback-value">
+                          {formatCount(feedbackCellSummary.activeSplices)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="feedback-label">
+                          {t("inspector.feedbackLeaseCount")}
+                        </span>
+                        <span className="feedback-value">
+                          {formatCount(feedbackCellSummary.leaseCount)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="feedback-label">
+                          {t("inspector.feedbackStaleLeases")}
+                        </span>
+                        <span className="feedback-value">
+                          {formatCount(feedbackCellSummary.staleLeases)}
+                        </span>
+                      </div>
+                    </div>
+                    {feedbackCellSummary.estimated && (
+                      <div className="lease-estimate-note">
+                        {t("inspector.leaseEstimateNote")}
+                      </div>
+                    )}
+                    <div className="feedback-meta">
+                      <span>
+                        {t("inspector.feedbackCell")}: {feedback.cellId}
+                      </span>
+                      <span>
+                        {t("inspector.feedbackDraining")}:{" "}
+                        {String(feedback.response.draining)}
+                      </span>
+                      <span>
+                        {t("inspector.feedbackNotifiedCell")}:{" "}
+                        {String(feedback.response.notified_cell)}
+                      </span>
+                    </div>
+                  </>
+                )}
               </>
             )}
             {feedback.kind === "revoke" && (

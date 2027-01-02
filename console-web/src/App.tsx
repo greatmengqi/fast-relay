@@ -17,7 +17,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { toast } from "sonner";
-import type { AdminStatusResponse, DrainResponse, RevokeResponse } from "./generated";
+import type { AdminStatusResponse, DrainRequest, DrainResponse, RevokeResponse } from "./generated";
 import type { ApiCall, AuthCredential, AuthKind } from "./api";
 import { ApiError, DirectorClient } from "./api";
 import { CommandPalette, type PaletteEntry } from "./components/CommandPalette";
@@ -45,7 +45,9 @@ import {
   type DirectorEnvironment,
 } from "./environments";
 import { getDesktopBridge } from "./desktop";
+import { DEFAULT_DRAIN_DEADLINE_MS, formatGraceSeconds } from "./drainForm";
 import { formatBytesRate, formatClock, formatCompact, formatCount } from "./format";
+import { cellLeaseSummary } from "./linkState";
 import { matchesFilter } from "./fuzzy";
 import {
   appendMetricSample,
@@ -345,14 +347,11 @@ export default function App() {
   }, [pollSeconds, t]);
 
   const drainMutation = useMutation({
-    mutationFn: async (variables: { cellId: string; deadlineMs?: number }) => {
+    mutationFn: async (variables: { cellId: string; request: DrainRequest }) => {
       if (!client) {
         throw new Error(t("error.clientNotConnected"));
       }
-      return client.drain(
-        variables.cellId,
-        variables.deadlineMs === undefined ? {} : { deadline_ms: variables.deadlineMs },
-      );
+      return client.drain(variables.cellId, variables.request);
     },
     onMutate: async (variables) => {
       const queryKey = ["director", baseUrl, "status"] as const;
@@ -369,6 +368,13 @@ export default function App() {
       return { previous };
     },
     onSuccess: (response, variables) => {
+      const snapshot = queryClient.getQueryData<AdminStatusResponse>([
+        "director",
+        baseUrl,
+        "status",
+      ]);
+      const summary = cellLeaseSummary(snapshot, variables.cellId, response);
+      const deadlineMs = variables.request.deadline_ms;
       pushEvent({
         at: Date.now(),
         kind: "action",
@@ -380,22 +386,28 @@ export default function App() {
           cell: variables.cellId,
           draining: String(response.draining),
           notified: String(response.notified_cell),
-          suffix:
-            variables.deadlineMs === undefined ? "" : ` · deadline_ms=${variables.deadlineMs}`,
+          suffix: deadlineMs === undefined ? "" : ` · deadline_ms=${deadlineMs}`,
         },
       });
-      if (variables.deadlineMs !== undefined) {
-        const seconds = Number((variables.deadlineMs / 1000).toFixed(1));
+      const counts = {
+        cell: variables.cellId,
+        activeSplices: summary.activeSplices,
+        leaseCount: summary.leaseCount,
+        staleLeases: summary.staleLeases,
+      };
+      if (deadlineMs === 0) {
+        toast.success(t("toast.drainRequestedImmediate", counts));
+      } else if (deadlineMs !== undefined) {
         toast.success(
           t("toast.drainRequested", {
-            cell: variables.cellId,
-            seconds: String(seconds),
+            ...counts,
+            seconds: formatGraceSeconds(deadlineMs),
           }),
         );
       } else {
         toast.success(
           t("toast.drainSuccess", {
-            cell: variables.cellId,
+            ...counts,
             notified: String(response.notified_cell),
           }),
         );
@@ -420,6 +432,75 @@ export default function App() {
         detailParams: { message },
       });
       toast.error(t("toast.drainFailed", { cell: variables.cellId, message }));
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+    },
+  });
+
+  const undrainMutation = useMutation({
+    mutationFn: async (cellId: string) => {
+      if (!client) {
+        throw new Error(t("error.clientNotConnected"));
+      }
+      return client.undrain(cellId);
+    },
+    onMutate: async (cellId) => {
+      const queryKey = ["director", baseUrl, "status"] as const;
+      await queryClient.cancelQueries({ queryKey });
+      const previous = queryClient.getQueryData<AdminStatusResponse>(queryKey);
+      if (previous) {
+        queryClient.setQueryData<AdminStatusResponse>(queryKey, {
+          ...previous,
+          cells: previous.cells.map((cell) =>
+            cell.cell_id === cellId ? { ...cell, draining: false } : cell,
+          ),
+        });
+      }
+      return { previous };
+    },
+    onSuccess: (response, cellId) => {
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "ok",
+        code: "API_UNDRAIN",
+        target: cellId,
+        detailKey: "event.detail.actionUndrain",
+        detailParams: {
+          cell: cellId,
+          draining: String(response.draining),
+          notified: String(response.notified_cell),
+        },
+      });
+      toast.success(
+        t("toast.undrainSuccess", {
+          cell: cellId,
+          notified: String(response.notified_cell),
+        }),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
+    },
+    onError: (error, cellId, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(
+          ["director", baseUrl, "status"],
+          context.previous,
+        );
+      }
+      const message = errorText(error, locale);
+      pushEvent({
+        at: Date.now(),
+        kind: "action",
+        level: "danger",
+        code: "API_ERROR",
+        target: cellId,
+        detailKey: "event.detail.actionUndrainFailed",
+        detailParams: { message },
+      });
+      if (error instanceof ApiError && error.status === 404) {
+        toast.error(t("toast.undrainUnsupported"));
+      } else {
+        toast.error(t("toast.undrainFailed", { cell: cellId, message }));
+      }
       void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
     },
   });
@@ -481,9 +562,15 @@ export default function App() {
   });
 
   const handleDrain = useCallback(
-    async (cellId: string, deadlineMs?: number): Promise<DrainResponse> =>
-      drainMutation.mutateAsync({ cellId, deadlineMs }),
+    async (cellId: string, request: DrainRequest): Promise<DrainResponse> =>
+      drainMutation.mutateAsync({ cellId, request }),
     [drainMutation],
+  );
+
+  const handleUndrain = useCallback(
+    async (cellId: string): Promise<DrainResponse> =>
+      undrainMutation.mutateAsync(cellId),
+    [undrainMutation],
   );
 
   const handleRevoke = useCallback(
@@ -504,10 +591,26 @@ export default function App() {
         return;
       }
       void drainMutation
-        .mutateAsync({ cellId, deadlineMs: 5000 })
+        .mutateAsync({
+          cellId,
+          request: { deadline_ms: DEFAULT_DRAIN_DEADLINE_MS },
+        })
         .catch(() => undefined);
     },
     [drainMutation, statusData, t],
+  );
+
+  const quickUndrain = useCallback(
+    (cellId: string) => {
+      setSelected({ kind: "cell", id: cellId });
+      const cell = statusData?.cells.find((item) => item.cell_id === cellId);
+      if (cell && !cell.draining) {
+        toast.info(t("toast.undrainAlready", { cell: cellId }));
+        return;
+      }
+      void undrainMutation.mutateAsync(cellId).catch(() => undefined);
+    },
+    [statusData, t, undrainMutation],
   );
 
   const quickRevokeLease = useCallback(
@@ -1280,6 +1383,7 @@ export default function App() {
             onActivatePanel={setActivePanel}
             onSelect={setSelected}
             onDrain={quickDrain}
+            onUndrain={quickUndrain}
             onRevokeLease={quickRevokeLease}
             onRevokeEndpoint={quickRevokeEndpoint}
           />
@@ -1320,6 +1424,7 @@ export default function App() {
                 cellMetrics={cellMetrics}
                 onClose={() => setSelected(null)}
                 onDrain={handleDrain}
+                onUndrain={handleUndrain}
                 onRevoke={handleRevoke}
               />
             </SheetContent>
