@@ -1,0 +1,51 @@
+name: TLA+
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "spec/tla/**"
+      - "scripts/run-tla-check.sh"
+      - ".github/workflows/tla.yml"
+  pull_request:
+    paths:
+      - "spec/tla/**"
+      - "scripts/run-tla-check.sh"
+      - ".github/workflows/tla.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tla-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tlc:
+    name: TLC model checking
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Model-check every specification and every mutant
+        env:
+          TLA_CACHE_DIR: ${{ runner.temp }}/tla-tools
+          TLA_LOG_DIR: ${{ runner.temp }}/tlc-logs
+        run: bash scripts/run-tla-check.sh
+
+      - name: Upload TLC logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlc-logs
+          path: ${{ runner.temp }}/tlc-logs
+          if-no-files-found: ignore

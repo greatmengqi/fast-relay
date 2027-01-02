@@ -1,0 +1,6 @@
+# TLC and Toolbox output when a model is run by hand from this directory
+states/
+*.toolbox/
+*_TTrace_*
+*.dump
+*.dot
