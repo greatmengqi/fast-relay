@@ -91,7 +91,9 @@ owner-only permissions. Cells follow the published set (`JwksVerifier`):
   about as soon as the Director answers.
 - `Loaded`: refresh in the background; after a failed fetch wait
   `jwks_retry_cooldown_ms`. A cached set is trusted for `jwks_max_stale_ms`
-  after it was last served.
+  after it was last served, which must cover `jwks_refresh_interval_ms` plus
+  `jwks_request_timeout_ms`: otherwise a Cell would go stale, and not ready,
+  before each refresh its Director answers.
 - A token whose key is not in a set the Director did serve is refused
   (`unknown_key`). When no fresh set could be obtained the token is *not judged*
   (`keys_unavailable`, 503): callers retry instead of discarding a credential.
@@ -112,7 +114,10 @@ ticket lease.
 - Candidates are the healthy, ready, non-draining Cells that admit the host
   (§7.3), below `max_hosts` and capacity. The one with the fewest assigned
   hosts wins, then the lowest load, then a rendezvous hash, so idle hosts
-  spread instead of piling onto the first Cell.
+  spread instead of piling onto the first Cell. A Cell's hosts are counted
+  from the routes, and counted again under the chosen Cell's placement lock
+  before the route is written, so placements of different hosts that run
+  together cannot put more than `max_hosts` on it.
 - No admissible Cell, or all of them full, is `503` with `Retry-After`: a host
   never treats it as a verdict on its credential.
 - The epoch only grows: it is the maximum of the durable row and any epoch a
@@ -289,19 +294,26 @@ side finishes, after delivering what was already sent.
 
 1. The revocation is committed to the database first. From then on the lease is
    refused everywhere.
-2. The Director pushes it to every Cell concurrently (`revoke_concurrency`),
-   each under `revoke_cell_timeout_ms`, healthy Cells first. The pushes are
-   detached from the request: it answers after `revoke_budget_ms` at the latest
-   and lists the Cells that had not confirmed (`unconfirmed_cells`).
+2. The Director pushes it to every healthy Cell, `revoke_concurrency` at a
+   time, each under `revoke_cell_timeout_ms`. The pushes are detached from the
+   request: it answers after `revoke_budget_ms` at the latest and lists the
+   Cells that had not confirmed (`unconfirmed_cells`), among them every Cell
+   that was not healthy and was not pushed to.
 3. Every heartbeat carries a window of the leases the Cell is running. The
    answer names those that were revoked, and the Cell closes them (`4001`). A
    lost push is therefore applied within a few heartbeats. Revoked is told apart
    from merely expired, so a long-running splice whose lease expired is not cut.
+   The verdict is read from the lease row while it exists. An endpoint
+   revocation also ends splices whose lease had already expired or whose row is
+   gone; only for those are the issue and revocation times compared, because
+   the two are stamped by different Directors' clocks and say nothing reliable
+   about a lease issued within moments of the revocation.
 
 Revoking an endpoint ends its splices and leases but leaves the host seated.
 `POST /v1/admin/tokens/revoke` revokes a `host_base` credential by `jti`:
 Directors refuse it at `/v1/assign`, and Cells check it when it is presented
-directly or as a renewal. Revocations are kept for `revocation_retention_ms`.
+directly or as a renewal. Revocations are kept for `revocation_retention_ms`,
+and with them the lease rows they are judged against.
 
 ## 7. Drain, readiness and admission
 
@@ -373,7 +385,8 @@ advisory lock, so one Director runs it at a time, and skips rows a heartbeat
 holds instead of waiting on them.
 
 **Maintenance** removes the placements of Cells that stayed away past
-`dead_cell_retention_ms`, expired leases, and revocations past their retention.
+`dead_cell_retention_ms`, revocations past their retention, and expired leases
+that no retained revocation is judged against.
 
 ## 9. Configuration
 
@@ -439,3 +452,11 @@ not on every attempt.
 - A raw splice cannot half-close. Use `mux_v1` for protocols that need it.
 - Control protocol 2 and its token format do not interoperate with earlier
   builds; see the upgrade note in the README.
+
+## 13. Formal models
+
+`spec/tla/` holds TLA+ models of placement and fencing, Cell evacuation,
+revocation, the admission selector and the key follower, written against the
+functions named above and checked by TLC in CI. Its README maps each model onto
+the code, lists what each proves and assumes, and names the tests that hold the
+code to them.

@@ -84,7 +84,9 @@ flowchart LR
 - `Unloaded`（从未拉取成功）：用很短、逐次翻倍的间隔重试（`jwks_initial_backoff_*`），
   所以先于 Director 启动的 Cell 在 Director 开始应答后几乎立刻就绪。
 - `Loaded`：后台刷新；拉取失败后等待 `jwks_retry_cooldown_ms`。缓存的密钥集自最后一次
-  成功拉取起最多信任 `jwks_max_stale_ms`。
+  成功拉取起最多信任 `jwks_max_stale_ms`；它必须覆盖 `jwks_refresh_interval_ms` 加上
+  `jwks_request_timeout_ms`，否则即使 Director 应答了每一次刷新，Cell 也会在每次刷新前
+  过期并变为未就绪。
 - token 的密钥不在 Director 确实返回过的密钥集里时被拒绝（`unknown_key`）。拿不到新密钥集时
   token **不被判定**（`keys_unavailable`，503）：调用方应重试，而不是丢弃凭证。
 - 不是格式正确、非空的 ES256 密钥集的应答，永远不会替换最后一份可用的密钥集。并发的校验
@@ -100,6 +102,8 @@ flowchart LR
 - 路由是**粘性**的。续期（`reconnect: false`）总是返回当前的 Cell 与 epoch。重连时只要
   该 Cell 存活且未在 drain，也保持不变；否则 Host 被移走，epoch 恰好加一。
 - 候选是健康、就绪、未 drain 且准入该 Host（§7.3）的 Cell，并且低于 `max_hosts` 与容量。
+  Cell 上的 Host 数由路由计数得出，并在写入路由之前、在所选 Cell 的安置锁之下重新计数，
+  因此同时进行的不同 Host 的安置不会让它超过 `max_hosts`。
   已分配 Host 最少的优先，其次是负载最低的，最后用 rendezvous 哈希决定，因此空闲 Host
   会分散开，而不是堆在第一个 Cell 上。
 - 没有可准入的 Cell 或全部已满时返回 `503` 与 `Retry-After`：Host 绝不会把它当作对自己
@@ -250,16 +254,19 @@ Dialer 与 Host 通过 splice 运行 Noise `XX`（`Noise_XX_25519_ChaChaPoly_SHA
 `POST /v1/admin/revoke` 指定一个 endpoint 或一个 lease。
 
 1. 吊销先提交到数据库。此后该 lease 在任何地方都被拒绝。
-2. Director 并发地推送给所有 Cell（`revoke_concurrency`），每个推送受
-   `revoke_cell_timeout_ms` 限制，健康的 Cell 优先。推送与请求的生命周期脱钩：请求最迟在
-   `revoke_budget_ms` 后返回，并列出尚未确认的 Cell（`unconfirmed_cells`）。
+2. Director 推送给所有健康的 Cell，同时最多 `revoke_concurrency` 个，每个推送受
+   `revoke_cell_timeout_ms` 限制。推送与请求的生命周期脱钩：请求最迟在
+   `revoke_budget_ms` 后返回，并列出尚未确认的 Cell（`unconfirmed_cells`），其中包括
+   所有不健康、因而没有被推送的 Cell。
 3. 每次心跳都携带 Cell 正在运行的一批 lease。应答里指出其中已被吊销的，Cell 随即关闭它们
    （`4001`）。因此丢失的推送会在几次心跳内被补上。“已吊销”与“只是过期”被区分开，lease
-   已过期但仍在运行的长连接不会被误杀。
+   已过期但仍在运行的长连接不会被误杀。只要 lease 行还在，结论就从行上读取。endpoint
+   级吊销也会结束 lease 已过期或行已不存在的 splice；只有对这些才比较签发时间与吊销时间，
+   因为两者由不同 Director 的时钟打戳，对吊销前后片刻内签发的 lease 说明不了先后。
 
 吊销 endpoint 会结束它的 splice 与 lease，但 Host 仍然在座。`POST /v1/admin/tokens/revoke`
 按 `jti` 吊销 `host_base` 凭证：Director 在 `/v1/assign` 拒绝它，Cell 在它被直接出示或用于
-续期时进行核对。吊销记录保留 `revocation_retention_ms`。
+续期时进行核对。吊销记录保留 `revocation_retention_ms`，用来判断它们的 lease 行也随之保留。
 
 ## 7. Drain、就绪与准入
 
@@ -315,8 +322,8 @@ Cell 持有可用的校验密钥且没有在 drain。Director 的探测同一时
 是固定的，与 endpoint 数量无关（用 `unnest` 做集合操作）。维护任务先取 advisory lock，
 所以同一时刻只有一个 Director 在运行它；遇到被心跳持有的行会跳过，而不是等待。
 
-**维护**会移除离开超过 `dead_cell_retention_ms` 的 Cell 的放置记录、过期的 lease，以及超过
-保留期的吊销记录。
+**维护**会移除离开超过 `dead_cell_retention_ms` 的 Cell 的放置记录、超过保留期的吊销记录，
+以及不再被任何保留中的吊销用来判断的过期 lease。
 
 ## 9. 配置
 
@@ -370,3 +377,9 @@ Cell 持有可用的校验密钥且没有在 drain。Director 的探测同一时
   “活跃”是根据路由与 Cell 的计数推断出来的。
 - raw splice 不能半关闭。需要半关闭的协议请使用 `mux_v1`。
 - 控制协议 2 及其 token 格式与更早的构建不互通；见 README 中的升级说明。
+
+## 13. 形式化模型
+
+`spec/tla/` 里是安置与隔离、Cell 撤离、吊销、准入选择器和密钥跟随器的 TLA+ 模型，对照
+上文提到的函数写成，并在 CI 中由 TLC 检查。它的 README 把每个模型对应到代码，列出每个
+模型证明了什么、假设了什么，并指出把代码约束到模型上的测试。
