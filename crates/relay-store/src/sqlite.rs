@@ -318,6 +318,17 @@ impl_dialect! {
             })
         }
 
+        fn lock_host_slots(&self, c: &mut Self::Conn, cell_id: &str) -> impl Future<Output = Sql<u32>> + Send {
+            timed(self.limit(), async move {
+                // The transaction already holds SQLite's single write lock.
+                let row = sqlx::query("SELECT count(*) AS assigned_routes FROM routes WHERE cell_id = $1")
+                    .bind(cell_id)
+                    .fetch_one(&mut **c)
+                    .await?;
+                small(&row, "assigned_routes")
+            })
+        }
+
         fn revoked_among(&self, c: &mut Self::Conn, active: &[ActiveLease]) -> impl Future<Output = Sql<Vec<String>>> + Send {
             timed(self.limit(), async move {
                 let rows: Vec<serde_json::Value> = active

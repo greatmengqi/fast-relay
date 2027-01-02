@@ -35,6 +35,8 @@ use crate::{PoolSettings, StoreError};
 
 /// Advisory lock key that lets one Director at a time run maintenance.
 const MAINTENANCE_LOCK_KEY: i64 = 0x6661_7374_7265_6c02;
+/// Class of the two-key advisory locks that serialize placements onto one Cell.
+const HOST_SLOTS_LOCK_CLASS: i32 = 0x6672_0001;
 /// How much longer than the server-side statement timeout the client waits for a reply.
 const READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(2);
 
@@ -346,6 +348,24 @@ impl_dialect! {
                 .execute(&mut **c)
                 .await
                 .map(|_| ())
+            })
+        }
+
+        fn lock_host_slots(&self, c: &mut Self::Conn, cell_id: &str) -> impl Future<Output = Sql<u32>> + Send {
+            timed(self.limit(), async move {
+                // An advisory lock, not the Cell's row: heartbeats hold that row and then
+                // wait for endpoint mutexes, which a placement already holds.
+                sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+                    .bind(HOST_SLOTS_LOCK_CLASS)
+                    .bind(cell_id)
+                    .execute(&mut **c)
+                    .await?;
+                // A statement of its own, so it sees what the previous holder committed.
+                let row = sqlx::query("SELECT count(*) AS assigned_routes FROM routes WHERE cell_id = $1")
+                    .bind(cell_id)
+                    .fetch_one(&mut **c)
+                    .await?;
+                small(&row, "assigned_routes")
             })
         }
 

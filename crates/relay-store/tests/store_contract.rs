@@ -57,6 +57,7 @@ contract!(
     route_epoch_is_monotonic_and_a_late_report_cannot_lower_it,
     a_reported_seat_epoch_above_the_row_raises_the_next_epoch,
     concurrent_assigns_for_one_endpoint_settle_on_one_placement,
+    concurrent_placements_of_different_hosts_never_exceed_max_hosts,
     assign_is_atomic_when_its_last_write_fails,
     admission_states_gate_fresh_and_migrating_hosts,
     resolve_tells_unknown_offline_and_unavailable_apart,
@@ -740,6 +741,57 @@ async fn concurrent_assigns_for_one_endpoint_settle_on_one_placement(t: TestStor
             .unwrap(),
         8
     );
+}
+
+async fn concurrent_placements_of_different_hosts_never_exceed_max_hosts(t: TestStore) {
+    // Each placement holds only its own endpoint's mutex. Counting a Cell's
+    // hosts and writing the route must still be one step, or every placement
+    // that read the count before the others committed lands on the same Cell.
+    for round in 0..3_u64 {
+        let store = t.store.clone();
+        let (small, roomy) = (format!("small-{round}"), format!("roomy-{round}"));
+        for (id, max_hosts) in [(&small, 2), (&roomy, 3)] {
+            let mut cell = FakeCell::new(id);
+            cell.max_hosts = max_hosts;
+            cell.beat(store.as_ref(), NOW).await;
+        }
+        let asks = (0..12).map(|host| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                assign(
+                    store.as_ref(),
+                    &format!("host-{round}-{host}"),
+                    true,
+                    NOW + 1,
+                )
+                .await
+            })
+        });
+        let outcomes: Vec<AssignOutcome> = futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let placed_hosts = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, AssignOutcome::Assigned { .. }))
+            .count();
+        let refused = outcomes
+            .iter()
+            .filter(|outcome| **outcome == AssignOutcome::CapacityExhausted)
+            .count();
+        assert_eq!((placed_hosts, refused), (5, 7), "round {round}");
+        let loads: Vec<(String, u32)> = store
+            .list_cells()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|cell| cell.cell_id == small || cell.cell_id == roomy)
+            .map(|cell| (cell.cell_id, cell.assigned_routes))
+            .collect();
+        assert_eq!(loads, [(roomy, 3), (small, 2)], "round {round}");
+        // The Cells of this round are full for good; the next round brings its own.
+    }
 }
 
 async fn assign_is_atomic_when_its_last_write_fails(t: TestStore) {
