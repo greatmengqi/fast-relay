@@ -486,27 +486,38 @@ impl PostgresStore {
         if let Some(idle) = settings.idle_session_timeout {
             session.push(("idle_session_timeout", millis(idle)));
         }
-        let options = PgConnectOptions::from_str(url)
+        let unbounded = PgConnectOptions::from_str(url)
             .map_err(|error| {
                 StoreError::Config(format!(
                     "invalid database url {redacted:?}: {}",
                     scrub(&error, url)
                 ))
             })?
-            .application_name("fast-relay")
-            .options(session);
+            .application_name("fast-relay");
+        let cannot_connect = |error: sqlx::Error| {
+            StoreError::Config(format!(
+                "cannot connect to {redacted:?}: {}",
+                scrub(&error, url)
+            ))
+        };
         let pool = PgPoolOptions::new()
             .max_connections(settings.max_connections.get())
             .acquire_timeout(settings.acquire_timeout)
-            .connect_with(options)
+            .connect_with(unbounded.clone().options(session))
             .await
-            .map_err(|error| {
-                StoreError::Config(format!(
-                    "cannot connect to {redacted:?}: {}",
-                    scrub(&error, url)
-                ))
-            })?;
-        migrate(&pool).await?;
+            .map_err(cannot_connect)?;
+        // A schema change is not a request. It runs on a connection of its own
+        // without the statement and lock timeouts, since the limits that bound a
+        // request would abort a migration on a slow or busy database.
+        let migration = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(settings.acquire_timeout)
+            .connect_with(unbounded)
+            .await
+            .map_err(cannot_connect)?;
+        let migrated = migrate(&migration).await;
+        migration.close().await;
+        migrated?;
         let read_limit = settings
             .statement_timeout
             .saturating_add(READ_TIMEOUT_MARGIN);

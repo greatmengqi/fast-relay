@@ -984,6 +984,61 @@ async fn directors_starting_together_migrate_one_after_another() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires FAST_RELAY_TEST_POSTGRES_URL"]
+async fn a_schema_migration_is_not_cut_short_by_the_timeouts_that_bound_requests() {
+    let url = fresh_postgres_database().await;
+    // Every schema statement in this database takes 50 ms, so creating the
+    // schema takes many times the statement timeout below.
+    let mut admin = admin(&url).await;
+    run(
+        &mut admin,
+        "CREATE FUNCTION slow_ddl() RETURNS event_trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(0.05); END $$",
+    )
+    .await;
+    run(
+        &mut admin,
+        "CREATE EVENT TRIGGER slow_ddl ON ddl_command_start EXECUTE FUNCTION slow_ddl()",
+    )
+    .await;
+
+    // The shortest limits the settings allow.
+    let tight = PoolSettings {
+        max_connections: NonZeroU32::MIN,
+        statement_timeout: Duration::from_millis(50),
+        lock_timeout: Duration::from_millis(10),
+        ..PoolSettings::default()
+    };
+    let store = PostgresStore::connect(&url, &tight)
+        .await
+        .expect("the migration was cut short by a request timeout");
+    run(&mut admin, "DROP EVENT TRIGGER slow_ddl").await;
+    assert!(
+        scalar(
+            &mut admin,
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = 'cells'"
+        )
+        .await
+            == 1
+    );
+
+    // The limits were lifted for the migration only: requests on the pool are still bound by them.
+    let shown = transaction!(store, RetryPolicy::ONCE, |tx| {
+        let backend = tx.backend();
+        tx.run(async |conn| {
+            Ok(backend
+                .guard(sqlx::query("SHOW statement_timeout").fetch_one(&mut **conn))
+                .await?
+                .get::<String, _>(0))
+        })
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(shown, "50ms");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FAST_RELAY_TEST_POSTGRES_URL"]
 async fn pool_settings_reach_every_session_and_bound_waiting_for_a_connection() {
     let settings = PoolSettings {
         max_connections: NonZeroU32::MIN,
