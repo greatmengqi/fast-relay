@@ -465,6 +465,30 @@ fn every_bound_names_the_setting_that_broke_it() {
 }
 
 #[test]
+fn a_cached_key_set_is_trusted_at_least_until_the_refresh_that_replaces_it() {
+    // With a shorter trust window a Cell goes stale, and reports itself not
+    // ready, before each refresh lands, although its Director answers them all.
+    let default = ServerConfig::default();
+    let shortest = default.jwks_refresh_interval_ms + default.jwks_request_timeout_ms;
+    let trusted_for = |jwks_max_stale_ms| ServerConfig {
+        jwks_max_stale_ms,
+        ..ServerConfig::default()
+    };
+    trusted_for(shortest).validate().unwrap();
+    let error = message(trusted_for(shortest - 1).validate());
+    assert!(
+        error.contains("jwks_max_stale_ms") && error.contains(&shortest.to_string()),
+        "{error}"
+    );
+    // The bound moves with the refresh it has to cover.
+    let slow_refresh = ServerConfig {
+        jwks_refresh_interval_ms: default.jwks_max_stale_ms,
+        ..ServerConfig::default()
+    };
+    assert!(message(slow_refresh.validate()).contains("jwks_max_stale_ms"));
+}
+
+#[test]
 fn roles_and_lists_read_the_forms_operators_write() {
     assert_eq!("CELL".parse::<Role>().unwrap(), Role::Cell);
     assert_eq!(
