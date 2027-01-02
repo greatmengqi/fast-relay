@@ -25,7 +25,7 @@ import { ConnectionDialog } from "./components/ConnectionDialog";
 import { DetailTables } from "./components/DetailTables";
 import { Inspector } from "./components/Inspector";
 import { LanguageToggle } from "./components/LanguageToggle";
-import { Topology } from "./components/Topology";
+import { Topology, type CellMetricView } from "./components/Topology";
 import { Workbench } from "./components/Workbench";
 import { Sheet, SheetContent } from "./components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
@@ -119,6 +119,7 @@ export default function App() {
   const [apiCalls, setApiCalls] = useState<ApiCall[]>([]);
   const [metricRows, setMetricRows] = useState<PrometheusRow[]>([]);
   const [rawMetrics, setRawMetrics] = useState("");
+  const [cellMetrics, setCellMetrics] = useState<Record<string, CellMetricView>>({});
   const [filters, setFilters] = useState<Record<TablePanel, string>>({
     cells: "",
     routes: "",
@@ -131,6 +132,10 @@ export default function App() {
   const prevStatusRef = useRef<AdminStatusResponse | null>(null);
   const diffStateRef = useRef<DiffState>(createDiffState());
   const eventIdRef = useRef(1);
+  const cellMetricsPrevRef = useRef<{
+    at: number;
+    totals: Record<string, number>;
+  } | null>(null);
 
   const pushEvent = useCallback((draft: EventDraft) => {
     const event: LiveEvent = { id: eventIdRef.current++, ...draft };
@@ -270,12 +275,37 @@ export default function App() {
     setMetricRows(bundle.rows);
     setRawMetrics(bundle.rawMetrics);
     setLastSync(now);
+
+    const previous = cellMetricsPrevRef.current;
+    const totals: Record<string, number> = {};
+    const nextCellMetrics: Record<string, CellMetricView> = {};
+    for (const scrape of bundle.cellScrapes) {
+      const parsed = parsePrometheus(scrape.text);
+      totals[scrape.cellId] = parsed.bytesTotal;
+      const previousBytes = previous?.totals[scrape.cellId];
+      const elapsedSeconds = previous
+        ? Math.max((now - previous.at) / 1000, 0.001)
+        : 0;
+      const bytesRate =
+        previous && previousBytes !== undefined
+          ? Math.max(0, (parsed.bytesTotal - previousBytes) / elapsedSeconds)
+          : 0;
+      nextCellMetrics[scrape.cellId] = {
+        bytesTotal: parsed.bytesTotal,
+        bytesRate,
+        controls: parsed.controls,
+      };
+    }
+    cellMetricsPrevRef.current = { at: now, totals };
+    setCellMetrics(nextCellMetrics);
   }, [metricsQuery.data, metricsQuery.dataUpdatedAt]);
 
   useEffect(() => {
     prevStatusRef.current = null;
     diffStateRef.current = createDiffState();
     eventIdRef.current = 1;
+    cellMetricsPrevRef.current = null;
+    setCellMetrics({});
   }, [baseUrl, auth]);
 
   useEffect(() => {
@@ -293,6 +323,8 @@ export default function App() {
     setLastSync(null);
     setMetricRows([]);
     setRawMetrics("");
+    setCellMetrics({});
+    cellMetricsPrevRef.current = null;
     setFilters({ cells: "", routes: "", leases: "" });
     setActivePanel("cells");
     setLowerTab("events");
@@ -321,6 +353,20 @@ export default function App() {
         variables.deadlineMs === undefined ? {} : { deadline_ms: variables.deadlineMs },
       );
     },
+    onMutate: async (variables) => {
+      const queryKey = ["director", baseUrl, "status"] as const;
+      await queryClient.cancelQueries({ queryKey });
+      const previous = queryClient.getQueryData<AdminStatusResponse>(queryKey);
+      if (previous) {
+        queryClient.setQueryData<AdminStatusResponse>(queryKey, {
+          ...previous,
+          cells: previous.cells.map((cell) =>
+            cell.cell_id === variables.cellId ? { ...cell, draining: true } : cell,
+          ),
+        });
+      }
+      return { previous };
+    },
     onSuccess: (response, variables) => {
       pushEvent({
         at: Date.now(),
@@ -337,15 +383,31 @@ export default function App() {
             variables.deadlineMs === undefined ? "" : ` · deadline_ms=${variables.deadlineMs}`,
         },
       });
-      toast.success(
-        t("toast.drainSuccess", {
-          cell: variables.cellId,
-          notified: String(response.notified_cell),
-        }),
-      );
+      if (variables.deadlineMs !== undefined) {
+        const seconds = Number((variables.deadlineMs / 1000).toFixed(1));
+        toast.success(
+          t("toast.drainRequested", {
+            cell: variables.cellId,
+            seconds: String(seconds),
+          }),
+        );
+      } else {
+        toast.success(
+          t("toast.drainSuccess", {
+            cell: variables.cellId,
+            notified: String(response.notified_cell),
+          }),
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
     },
-    onError: (error, variables) => {
+    onError: (error, variables, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(
+          ["director", baseUrl, "status"],
+          context.previous,
+        );
+      }
       const message = errorText(error, locale);
       pushEvent({
         at: Date.now(),
@@ -357,6 +419,7 @@ export default function App() {
         detailParams: { message },
       });
       toast.error(t("toast.drainFailed", { cell: variables.cellId, message }));
+      void queryClient.invalidateQueries({ queryKey: ["director", baseUrl] });
     },
   });
 
@@ -433,9 +496,17 @@ export default function App() {
 
   const quickDrain = useCallback(
     (cellId: string) => {
-      void drainMutation.mutateAsync({ cellId }).catch(() => undefined);
+      setSelected({ kind: "cell", id: cellId });
+      const cell = statusData?.cells.find((item) => item.cell_id === cellId);
+      if (cell?.draining) {
+        toast.info(t("toast.drainAlready", { cell: cellId }));
+        return;
+      }
+      void drainMutation
+        .mutateAsync({ cellId, deadlineMs: 5000 })
+        .catch(() => undefined);
     },
-    [drainMutation],
+    [drainMutation, statusData, t],
   );
 
   const quickRevokeLease = useCallback(
@@ -556,14 +627,16 @@ export default function App() {
         }),
         action: () => setSelected({ kind: "cell", id: cell.cell_id }),
       });
-      entries.push({
-        id: `drain-${cell.cell_id}`,
-        kind: "action",
-        label: t("palette.drainLabel", { id: cell.cell_id }),
-        meta: t("palette.drainMeta", { id: cell.cell_id }),
-        keywords: t("palette.drainKeywords", { id: cell.cell_id }),
-        action: () => quickDrain(cell.cell_id),
-      });
+      if (!cell.draining) {
+        entries.push({
+          id: `drain-${cell.cell_id}`,
+          kind: "action",
+          label: t("palette.drainLabel", { id: cell.cell_id }),
+          meta: t("palette.drainMeta", { id: cell.cell_id }),
+          keywords: t("palette.drainKeywords", { id: cell.cell_id }),
+          action: () => quickDrain(cell.cell_id),
+        });
+      }
     }
     for (const route of status.routes) {
       entries.push({
@@ -1179,6 +1252,7 @@ export default function App() {
                 selected={selected}
                 onSelect={setSelected}
                 nowUnixMs={nowUnixMs}
+                cellMetrics={cellMetrics}
               />
             ) : (
               <div className="topology-empty">{t("topology.loading")}</div>
@@ -1189,6 +1263,8 @@ export default function App() {
             cells={cells}
             routes={routes}
             leases={leases}
+            allCells={status?.cells ?? []}
+            allRoutes={status?.routes ?? []}
             totalCells={status?.cells.length ?? 0}
             totalRoutes={status?.routes.length ?? 0}
             totalLeases={status?.leases?.length ?? 0}

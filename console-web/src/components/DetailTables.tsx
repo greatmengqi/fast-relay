@@ -1,12 +1,15 @@
 import type { CellView, LeaseView, RouteView } from "../generated";
 import { formatClock, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type I18nContextValue } from "../i18n";
+import { leaseLinkInfo } from "../linkState";
 import type { Selection, TablePanel } from "../types";
 
 interface DetailTablesProps {
   cells: CellView[];
   routes: RouteView[];
   leases: LeaseView[];
+  allCells: CellView[];
+  allRoutes: RouteView[];
   totalCells: number;
   totalRoutes: number;
   totalLeases: number;
@@ -44,6 +47,8 @@ export function DetailTables({
   cells,
   routes,
   leases,
+  allCells,
+  allRoutes,
   totalCells,
   totalRoutes,
   totalLeases,
@@ -118,17 +123,27 @@ export function DetailTables({
                   {formatCount(cell.active_splices)}/{formatCount(cell.capacity)}
                 </span>
                 <span className="row-metric muted">{cell.endpoints.length}</span>
-                <button
-                  className="inline-action amber"
-                  disabled={cell.draining}
-                  aria-label={t("detail.drainAria", { id: cell.cell_id })}
-                  onClick={(event) => {
-                    onActivatePanel("cells");
-                    stopAndRun(event, () => onDrain(cell.cell_id));
-                  }}
-                >
-                  {cell.draining ? t("detail.draining") : t("detail.drain")}
-                </button>
+                {cell.draining ? (
+                  <span
+                    className="drain-badge draining"
+                    role="status"
+                    aria-label={t("detail.drainAria", { id: cell.cell_id })}
+                  >
+                    <i className="status-dot draining" />
+                    {t("detail.drainingBadge")}
+                  </span>
+                ) : (
+                  <button
+                    className="inline-action amber"
+                    aria-label={t("detail.drainAria", { id: cell.cell_id })}
+                    onClick={(event) => {
+                      onActivatePanel("cells");
+                      stopAndRun(event, () => onDrain(cell.cell_id));
+                    }}
+                  >
+                    {t("detail.drain")}
+                  </button>
+                )}
               </div>
             );
           })}
@@ -235,6 +250,11 @@ export function DetailTables({
           {leases.length === 0 && <div className="dense-empty">{t("detail.emptyLeases")}</div>}
           {leases.map((lease) => {
             const isSelected = selected?.kind === "lease" && selected.id === lease.lease_id;
+            const link = leaseLinkInfo(lease, allCells, allRoutes);
+            const linkClass = link.active ? "active" : "inactive";
+            const linkLabel = link.active
+              ? t("detail.leaseLinkActive")
+              : t("detail.leaseLinkInactive");
             return (
               <div
                 key={lease.lease_id}
@@ -276,6 +296,10 @@ export function DetailTables({
                 >
                   {t("detail.revoke")}
                 </button>
+                <span className={`lease-row-state ${linkClass}`}>
+                  <i className={`status-dot ${link.active ? "healthy" : "inactive"}`} />
+                  {linkLabel}
+                </span>
               </div>
             );
           })}

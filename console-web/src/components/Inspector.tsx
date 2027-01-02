@@ -9,6 +9,7 @@ import type {
 } from "../generated";
 import { formatAge, formatClock, formatCount, formatTtl, tailId } from "../format";
 import { useI18n, type MessageKey } from "../i18n";
+import { leaseLinkInfo } from "../linkState";
 import type { Selection } from "../types";
 
 type ActionFeedback =
@@ -81,6 +82,9 @@ export function Inspector({
           : undefined;
   const selectedCell: CellView | undefined = cellId
     ? status.cells.find((cell) => cell.cell_id === cellId)
+    : undefined;
+  const selectedLeaseLink = selectedLease
+    ? leaseLinkInfo(selectedLease, status.cells, status.routes)
     : undefined;
 
   const cellStateClass = selectedCell
@@ -392,56 +396,68 @@ export function Inspector({
                   POST /v1/admin/cells/{tailId(selectedCell.cell_id, 10)}/drain
                 </span>
               </div>
-              <p className="section-copy">{t("inspector.drainCopy")}</p>
-              <label className="field-label" htmlFor="drain-deadline">
-                {t("inspector.deadlineMs")}{" "}
-                <span className="field-optional">{t("common.optional")}</span>
-              </label>
-              <input
-                id="drain-deadline"
-                className="text-input"
-                inputMode="numeric"
-                placeholder="5000"
-                value={deadlineMs}
-                onChange={(event) => setDeadlineMs(event.target.value)}
-                disabled={busy}
-              />
-              {!drainArmed ? (
-                <button
-                  className="button amber-outline"
-                  disabled={busy}
-                  onClick={() => setDrainArmed(true)}
-                >
-                  {busy ? t("inspector.working") : t("inspector.drainCellButton")}
-                </button>
-              ) : (
-                <div className="confirm-box amber">
-                  <div className="confirm-title">{t("inspector.secondConfirm")}</div>
-                  <div className="confirm-copy">
-                    {t("inspector.drainConfirmBefore")}
-                    <strong>{selectedCell.cell_id}</strong>
-                    {t("inspector.drainConfirmAfter")}
-                    {deadlineMs.trim()
-                      ? t("inspector.drainConfirmGrace", { ms: deadlineMs.trim() })
-                      : t("inspector.drainConfirmImmediate")}
-                  </div>
-                  <div className="confirm-actions">
-                    <button
-                      className="button amber-solid"
-                      disabled={busy}
-                      onClick={() => void executeDrain(selectedCell.cell_id)}
-                    >
-                      {busy ? t("inspector.draining") : t("inspector.confirmDrain")}
-                    </button>
-                    <button
-                      className="button ghost"
-                      disabled={busy}
-                      onClick={() => setDrainArmed(false)}
-                    >
-                      {t("common.cancel")}
-                    </button>
-                  </div>
+              {selectedCell.draining ? (
+                <div className="drain-in-progress-panel" role="status">
+                  <span className="drain-badge draining large">
+                    <i className="status-dot draining" />
+                    {t("inspector.drainingBadge")}
+                  </span>
+                  <p className="section-copy">{t("inspector.drainingCopy")}</p>
                 </div>
+              ) : (
+                <>
+                  <p className="section-copy">{t("inspector.drainCopy")}</p>
+                  <label className="field-label" htmlFor="drain-deadline">
+                    {t("inspector.deadlineMs")}{" "}
+                    <span className="field-optional">{t("common.optional")}</span>
+                  </label>
+                  <input
+                    id="drain-deadline"
+                    className="text-input"
+                    inputMode="numeric"
+                    placeholder="5000"
+                    value={deadlineMs}
+                    onChange={(event) => setDeadlineMs(event.target.value)}
+                    disabled={busy}
+                  />
+                  {!drainArmed ? (
+                    <button
+                      className="button amber-outline"
+                      disabled={busy}
+                      onClick={() => setDrainArmed(true)}
+                    >
+                      {busy ? t("inspector.working") : t("inspector.drainCellButton")}
+                    </button>
+                  ) : (
+                    <div className="confirm-box amber">
+                      <div className="confirm-title">{t("inspector.secondConfirm")}</div>
+                      <div className="confirm-copy">
+                        {t("inspector.drainConfirmBefore")}
+                        <strong>{selectedCell.cell_id}</strong>
+                        {t("inspector.drainConfirmAfter")}
+                        {deadlineMs.trim()
+                          ? t("inspector.drainConfirmGrace", { ms: deadlineMs.trim() })
+                          : t("inspector.drainConfirmImmediate")}
+                      </div>
+                      <div className="confirm-actions">
+                        <button
+                          className="button amber-solid"
+                          disabled={busy}
+                          onClick={() => void executeDrain(selectedCell.cell_id)}
+                        >
+                          {busy ? t("inspector.draining") : t("inspector.confirmDrain")}
+                        </button>
+                        <button
+                          className="button ghost"
+                          disabled={busy}
+                          onClick={() => setDrainArmed(false)}
+                        >
+                          {t("common.cancel")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </section>
           </>
@@ -526,6 +542,23 @@ export function Inspector({
                 <span className="detail-label">{t("inspector.expires")}</span>
                 <span className="detail-value small">
                   {formatClock(selectedLease.expires_at_unix_ms)}
+                </span>
+              </div>
+              <div className="detail-cell">
+                <span className="detail-label">{t("inspector.linkState")}</span>
+                <span
+                  className={`detail-value small lease-link-state ${
+                    selectedLeaseLink?.active ? "active" : "inactive"
+                  }`}
+                >
+                  <i
+                    className={`status-dot ${
+                      selectedLeaseLink?.active ? "healthy" : "inactive"
+                    }`}
+                  />
+                  {selectedLeaseLink?.active
+                    ? t("detail.leaseLinkActive")
+                    : t("detail.leaseLinkInactive")}
                 </span>
               </div>
             </div>
