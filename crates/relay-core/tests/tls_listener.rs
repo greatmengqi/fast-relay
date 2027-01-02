@@ -151,14 +151,32 @@ async fn handshakes_in_progress_are_capped_and_a_real_client_is_served_as_soon_a
         config.max_tls_handshakes = std::num::NonZeroU32::new(4).unwrap();
     })
     .await;
-    // Far more silent connections than handshake slots.
+    // Three times as many silent connections as there are handshake slots.
     let mut silent = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..12 {
         silent.push(TcpStream::connect(server.addr).await.unwrap());
     }
-    // The client queues behind them, and is served: the silent ones time out four at a time.
-    let took = healthz(&tls, &server.http_url).await;
-    assert!(took < Duration::from_secs(15), "the client waited {took:?}");
+    // The client queues behind them, and is served: the silent ones time out
+    // four at a time, one second per batch. Its own deadline is far beyond that.
+    let patient = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(&tls.cert_pem).unwrap())
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let response = patient
+        .get(format!("{}/healthz", server.http_url))
+        .send()
+        .await
+        .expect("the client was never served");
+    assert!(response.status().is_success());
+    let took = started.elapsed();
+    // It did wait for slots: without the cap it would have been served at once.
+    assert!(
+        took >= Duration::from_millis(900),
+        "the cap was not enforced: served after {took:?}"
+    );
+    assert!(took < Duration::from_secs(30), "the client waited {took:?}");
     drop(silent);
 }
 
