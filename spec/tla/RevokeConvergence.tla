@@ -1,249 +1,342 @@
 ------------------------- MODULE RevokeConvergence -------------------------
 (***************************************************************************)
-(* Convergence of lease revocation.                                        *)
+(* Convergence of revocation for one endpoint whose splices run on one     *)
+(* Cell (Home).                                                            *)
 (*                                                                         *)
-(* A revocation is written to the Store first. The Director that took it   *)
-(* then pushes it to every Cell at once; each push is bounded and may be   *)
-(* delivered, dropped, or time out. Independently, every Cell heartbeat    *)
-(* lists the leases of its open splices, and the acknowledgement names the *)
-(* ones that carry a revocation record; the Cell closes those with 4001.   *)
-(* A lease that merely expired is not revoked: its splice lives on.        *)
+(* Code this follows (crates/):                                            *)
+(*   relay-store/src/portable.rs  revoke_lease, revoke_endpoint            *)
+(*   relay-store/src/postgres.rs  revoked_among, purge (and sqlite.rs)     *)
+(*   relay-store/src/engine.rs    heartbeat_tx, judge_lease                *)
+(*   relay-core/src/director/admin.rs  revoke, fan_out_revoke, push_revoke *)
+(*   relay-core/src/cell/mod.rs   heartbeat_request, heartbeat_once, kick, *)
+(*                                 apply_revoke                            *)
 (*                                                                         *)
-(* Revocation records are kept for a retention window and then collected.  *)
-(* The window is longer than a live Cell's heartbeat round trip, so the    *)
-(* model represents it by that guarantee: a record may be collected once   *)
-(* its lease has expired and every Cell that is not crashed has completed  *)
-(* a heartbeat round trip begun after the record was written.              *)
+(* A revocation names the endpoint or one lease. It is committed first:    *)
+(* the rows of the leases it covers that are still live are marked, and a  *)
+(* revocation record is written. The Director then pushes it to the        *)
+(* healthy Cells, at most PushConcurrency at a time, each push ending by   *)
+(* its deadline at the latest. Independently, every heartbeat of a Cell    *)
+(* lists its running splices with the issue time of their leases, and the  *)
+(* answer names the revoked ones, which the Cell closes with 4001.         *)
 (*                                                                         *)
-(* Abstractions: Directors are stateless, so any of them answers a         *)
-(* heartbeat from the Store alone and a Director crash only loses its own  *)
-(* pushes; a heartbeat exchange is lost only when its Cell faults.         *)
+(* Which of the listed leases are revoked is read from the lease row while *)
+(* it exists. An endpoint revocation also ends splices whose lease had     *)
+(* already expired, or whose row is gone; for those the issue time is      *)
+(* compared with the revocation time. The two stamps come from different   *)
+(* Directors' clocks, and a millisecond holds more than one event, so for  *)
+(* a lease issued close to the revocation their order is not the order of  *)
+(* the events. Maintenance therefore keeps a lease row for as long as a    *)
+(* retained revocation could be mistaken about it.                         *)
+(*                                                                         *)
+(* Abstractions: one revocation per behaviour; Directors are stateless, so *)
+(* a Director crash only loses its pushes; stamps are modelled by the one  *)
+(* fact the rule reads, whether a lease's issue stamp is at or before the  *)
+(* revocation's, which is certain for a lease that expired before the      *)
+(* revocation and arbitrary for one issued close to it; the retention      *)
+(* window is longer than a live Cell's heartbeat round trip and is         *)
+(* modelled by that guarantee. A push closes every splice of the endpoint  *)
+(* that is on the Cell when it lands, also one admitted since the          *)
+(* revocation; only reconciliation tells them apart.                       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    Directors,
     Cells,
+    Home,                     \* the Cell that runs the endpoint's splices
+    MayHang,                  \* Cells that may stop answering for good
     Leases,
-    MaxFaults,                    \* Cell faults the environment injects
+    LateLeases,               \* leases only resolved after the revocation
+    PushConcurrency,          \* revoke_concurrency
+    MaxFaults,                \* Cell faults the environment injects
     \* Protocol rules: TRUE is the protocol, a *_Buggy_* configuration clears one.
-    ReconcileOnHeartbeat,         \* the acknowledgement carries revoked_lease_ids
-    ReconcileByRevocationRecord,  \* ... chosen by revocation record, not by "no longer live"
-    ConcurrentFanOut,             \* pushes to different Cells do not wait for each other
-    CollectAfterRetention         \* records outlive the retention window
+    ReconcileOnHeartbeat,     \* the heartbeat answer carries revoked_lease_ids
+    ReconcileByRevocation,    \* ... chosen by revocation, not by "no longer live"
+    ReconcileReadsLeaseRow,   \* revoked_among reads the lease row before it compares stamps
+    PurgeKeepsJudgedRows,     \* purge keeps a row a retained revocation is judged against
+    PushHasDeadline,          \* a push ends by revoke_cell_timeout_ms
+    CollectAfterRetention     \* revocation records outlive the retention window
 
 ASSUME
-    /\ IsFiniteSet(Directors) /\ IsFiniteSet(Cells) /\ IsFiniteSet(Leases)
-    /\ MaxFaults \in Nat
-    /\ {ReconcileOnHeartbeat, ReconcileByRevocationRecord, ConcurrentFanOut,
-        CollectAfterRetention} \subseteq BOOLEAN
+    /\ IsFiniteSet(Cells) /\ IsFiniteSet(Leases)
+    /\ Home \in Cells /\ MayHang \subseteq Cells \ {Home}
+    /\ LateLeases \subseteq Leases
+    /\ PushConcurrency \in Nat \ {0} /\ MaxFaults \in Nat
+    /\ {ReconcileOnHeartbeat, ReconcileByRevocation, ReconcileReadsLeaseRow,
+        PurgeKeepsJudgedRows, PushHasDeadline, CollectAfterRetention} \subseteq BOOLEAN
 
 VARIABLES
-    ttl,          \* Store, per lease: "live" or "expired"
-    revoked,      \* Store: leases with a retained revocation record
-    everRevoked,  \* history: leases that were ever revoked
-    synced,       \* per record: Cells with a full heartbeat round trip since it was written
-    mode,         \* per Cell: "ok", "unreachable", "hung" or "crashed"
-    splice,       \* per Cell and lease: "none", "open" or "evicted" (closed with 4001)
-    hb,           \* per Cell: the heartbeat exchange in progress
-    pushes,       \* revocation pushes not yet finished
+    \* Store
+    row,       \* per lease: "none", "live", "expired", or "purged" (the row is gone)
+    marked,    \* per lease: leases.revoked_at_ms is set
+    revoked,   \* what the revocation names: "none", "endpoint", or a lease
+    record,    \* the revocations row is retained
+    synced,    \* Home completed a heartbeat round trip begun after the record
+    stampLe,   \* per lease: its issue stamp is at or before the revocation's
+    \* Cells
+    mode,      \* per Cell: "ok"; Home also "unreachable" or "crashed"; others "hung"
+    splice,    \* per lease, on Home: "none", "open", "kicked" (push), "evicted" (reconcile)
+    hb,        \* Home's heartbeat exchange in progress
+    \* Director
+    queue,     \* pushes of the fan-out that wait for a slot
+    flying,    \* pushes in flight
+    \* History and environment
+    covered,   \* history: leases the revocation covers
     faults
 
-vars == <<ttl, revoked, everRevoked, synced, mode, splice, hb, pushes, faults>>
+vars == <<row, marked, revoked, record, synced, stampLe, mode, splice, hb, queue,
+          flying, covered, faults>>
 
-Push == [dir : Directors, lease : Leases, cell : Cells]
-Heartbeat == [phase : {"idle", "sent", "acked"},
-              active : SUBSET Leases,   \* active_lease_ids
-              mark : SUBSET Leases,     \* records that already existed when it was sent
-              kill : SUBSET Leases]     \* revoked_lease_ids
-NoHeartbeat == [phase |-> "idle", active |-> {}, mark |-> {}, kill |-> {}]
+Heartbeat == [phase : {"idle", "sent"},
+              active : SUBSET Leases,   \* active_leases
+              late : BOOLEAN]           \* sent after the record was written
+NoHeartbeat == [phase |-> "idle", active |-> {}, late |-> FALSE]
+
+RowPresent(l) == row[l] \in {"live", "expired"}
 
 TypeOK ==
-    /\ ttl \in [Leases -> {"live", "expired"}]
-    /\ revoked \subseteq Leases /\ everRevoked \subseteq Leases
-    /\ synced \in [Leases -> SUBSET Cells]
+    /\ row \in [Leases -> {"none", "live", "expired", "purged"}]
+    /\ marked \in [Leases -> BOOLEAN]
+    /\ revoked \in {"none", "endpoint"} \cup Leases
+    /\ record \in BOOLEAN /\ synced \in BOOLEAN
+    /\ stampLe \in [Leases -> BOOLEAN]
     /\ mode \in [Cells -> {"ok", "unreachable", "hung", "crashed"}]
-    /\ splice \in [Cells -> [Leases -> {"none", "open", "evicted"}]]
-    /\ hb \in [Cells -> Heartbeat]
-    /\ pushes \subseteq Push
+    /\ splice \in [Leases -> {"none", "open", "kicked", "evicted"}]
+    /\ hb \in Heartbeat
+    /\ queue \subseteq Cells /\ flying \subseteq Cells
+    /\ covered \subseteq Leases
     /\ faults \in 0 .. MaxFaults
 
 Init ==
-    /\ ttl = [l \in Leases |-> "live"]
-    /\ revoked = {} /\ everRevoked = {}
-    /\ synced = [l \in Leases |-> {}]
+    /\ row = [l \in Leases |-> "none"]
+    /\ marked = [l \in Leases |-> FALSE]
+    /\ revoked = "none"
+    /\ record = FALSE /\ synced = FALSE
+    /\ stampLe = [l \in Leases |-> FALSE]
     /\ mode = [c \in Cells |-> "ok"]
-    /\ splice = [c \in Cells |-> [l \in Leases |-> "none"]]
-    /\ hb = [c \in Cells |-> NoHeartbeat]
-    /\ pushes = {}
+    /\ splice = [l \in Leases |-> "none"]
+    /\ hb = NoHeartbeat
+    /\ queue = {} /\ flying = {}
+    /\ covered = {}
     /\ faults = 0
 
 (***************************************************************************)
 (* Leases and splices.                                                     *)
 (***************************************************************************)
-\* Lease verify refuses an expired or revoked lease.
-Admit(c, l) ==
-    /\ mode[c] = "ok" /\ splice[c][l] = "none"
-    /\ ttl[l] = "live" /\ l \notin revoked
-    /\ splice' = [splice EXCEPT ![c][l] = "open"]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, mode, hb, pushes, faults>>
+\* /v1/resolve. A lease issued after an endpoint revocation may still be
+\* stamped at or before it: a slower clock, or the same millisecond.
+Issue(l) ==
+    /\ row[l] = "none"
+    /\ l \in LateLeases => revoked # "none"
+    /\ row' = [row EXCEPT ![l] = "live"]
+    /\ \E le \in BOOLEAN :
+          stampLe' = [stampLe EXCEPT ![l] = le /\ revoked = "endpoint" /\ record]
+    /\ UNCHANGED <<marked, revoked, record, synced, mode, splice, hb, queue, flying,
+                   covered, faults>>
 
-Close(c, l) ==
-    /\ splice[c][l] = "open"
-    /\ splice' = [splice EXCEPT ![c][l] = "none"]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, mode, hb, pushes, faults>>
+\* judge_lease refuses an expired or revoked lease.
+Admit(l) ==
+    /\ mode[Home] = "ok" /\ splice[l] = "none"
+    /\ row[l] = "live" /\ ~marked[l]
+    /\ splice' = [splice EXCEPT ![l] = "open"]
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, mode, hb, queue,
+                   flying, covered, faults>>
 
-\* The lease reaches its TTL. Its splices stay open: expiry is not revocation.
+\* The lease reaches its TTL. Its splice stays open: expiry is not revocation.
 NormalLeaseExpiry(l) ==
-    /\ ttl[l] = "live"
-    /\ ttl' = [ttl EXCEPT ![l] = "expired"]
-    /\ UNCHANGED <<revoked, everRevoked, synced, mode, splice, hb, pushes, faults>>
+    /\ row[l] = "live"
+    /\ row' = [row EXCEPT ![l] = "expired"]
+    /\ UNCHANGED <<marked, revoked, record, synced, stampLe, mode, splice, hb, queue,
+                   flying, covered, faults>>
+
+\* purge: an expired row goes, unless a retained revocation is judged against
+\* it: a marked row with its revocation, an unmarked one while an endpoint
+\* revocation is stamped at or after its issue time.
+PurgeLease(l) ==
+    /\ row[l] = "expired"
+    /\ PurgeKeepsJudgedRows =>
+          IF marked[l] THEN ~record
+          ELSE ~(revoked = "endpoint" /\ record /\ stampLe[l])
+    /\ row' = [row EXCEPT ![l] = "purged"]
+    /\ UNCHANGED <<marked, revoked, record, synced, stampLe, mode, splice, hb, queue,
+                   flying, covered, faults>>
 
 (***************************************************************************)
-(* Revocation: durable record, then a concurrent bounded fan-out.          *)
+(* Revocation: the durable record first, then the fan-out.                 *)
 (***************************************************************************)
-Revoke(d, l) ==
-    /\ l \notin everRevoked
-    /\ revoked' = revoked \cup {l}
-    /\ everRevoked' = everRevoked \cup {l}
-    /\ pushes' = pushes \cup {[dir |-> d, lease |-> l, cell |-> c] : c \in Cells}
-    /\ UNCHANGED <<ttl, synced, mode, splice, hb, faults>>
+Healthy == {c \in Cells : mode[c] = "ok"}
 
-\* With the rule off the fan-out is one Cell after another, so a push waits
-\* for the same fan-out's push to a Cell that never answers.
-Blocked(p) ==
-    /\ ~ConcurrentFanOut
-    /\ \E q \in pushes :
-          q.dir = p.dir /\ q.lease = p.lease /\ q.cell # p.cell /\ mode[q.cell] = "hung"
+\* revoke_endpoint. A lease that expired before it was issued at least a TTL
+\* earlier, far more than clocks differ; one that is live may have been issued
+\* a moment ago by a faster clock.
+RevokeEndpoint ==
+    /\ revoked = "none"
+    /\ revoked' = "endpoint" /\ record' = TRUE
+    /\ marked' = [l \in Leases |-> row[l] = "live"]
+    /\ covered' = {l \in Leases : row[l] # "none"}
+    /\ \E le \in [Leases -> BOOLEAN] :
+          stampLe' = [l \in Leases |->
+                        IF row[l] \in {"expired", "purged"} THEN TRUE
+                        ELSE row[l] = "live" /\ le[l]]
+    /\ queue' = Healthy /\ flying' = {}
+    /\ UNCHANGED <<row, synced, mode, splice, hb, faults>>
 
-PushDeliver(p) ==
-    /\ p \in pushes /\ ~Blocked(p)
-    /\ mode[p.cell] = "ok"
-    /\ pushes' = pushes \ {p}
-    /\ splice' = [splice EXCEPT ![p.cell][p.lease] = IF @ = "open" THEN "evicted" ELSE @]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, mode, hb, faults>>
+\* revoke_lease.
+RevokeLease(l) ==
+    /\ revoked = "none" /\ row[l] # "none"
+    /\ revoked' = l /\ record' = TRUE
+    /\ marked' = [marked EXCEPT ![l] = row[l] = "live"]
+    /\ covered' = {l}
+    /\ queue' = Healthy /\ flying' = {}
+    /\ UNCHANGED <<row, synced, stampLe, mode, splice, hb, faults>>
 
-\* Dropped by the network, refused by an unreachable Cell, or timed out
-\* against a hung one.
-PushFail(p) ==
-    /\ p \in pushes /\ ~Blocked(p)
-    /\ pushes' = pushes \ {p}
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, mode, splice, hb, faults>>
+\* for_each_concurrent: a push starts when a slot is free.
+PushStart(c) ==
+    /\ c \in queue /\ Cardinality(flying) < PushConcurrency
+    /\ queue' = queue \ {c}
+    /\ flying' = flying \cup {c}
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, mode, splice, hb,
+                   covered, faults>>
 
-\* A Director holds nothing but its own pushes.
-DirectorCrash(d) ==
-    /\ \E p \in pushes : p.dir = d
-    /\ pushes' = {p \in pushes : p.dir # d}
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, mode, splice, hb, faults>>
+\* apply_revoke: the Cell closes the splices the push names.
+PushDeliver(c) ==
+    /\ c \in flying /\ mode[c] = "ok"
+    /\ flying' = flying \ {c}
+    /\ splice' = IF c # Home THEN splice
+                 ELSE [l \in Leases |->
+                         IF splice[l] = "open" /\ (revoked = "endpoint" \/ revoked = l)
+                           THEN "kicked" ELSE splice[l]]
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, mode, hb, queue,
+                   covered, faults>>
+
+\* Dropped by the network, refused, or cut off at its deadline.
+PushFail(c) ==
+    /\ c \in flying
+    /\ PushHasDeadline \/ mode[c] # "hung"
+    /\ flying' = flying \ {c}
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, mode, splice, hb,
+                   queue, covered, faults>>
+
+\* The fan-out is a task of the Director that took the revocation.
+DirectorCrash ==
+    /\ queue # {} \/ flying # {}
+    /\ queue' = {} /\ flying' = {}
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, mode, splice, hb,
+                   covered, faults>>
 
 (***************************************************************************)
-(* Heartbeat reconciliation.                                               *)
+(* Heartbeat reconciliation (revoked_among).                               *)
 (***************************************************************************)
-HeartbeatSend(c) ==
-    /\ mode[c] = "ok" /\ hb[c].phase = "idle"
-    /\ hb' = [hb EXCEPT ![c] = [phase |-> "sent",
-                                active |-> {l \in Leases : splice[c][l] = "open"},
-                                mark |-> revoked,
-                                kill |-> {}]]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, mode, splice, pushes, faults>>
+HeartbeatSend ==
+    /\ mode[Home] = "ok" /\ hb.phase = "idle"
+    /\ hb' = [phase |-> "sent", active |-> {l \in Leases : splice[l] = "open"},
+              late |-> record]
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, mode, splice, queue,
+                   flying, covered, faults>>
+
+Revoked(l) ==
+    \/ record /\ revoked = l                          \* a record for this very lease
+    \/ ReconcileReadsLeaseRow /\ RowPresent(l) /\ marked[l]
+    \/ /\ record /\ revoked = "endpoint" /\ stampLe[l]
+       \* A row that was live at the revocation and is unmarked was issued after it.
+       /\ ReconcileReadsLeaseRow => (~RowPresent(l) \/ (l \in covered /\ ~marked[l]))
 
 Reconcile(active) ==
     IF ~ReconcileOnHeartbeat THEN {}
-    ELSE IF ReconcileByRevocationRecord THEN active \cap revoked
-    ELSE {l \in active : ttl[l] # "live" \/ l \in revoked}
+    ELSE IF ReconcileByRevocation THEN {l \in active : Revoked(l)}
+    ELSE {l \in active : row[l] # "live" \/ Revoked(l)}
 
-\* Any Director answers; the answer is a function of the Store.
-HeartbeatServe(c) ==
-    /\ hb[c].phase = "sent"
-    /\ hb' = [hb EXCEPT ![c].phase = "acked", ![c].kill = Reconcile(hb[c].active)]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, mode, splice, pushes, faults>>
+\* Any Director answers, from the Store alone, and the Cell closes what the
+\* answer names (heartbeat_once).
+HeartbeatAnswer ==
+    /\ mode[Home] = "ok" /\ hb.phase = "sent"
+    /\ splice' = [l \in Leases |->
+                    IF l \in Reconcile(hb.active) /\ splice[l] = "open"
+                      THEN "evicted" ELSE splice[l]]
+    /\ synced' = (synced \/ (hb.late /\ record))
+    /\ hb' = NoHeartbeat
+    /\ UNCHANGED <<row, marked, revoked, record, stampLe, mode, queue, flying, covered,
+                   faults>>
 
-HeartbeatAck(c) ==
-    /\ mode[c] = "ok" /\ hb[c].phase = "acked"
-    /\ splice' = [splice EXCEPT ![c] =
-                    [l \in Leases |-> IF l \in hb[c].kill /\ @[l] = "open" THEN "evicted" ELSE @[l]]]
-    /\ synced' = [l \in Leases |->
-                    IF l \in hb[c].mark \cap revoked THEN synced[l] \cup {c} ELSE synced[l]]
-    /\ hb' = [hb EXCEPT ![c] = NoHeartbeat]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, mode, pushes, faults>>
-
-RetentionElapsed(l) ==
-    /\ ttl[l] = "expired"
-    /\ \A c \in Cells : mode[c] # "crashed" => c \in synced[l]
-
-RetentionGC(l) ==
-    /\ l \in revoked
-    /\ CollectAfterRetention => RetentionElapsed(l)
-    /\ revoked' = revoked \ {l}
-    /\ synced' = [synced EXCEPT ![l] = {}]
-    /\ UNCHANGED <<ttl, everRevoked, mode, splice, hb, pushes, faults>>
+\* purge of the revocation record, once the retention window is over.
+RetentionGC ==
+    /\ record
+    /\ CollectAfterRetention => (synced \/ mode[Home] = "crashed")
+    /\ record' = FALSE
+    /\ UNCHANGED <<row, marked, revoked, synced, stampLe, mode, splice, hb, queue,
+                   flying, covered, faults>>
 
 (***************************************************************************)
-(* Cell faults. A fault loses the heartbeat exchange in progress.          *)
+(* Cell faults. A fault of Home loses the heartbeat exchange in progress.  *)
 (***************************************************************************)
-Stall(c, how) ==
+\* Home cannot be reached for a while; another Cell stops answering.
+Stall(c) ==
     /\ mode[c] = "ok" /\ faults < MaxFaults
+    /\ c = Home \/ c \in MayHang
     /\ faults' = faults + 1
-    /\ mode' = [mode EXCEPT ![c] = how]
-    /\ hb' = [hb EXCEPT ![c] = NoHeartbeat]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, splice, pushes>>
+    /\ mode' = [mode EXCEPT ![c] = IF c = Home THEN "unreachable" ELSE "hung"]
+    /\ hb' = IF c = Home THEN NoHeartbeat ELSE hb
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, splice, queue,
+                   flying, covered>>
 
+\* An unreachable Cell comes back. A hung one may, or may not.
 Recover(c) ==
     /\ mode[c] \in {"unreachable", "hung"}
     /\ mode' = [mode EXCEPT ![c] = "ok"]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, splice, hb, pushes, faults>>
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, splice, hb, queue,
+                   flying, covered, faults>>
 
-\* A crashed Cell loses every splice, and whatever it had learnt.
-Crash(c) ==
-    /\ mode[c] # "crashed" /\ faults < MaxFaults
+\* Home crashes: it loses every splice, and whatever it had learnt.
+Crash ==
+    /\ mode[Home] # "crashed" /\ faults < MaxFaults
     /\ faults' = faults + 1
-    /\ mode' = [mode EXCEPT ![c] = "crashed"]
-    /\ splice' = [splice EXCEPT ![c] = [l \in Leases |-> "none"]]
-    /\ hb' = [hb EXCEPT ![c] = NoHeartbeat]
-    /\ synced' = [l \in Leases |-> synced[l] \ {c}]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, pushes>>
+    /\ mode' = [mode EXCEPT ![Home] = "crashed"]
+    /\ splice' = [l \in Leases |-> "none"]
+    /\ hb' = NoHeartbeat
+    /\ synced' = FALSE
+    /\ UNCHANGED <<row, marked, revoked, record, stampLe, queue, flying, covered>>
 
-Restart(c) ==
-    /\ mode[c] = "crashed"
-    /\ mode' = [mode EXCEPT ![c] = "ok"]
-    /\ UNCHANGED <<ttl, revoked, everRevoked, synced, splice, hb, pushes, faults>>
+Restart ==
+    /\ mode[Home] = "crashed"
+    /\ mode' = [mode EXCEPT ![Home] = "ok"]
+    /\ UNCHANGED <<row, marked, revoked, record, synced, stampLe, splice, hb, queue,
+                   flying, covered, faults>>
 
 Next ==
-    \/ \E c \in Cells, l \in Leases : Admit(c, l) \/ Close(c, l)
-    \/ \E l \in Leases : NormalLeaseExpiry(l) \/ RetentionGC(l)
-    \/ \E d \in Directors, l \in Leases : Revoke(d, l)
-    \/ \E d \in Directors : DirectorCrash(d)
-    \/ \E p \in pushes : PushDeliver(p) \/ PushFail(p)
-    \/ \E c \in Cells :
-          \/ HeartbeatSend(c) \/ HeartbeatServe(c) \/ HeartbeatAck(c)
-          \/ Stall(c, "unreachable") \/ Stall(c, "hung")
-          \/ Recover(c) \/ Crash(c) \/ Restart(c)
+    \/ \E l \in Leases : Issue(l) \/ Admit(l) \/ NormalLeaseExpiry(l)
+                            \/ PurgeLease(l) \/ RevokeLease(l)
+    \/ RevokeEndpoint \/ DirectorCrash \/ RetentionGC
+    \/ HeartbeatSend \/ HeartbeatAnswer
+    \/ Crash \/ Restart
+    \/ \E c \in Cells : PushStart(c) \/ PushDeliver(c) \/ PushFail(c) \/ Stall(c) \/ Recover(c)
 
-\* No fairness on pushes: every one of them may be dropped.
+\* No fairness on PushDeliver: every push may be dropped.
 Fairness ==
-    \A c \in Cells :
-        /\ WF_vars(HeartbeatSend(c)) /\ WF_vars(HeartbeatServe(c))
-        /\ WF_vars(HeartbeatAck(c)) /\ WF_vars(Recover(c))
+    /\ WF_vars(HeartbeatSend) /\ WF_vars(HeartbeatAnswer)
+    /\ WF_vars(mode[Home] = "unreachable" /\ Recover(Home))
+    /\ \A c \in Cells : WF_vars(PushStart(c)) /\ WF_vars(PushFail(c))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 (***************************************************************************)
 (* Safety.                                                                 *)
 (***************************************************************************)
-\* Only an explicitly revoked lease is ever closed with 4001. A splice whose
-\* lease expired normally is never evicted by reconciliation.
+\* Reconciliation only ever closes a splice whose lease the revocation
+\* covers: not one whose lease merely expired, not one issued since.
 NoFalseEvictionOfUnrevokedSplice ==
-    \A c \in Cells, l \in Leases : splice[c][l] = "evicted" => l \in everRevoked
+    \A l \in Leases : splice[l] = "evicted" => l \in covered
 
-\* A push to a healthy Cell never waits behind a push to a hung one.
-HungCellDoesNotBlockHealthyPush ==
-    \A p \in pushes : mode[p.cell] = "ok" => ~Blocked(p)
+\* The fan-out never holds more slots than revoke_concurrency.
+FanOutWithinConcurrency == Cardinality(flying) <= PushConcurrency
 
 (***************************************************************************)
-(* Liveness: a revoked lease's splice is closed on every Cell, with no     *)
-(* help from the pushes.                                                   *)
+(* Liveness.                                                               *)
 (***************************************************************************)
+\* Every covered lease's splice ends up closed, with no help from the pushes.
+\* A covered lease is revoked or expired, so its splice cannot open again.
 RevokedLeaseEventuallyClosed ==
-    \A c \in Cells, l \in Leases :
-        (l \in everRevoked /\ splice[c][l] = "open") ~> (splice[c][l] # "open")
+    <>[](\A l \in covered : splice[l] # "open")
+
+\* A push to a Cell that never answers gives its slot back, so every push
+\* of the fan-out gets one.
+HungCellDoesNotBlockHealthyPush == <>[](queue = {})
 =============================================================================
