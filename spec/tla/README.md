@@ -2,14 +2,15 @@ English | [简体中文](./README.zh-CN.md)
 
 # TLA+ specifications of the high-availability protocols
 
-Five executable TLA+ models of the control-plane protocols that keep fast-relay
+Six executable TLA+ models of the control-plane protocols that keep fast-relay
 correct when several stateless Directors share one Store and Cells fail, drain
-and restart. Each model follows the Rust code: its header names the functions
-it was written from, its variables are the rows and fields those functions
-read and write, and every protocol rule it depends on is a switch that can be
-turned off. TLC checks each model exhaustively inside a bounded configuration,
-and checks 28 mutants: the same model with one rule off, which TLC must reject
-with a counterexample.
+and restart. Five of them follow the Rust code: the header names the functions
+the model was written from, its variables are the rows and fields those
+functions read and write, and every protocol rule it depends on is a switch
+that can be turned off. The sixth, `DevicePairingAndRollingResume`, is written
+ahead of its code. TLC checks each model exhaustively inside a bounded
+configuration, and checks 38 mutants: the same model with one rule off, which
+TLC must reject with a counterexample.
 
 | Model | Protocol | Distinct states | Mutants caught |
 |---|---|---:|---:|
@@ -18,18 +19,19 @@ with a counterexample.
 | [`RevokeConvergence`](./RevokeConvergence.tla) | revocation push, heartbeat reconciliation, retention | 171,249 | 7 |
 | [`AdmissionSelectorCAS`](./AdmissionSelectorCAS.tla) | compare-and-set on the Cell admission selector | 52,494 | 5 |
 | [`JwksKeyRotation`](./JwksKeyRotation.tla) | key rotation and the Cell-side key follower | 31,390 | 6 |
+| [`DevicePairingAndRollingResume`](./DevicePairingAndRollingResume.tla) | device pairing by one-time invite, the rolling resume key | 370,091 | 10 |
 
 ## Running
 
 ```sh
-bash scripts/run-tla-check.sh                  # 5 models and 28 mutants
+bash scripts/run-tla-check.sh                  # 6 models and 38 mutants
 bash scripts/run-tla-check.sh CellEvacuation   # one model and its mutants
 ```
 
 It needs Java 11 or newer and `curl`. The first run downloads `tla2tools.jar`
 v1.8.0 from the `tlaplus/tlaplus` release into `$TMPDIR/fast-relay-tla` and
 verifies its SHA-256; no binary is committed. The whole suite takes about a
-minute on a laptop.
+minute and a half on a laptop.
 
 | Variable | Meaning |
 |---|---|
@@ -38,7 +40,7 @@ minute on a laptop.
 | `TLA_WORKERS` | TLC worker threads for the passing models; defaults to `auto` |
 | `TLA_LOG_DIR` | keep the full TLC output of every run there |
 
-The run ends with `TLA+ check: PASS (33 runs)`, or with `FAIL` and the tail of
+The run ends with `TLA+ check: PASS (44 runs)`, or with `FAIL` and the tail of
 the TLC output of each failed run. `.github/workflows/tla.yml` runs the same
 script on Temurin JDK 17 whenever `spec/tla/`, the script or the workflow
 changes.
@@ -89,6 +91,10 @@ Properties come in three kinds:
 
 The store tests run on SQLite always and on PostgreSQL when
 `FAST_RELAY_TEST_POSTGRES_URL` is set, as CI does.
+
+`DevicePairingAndRollingResume` has no code to be held to yet. Its section
+lists the Store statements its rules stand for, and the test for each rule is
+due with the implementation.
 
 ## RouteEpochFencing
 
@@ -367,12 +373,170 @@ validation adds to the refresh interval, does not appear;
 `jwks_min_refetch_interval_ms` is one tick; concurrent verifications sharing a
 fetch are one fetch.
 
+## DevicePairingAndRollingResume
+
+An optional front door to the JWT core: a device is paired once with a
+one-time invite and from then on trades a rolling resume key for short-lived
+JWTs. No code follows this model yet; it fixes the rules the implementation
+has to keep, and the table names what is to be written.
+
+| Model | Store and API to be written |
+|---|---|
+| `hostPk` | the endpoint's pinned Host pubkey |
+| `invite[i]` | a `pairing_invites` row: `used_at`, `expires_at`, `pinned_pubkey` |
+| `device[i]` | a `paired_devices` row: `revoked_at`, `pinned_pubkey`, `current_ver`, `grace_ver`; `age` is `now - last_rotated_at` and `graceTtl` is `grace_exp - now` |
+| `client[i]` | what a holder persists, its newest key and the key it presented for it, and the JWT it keeps in memory |
+| `RedeemStart`, `RedeemCommit` | redeem: the read of the invite, then the transaction |
+| `RefreshStart`, `RefreshCommit` | refresh: the read of the row, then the transaction |
+| `Replay` | the same refresh served a second time |
+| `ReplyDelivered`, `ReplyLost` | the reply that carries the minted key, its version and a JWT |
+| `RevokeDevice` | an Admin revocation |
+
+Two Directors race to redeem an invite. The commit turns the invite from
+unused to used, inserts the device row at key version 1 and, for a Host
+invite, pins the endpoint's Host pubkey. A Client invite carries the pinned
+pubkey from the moment the Admin or a paired Host issues it. A second Host
+invite is redeemed by the same Host again or by another one; another pubkey
+is refused with `409` and the invite stays unused. The first key travels in
+the redeem reply. If that reply is lost the row is an orphan and the device
+needs a new invite: a used invite is never redeemed again.
+
+The Store keeps the hashes of two keys per device, current and grace, and no
+plaintext, so a key can only be handed out by the transaction that mints it. A
+refresh on the current key rotates once per rotation interval, and the
+presented key becomes the grace key for the grace window. A refresh on the
+grace key comes from a holder that never received the rotated key. That key
+cannot be sent again, so the Director mints the next version at once in its
+place and leaves the grace slot and its deadline untouched. Any other key is
+answered with `401` and nothing is written: it does not revoke the device. The
+holder keeps two keys as well, the one it received and the one it presented
+for it. It takes a key only from a reply with a higher version, and falls back
+on the presented key when the Store refuses the newer one.
+
+Refresh replies are lost, or arrive late and out of order. A request is
+duplicated and the copy is served at any later moment. An Admin revokes a
+device between a Director's read and its commit. The clock expires invites,
+grace keys, current keys and JWTs.
+
+Bounds: 2 Directors, 2 Host invites, 1 Client invite, 2 Host pubkeys; the
+holder of the Client device is followed, and invites are issued before it has
+its first key; invite TTL 1, rotation interval 2, grace window 2, resume TTL
+3, JWT TTL 1 tick; scheduled rotations up to version 4, 2 lost replies and
+1 duplicated request, so recoveries reach version 8.
+
+| Property | Kind | Statement |
+|---|---|---|
+| `TypeOK` | invariant | every variable stays in its type |
+| `InviteAtMostOnce` | invariant | an invite inserts at most one device row, however many Directors and retries race on it |
+| `HostPubkeyPinned` | invariant | every paired device and every Client invite carries the pubkey the endpoint is pinned to, so a pinned pubkey is never replaced |
+| `VersionOrder` | invariant | the grace key is older than the current one and no holder is ahead of the Store |
+| `AtMostTwoLiveKeys` | invariant | at most two keys of a device pass verification at any instant |
+| `NoSelfLockoutUnderLostReply` | invariant | the Store never retires every key a holder has, whatever is lost, duplicated or late; only the clock can leave a holder without an accepted key |
+| `VersionMonotonic` | action | neither the Store's current version nor a holder's newest key goes back |
+| `RetiredKeyNeverAccepted` | action | a refresh is only answered on a key that is current or grace, and unexpired, at that moment; presenting any other key never revokes the device |
+| `RevokeDominatesRefresh` | action | a revoked row is never written again, and no key or JWT is minted for it |
+| `LostReplyEventuallyRecovers` | temporal | a holder that is behind the Store ends up with the current key unless it is revoked or the clock closes its window first, with no fairness on the clock |
+| `RevokedDeviceConvergesUnauthorized` | temporal | once the clock moves, a revoked device is left without a valid JWT for good |
+
+| Mutant | Rule removed | Violates | Trace |
+|---|---|---|---:|
+| `NonAtomicInviteRedeem` | redeem commits only if the invite is still unused then | `InviteAtMostOnce` | 6 states |
+| `HostRedeemOverwritesPin` | a pinned Host pubkey is never replaced by a redeem | `HostPubkeyPinned` | 7 states |
+| `RefreshResurrectsRevoked` | refresh commits only if the row is unrevoked then | `RevokeDominatesRefresh` | 11 states |
+| `RetiredKeyAccepted` | only the current and the grace key are accepted | `RetiredKeyNeverAccepted` | 12 states |
+| `RetiredKeyRevokesDevice` | a refused key costs the device nothing | `RetiredKeyNeverAccepted` | 12 states |
+| `GraceOverwriteOnLostReply` | only a refresh on the current key moves the grace slot | `NoSelfLockoutUnderLostReply` | 13 states |
+| `ClientDropsPresentedKey` | a holder keeps the key it presented next to the one it got | `NoSelfLockoutUnderLostReply` | 14 states |
+| `ClientDowngradesReorderedReply` | a holder never replaces its key by an older one | `VersionMonotonic` | 15 states |
+| `RecoveryRateLimited` | a refresh on the grace key rotates at once | `LostReplyEventuallyRecovers` | lasso |
+| `JwtRenewedWithoutStore` | a JWT is minted only by a refresh the Store accepted | `RevokedDeviceConvergesUnauthorized` | lasso |
+
+`GraceOverwriteOnLostReply` is the recovery that treats the grace key like
+the current one. Version 2 is minted and its reply is lost. The holder
+retries with version 1, now the grace key; the Director mints version 3 and
+moves the grace slot to version 2, which nobody ever received. The holder's
+only key is retired while version 3 exists in a single reply, and losing
+that reply too means pairing again. The shortest trace gets there with a
+duplicated request in place of the first loss; with duplicates switched off
+it is this one, 15 states long.
+
+`ClientDropsPresentedKey` shows that the rule on the Store is not enough on
+its own. A request that presents version 1 is duplicated. One copy rotates
+to version 2; the other finds version 1 in the grace slot and recovers to
+version 3, which drops version 2. The reply with version 2 arrives, and a
+holder that keeps a single key now holds a retired one. Keeping the
+presented key closes this: version 1 is still the grace key, the Store
+refuses version 2 without revoking anything, and the holder recovers with
+version 1. With no duplicated request a single key is enough.
+
+`RecoveryRateLimited`: the grace window is as long as the rotation interval,
+so a recovery that waits for the next scheduled rotation finds the grace key
+expired by then.
+
+The Store statements the rules stand for. Each group is one transaction,
+every condition sits in the statement that writes, and a statement that
+changes no row has decided nothing. Table and column names are indicative.
+
+```sql
+-- Redeem. 0 rows: the invite is used or expired.
+UPDATE pairing_invites SET used_at = :now
+ WHERE code_hash = :code AND used_at IS NULL AND expires_at > :now;
+-- Host invite only. 0 rows: another pubkey is pinned; roll back, 409.
+INSERT INTO endpoint_hosts (endpoint, host_pubkey) VALUES (:endpoint, :pubkey)
+    ON CONFLICT (endpoint) DO UPDATE SET host_pubkey = excluded.host_pubkey
+ WHERE endpoint_hosts.host_pubkey = excluded.host_pubkey;
+INSERT INTO paired_devices (device_id, role, endpoint, pinned_pubkey, current_ver,
+                            current_key, current_exp, last_rotated_at)
+VALUES (:device, :role, :endpoint, :pinned, 1, :key_hash, :now + :resume_ttl, :now);
+
+-- Refresh on the current key, rotation due.
+UPDATE paired_devices
+   SET grace_ver = current_ver, grace_key = current_key,
+       grace_exp = :now + :grace_window,
+       current_ver = current_ver + 1, current_key = :new_hash,
+       current_exp = :now + :resume_ttl, last_rotated_at = :now
+ WHERE device_id = :device AND revoked_at IS NULL
+   AND current_key = :presented AND current_exp > :now
+   AND last_rotated_at <= :now - :rotation_interval;
+
+-- Refresh on the grace key: no rate limit, and grace_* is not written.
+UPDATE paired_devices
+   SET current_ver = current_ver + 1, current_key = :new_hash,
+       current_exp = :now + :resume_ttl, last_rotated_at = :now
+ WHERE device_id = :device AND revoked_at IS NULL
+   AND grace_key = :presented AND grace_exp > :now;
+
+-- Revoke.
+UPDATE paired_devices SET revoked_at = :now
+ WHERE device_id = :device AND revoked_at IS NULL;
+```
+
+A refresh runs its two updates in that order. If neither changes a row, the
+current key inside its rotation interval is read in the same transaction
+with `revoked_at IS NULL AND current_key = :presented AND current_exp > :now`
+and answered with a JWT alone; everything else is `401` and writes nothing.
+A Client invite is redeemed only if its `pinned_pubkey` is the endpoint's
+pinned pubkey in that transaction. The reply to a rotation carries the new
+version and key; the holder stores both next to the key it presented, and
+drops that one only when a later rotation replaces it.
+
+Abstractions: a pinned Host pubkey changes only through an explicit re-bind,
+which is not modelled; an issued invite does not depend on who issued it; the
+holders of Host devices are not followed, and a live Host row stands for a
+Host that has its key; a holder sends one refresh at a time, the duplicate
+being the second; a request lost before its commit is a request never sent;
+losses and duplicates are finite; a JWT counts from the delivery of its
+reply, which is later than its minting; the push that closes the splices of
+a revoked device is the subject of RevokeConvergence.
+
 ## Limits
 
 - The checks are exhaustive for the bounds above and say nothing beyond them.
   The conformance tests are walks, not proofs.
 - Liveness holds under the fairness each model states; none assumes that a
   push is delivered.
+- Device pairing and the rolling resume key are not implemented, so no test
+  holds code to `DevicePairingAndRollingResume`.
 - A restarted Cell has forgotten the drain generation it had applied. Until
   its first heartbeat answer it takes whatever decision reaches it, so a push
   that was in flight across the restart can drain it for one heartbeat.
